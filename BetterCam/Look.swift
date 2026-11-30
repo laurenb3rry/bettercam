@@ -67,7 +67,17 @@ struct Recipe: Codable, Equatable {
         guard engine == Self.engine else { return nil }
         return Grade.Look(id: filter)
     }
-    var profile: Grade.Look? { look }
+    /// V2 spectral negative-to-print engine (SpectralV2.swift): scene-linear development & 31-band spectral print.
+    var v2: V2.Profile? {
+        guard engine == Self.engine else { return nil }
+        return V2.Profile(id: filter)
+    }
+    /// Development family key so V1 (0) and V2 Spectral (1) never share mismatched RAW caches.
+    var developmentFamily: Int {
+        v2 != nil ? 1 : 0
+    }
+    /// Non-nil when this recipe renders with the current engine (a V2 spectral profile or V1 look).
+    var profile: String? { look != nil || v2 != nil ? filter : nil }
 
     var isSilver: Bool { look?.isMono == true }
 }
@@ -89,7 +99,7 @@ enum Look {
     /// Bayer RAW is shot this much under (see Camera) to protect highlights; Recipe.baseExposure restores it.
     static let rawCompensation = 1.0
     /// Thumbnail file version: bump when rendering changes without recipe units changing.
-    static let version = 51
+    static let version = 52
     static let guideSide: CGFloat = 1200
     /// Logged at launch so the running build is identifiable.
     static var rendererDescription: String {
@@ -151,9 +161,15 @@ enum Look {
     }
 
     static func photo(_ url: URL, recipe: Recipe) -> CIImage? {
-        guard recipe.look != nil,
-              let decoded = developBase(url, crop: recipe.crop, exposure: recipe.baseExposure, maxSide: guideSide) else { return nil }
+        guard let decoded = base(url, recipe, maxSide: guideSide) else { return nil }
         return materialize(decoded)
+    }
+
+    /// The development a recipe's look expects: V2 Spectral scene-linear base, or V1 Apple-developed base.
+    static func base(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
+        guard recipe.profile != nil else { return nil }
+        if recipe.v2 != nil { return V2.develop(url, crop: recipe.crop, exposure: recipe.baseExposure, maxSide: maxSide) }
+        return developBase(url, crop: recipe.crop, exposure: recipe.baseExposure, maxSide: maxSide)
     }
 
     static func normalizeCapture(_ recipe: Recipe, source: URL) -> Recipe {
@@ -209,9 +225,22 @@ enum Look {
 
     /// Still/gallery/editor/export entry point. `image` is the developed base (Recipe.baseExposure already applied).
     static func apply(_ recipe: Recipe, to image: CIImage) -> CIImage? {
+        if let p = recipe.v2 {
+            return V2.render(p, image, exposure: recipe.exposure, warmth: recipe.warmth,
+                             saturation: recipe.saturation, contrast: recipe.contrast,
+                             grainSeed: recipe.grainSeed)
+        }
         guard let look = recipe.look else { return nil }
         return applyLook(look, to: image, exposure: recipe.exposure, contrast: recipe.contrast,
                          warmth: recipe.warmth, saturation: recipe.saturation)
+    }
+
+    /// Viewfinder: ISP video frames. V2 brings them into scene domain via the luminance-only ISP adapter.
+    static func applyPreview(_ recipe: Recipe, to frame: CIImage) -> CIImage? {
+        if let p = recipe.v2 {
+            return V2.render(p, frame, exposure: recipe.exposure, warmth: 0, saturation: 1, contrast: 0, video: true)
+        }
+        return apply(recipe, to: adaptPreview(frame))
     }
 
     static func shutterURL(for original: URL) -> URL {
@@ -225,8 +254,7 @@ enum Look {
     static func writeJPEG(_ url: URL, recipe: Recipe, to destination: URL) -> Bool {
         exportLock.withLock {
             autoreleasepool {
-                guard recipe.look != nil, let base = developBase(url, crop: recipe.crop, exposure: recipe.baseExposure),
-                      let image = apply(recipe, to: base) else { return false }
+                guard let base = base(url, recipe), let image = apply(recipe, to: base) else { return false }
                 let metadata = exportProperties(source: url, recipe: recipe, renderedFrom: url.pathExtension.lowercased())
                 defer { exportContext.clearCaches() }
                 if image.extent.width * image.extent.height > 8_000_000 {
@@ -246,8 +274,7 @@ enum Look {
     static func renderDetail(_ url: URL, recipe: Recipe, rect: CGRect, scale: CGFloat) -> CGImage? {
         exportLock.withLock {
             autoreleasepool {
-                guard recipe.look != nil, let base = developBase(url, crop: recipe.crop, exposure: recipe.baseExposure),
-                      let image = apply(recipe, to: base) else { return nil }
+                guard let base = base(url, recipe), let image = apply(recipe, to: base) else { return nil }
                 let region = rect.intersection(base.extent).integral
                 guard !region.isEmpty else { return nil }
                 let tile = image.cropped(to: region)
@@ -317,7 +344,8 @@ enum Look {
         let settings = (try? encoder.encode(recipe)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
         var tiff: [String: Any] = [
             kCGImagePropertyTIFFSoftware as String: "bettercam render \(version)",
-            kCGImagePropertyTIFFImageDescription as String: "look=\(recipe.filter) source=\(renderedFrom) \(settings)",
+            kCGImagePropertyTIFFImageDescription as String: "look=\(recipe.filter) source=\(renderedFrom) \(settings)"
+                + (recipe.v2 != nil ? { let a = V2.analyze(source, captureBias: recipe.baseExposure); return String(format: " v2=%d placementEV=%.3f glareY=%.4f", V2.version, a.exposureEV, 0.2627*a.glareRGB.x + 0.6780*a.glareRGB.y + 0.0593*a.glareRGB.z) }() : ""),
         ]
         for k in [kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel, kCGImagePropertyTIFFDateTime] {
             tiff[k as String] = origTIFF[k as String]

@@ -1,4 +1,5 @@
 import CoreImage
+import CoreVideo
 import Foundation
 import ImageIO
 import os
@@ -16,15 +17,17 @@ enum Diagnostics {
 
     /// Everything known at the shutter, before the still is developed.
     struct Capture {
-        var ungraded: CGImage?          // last ISP video frame, after crop/scale, before the look
-        var graded: CGImage?            // the same frame as the viewfinder showed it
+        var frame: Frame?
         var info: [String: Any]         // JSON-safe telemetry
     }
 
     /// Last viewfinder frame state (video queue).
     struct Frame {
         let ungraded: CGImage, graded: CGImage
+        let buffer: CVPixelBuffer
+        let preLook: CIImage
         let pts: Double, uptime: TimeInterval
+        let generation: Int
         let info: [String: Any]
     }
 
@@ -41,7 +44,7 @@ enum Diagnostics {
     }
 
     /// Called once the still's recipe is final. Runs off the capture path; failures only log.
-    static func save(_ capture: Capture, source: URL, libraryID: String, recipe: Recipe, guide: CIImage) {
+    static func save(_ capture: Capture, source: URL, libraryID: String, recipe: Recipe, guide: CIImage, thumbnail: Data) {
         queue.async {
             let folder = directory.appending(path: "\(libraryID)")
             let fm = FileManager.default
@@ -65,18 +68,43 @@ enum Diagnostics {
                                            "asShotCCT": raw.neutralTemperature, "asShotTint": raw.neutralTint,
                                            "neutralChromaticity": "\(raw.neutralChromaticity)"]
                 }
-                for (name, image) in [("preview-ungraded", capture.ungraded), ("preview-graded", capture.graded)] {
+                let frame = capture.frame
+                for (name, image) in [("preview-ungraded", frame?.ungraded), ("preview-graded", frame?.graded)] {
                     if let image, let d = CGImageDestinationCreateWithURL(folder.appending(path: "\(name).png") as CFURL,
                                                                            "public.png" as CFString, 1, nil) {
                         CGImageDestinationAddImage(d, image, nil)
                         CGImageDestinationFinalize(d)
                     }
                 }
+                try thumbnail.write(to: folder.appending(path: "gallery-thumbnail.jpg"))
+                let gallery = Look.apply(recipe, to: guide)
+                if let gallery, let data = Look.jpeg(gallery) {
+                    try data.write(to: folder.appending(path: "graded-guide.jpg"))
+                }
+                if let frame {
+                    info["ispBuffer"] = try saveBuffer(frame.buffer, to: folder.appending(path: "isp-planes.bin"))
+                    let adapted = recipe.v2 == nil ? Look.adaptPreview(frame.preLook) : V2.diagnosticAdaptedVideo(frame.preLook)
+                    if let adapted { info["adaptedVideo"] = try saveLinear(adapted, name: "adapted-video", in: folder) }
+                }
+                if recipe.v2 != nil, let raw = V2.makeDecoder(source, captureBias: recipe.baseExposure) {
+                    raw.scaleFactor = Float(min(1, 1000 / max(raw.nativeSize.width, raw.nativeSize.height)))
+                    info["rawPlacementEV"] = V2.analyze(source, captureBias: recipe.baseExposure).exposureEV
+                    if let decoded = raw.outputImage {
+                        info["decodedRaw"] = try saveLinear(decoded, name: "decoded-raw", in: folder)
+                    }
+                    info["placedRaw"] = try saveLinear(Look.fit(guide, 1000), name: "placed-raw", in: folder)
+                }
                 // The finished full-resolution photograph, through the production export path.
                 let start = ProcessInfo.processInfo.systemUptime
-                let ok = Look.writeJPEG(source, recipe: recipe, to: folder.appending(path: "still.jpg"))
+                let export = folder.appending(path: "still.jpg")
+                let ok = Look.writeJPEG(source, recipe: recipe, to: export)
+                let imageSource = CGImageSourceCreateWithURL(export as CFURL, nil)
+                let properties = imageSource.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [String: Any] }
                 info["stillExport"] = ["ok": ok, "seconds": ProcessInfo.processInfo.systemUptime - start,
-                                       "footprintMB": Look.footprintMB()]
+                                       "footprintMB": Look.footprintMB(),
+                                       "profileName": plain(properties?[kCGImagePropertyProfileName as String]),
+                                       "width": plain(properties?[kCGImagePropertyPixelWidth as String]),
+                                       "height": plain(properties?[kCGImagePropertyPixelHeight as String])]
                 let json = try JSONSerialization.data(withJSONObject: plain(info), options: [.prettyPrinted, .sortedKeys])
                 try json.write(to: folder.appending(path: "capture.json"))
                 prune()
@@ -85,6 +113,41 @@ enum Diagnostics {
                 log.error("diagnostic capture failed: \(error.localizedDescription, privacy: .public)")
             }
         }
+    }
+
+    private static func saveBuffer(_ buffer: CVPixelBuffer, to url: URL) throws -> [String: Any] {
+        let flags = CVPixelBufferLockFlags.readOnly
+        guard CVPixelBufferLockBaseAddress(buffer, flags) == kCVReturnSuccess else {
+            return ["error": "Could not lock captured video buffer"]
+        }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, flags) }
+        let planeCount = CVPixelBufferGetPlaneCount(buffer)
+        var planes: [[String: Int]] = []
+        var data = Data()
+        for plane in 0..<max(1, planeCount) {
+            let stride = planeCount == 0 ? CVPixelBufferGetBytesPerRow(buffer) : CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
+            let width = planeCount == 0 ? CVPixelBufferGetWidth(buffer) : CVPixelBufferGetWidthOfPlane(buffer, plane)
+            let height = planeCount == 0 ? CVPixelBufferGetHeight(buffer) : CVPixelBufferGetHeightOfPlane(buffer, plane)
+            let base = planeCount == 0 ? CVPixelBufferGetBaseAddress(buffer) : CVPixelBufferGetBaseAddressOfPlane(buffer, plane)
+            guard let base else { return ["error": "Missing video plane \(plane)"] }
+            planes.append(["offset": data.count, "rowBytes": stride, "width": width, "height": height])
+            data.append(base.assumingMemoryBound(to: UInt8.self), count: stride * height)
+        }
+        try data.write(to: url)
+        return ["planes": planes, "pixelFormatCode": CVPixelBufferGetPixelFormatType(buffer)]
+    }
+
+    private static func saveLinear(_ image: CIImage, name: String, in folder: URL) throws -> [String: Any] {
+        let bounds = image.extent.integral
+        let width = Int(bounds.width), height = Int(bounds.height)
+        var bytes = Data(count: width * height * 16)
+        bytes.withUnsafeMutableBytes {
+            Look.context.render(image, toBitmap: $0.baseAddress!, rowBytes: width * 16, bounds: bounds,
+                                format: .RGBAf, colorSpace: Look.workingSpace)
+        }
+        try bytes.write(to: folder.appending(path: name + ".rgba32f"))
+        return ["width": width, "height": height, "rowBytes": width * 16,
+                "format": "little-endian RGBA float32, extended linear sRGB"]
     }
 
     private static func prune() {

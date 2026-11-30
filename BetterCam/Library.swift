@@ -20,11 +20,14 @@ final class Library: ObservableObject {
     private let dir = URL.documentsDirectory.appending(path: "Shots")
     private let fm = FileManager.default
     private static let log = Logger(subsystem: "bettercam", category: "library")
-    private var recent: (url: URL, crop: Double, exposure: Double, image: CIImage)?
+    private var recent: (key: DevelopmentKey, image: CIImage)?
+    /// One development per original, crop, exposure and development family (V1 or V2 Spectral).
     private struct DevelopmentKey: Hashable {
         let url: URL
         let crop: Double
         let exposure: Double
+        let family: Int
+        init(_ url: URL, _ r: Recipe) { self.url = url; crop = r.crop; exposure = r.baseExposure; family = r.developmentFamily }
     }
     private var developments: [DevelopmentKey: Task<CIImage?, Never>] = [:]
     private var pendingRecipes: [String: Task<Recipe, Never>] = [:]
@@ -99,9 +102,11 @@ final class Library: ObservableObject {
                 return provisional
             }
             guard writeRecipe(recipe, id) else { return provisional }
-            if let diagnostic = shot.diagnostic { Diagnostics.save(diagnostic, source: dst, libraryID: id, recipe: recipe, guide: guide) }
+            if let diagnostic = shot.diagnostic {
+                Diagnostics.save(diagnostic, source: dst, libraryID: id, recipe: recipe, guide: guide, thumbnail: jpeg)
+            }
             if publishThumbnail(jpeg, for: id, prepared: prepared) {
-                if shots.first?.id == id { recent = (dst, recipe.crop, recipe.baseExposure, guide) }
+                if shots.first?.id == id { recent = (DevelopmentKey(dst, recipe), guide) }
                 Self.log.info("capture \(captureID) disk to thumbnail published \((ProcessInfo.processInfo.systemUptime - persisted) * 1000) ms")
             } else {
                 message = "The original was saved, but its thumbnail couldn't be saved."
@@ -251,9 +256,9 @@ final class Library: ObservableObject {
                 failed.insert(id)
                 continue
             }
-            if recent?.url == original { recent = nil }
+            if recent?.key.url == original { recent = nil }
             try? fm.removeItem(at: currentThumb(id))
-            for version in [50, 33, 32, 31, 29, 28, 27, 25, 24] where version != Look.version {
+            for version in [51, 50, 33, 32, 31, 29, 28, 27, 25, 24] where version != Look.version {
                 try? fm.removeItem(at: dir.appending(path: "\(id).v\(version).jpg"))
             }
             try? fm.removeItem(at: Look.shutterURL(for: original))
@@ -283,16 +288,14 @@ final class Library: ObservableObject {
 
     func developed(_ url: URL, recipe: Recipe, priority: Operation.QueuePriority = .high) async -> CIImage? {
         guard recipe.profile != nil else { return nil }
-        let key = DevelopmentKey(url: url, crop: recipe.crop, exposure: recipe.baseExposure)
-        if let recent, recent.url == url, recent.crop == recipe.crop, recent.exposure == recipe.baseExposure {
-            return recent.image
-        }
+        let key = DevelopmentKey(url, recipe)
+        if let recent, recent.key == key { return recent.image }
         if let task = developments[key] { return await task.value }
         let task = Task { await Self.develop(priority: priority) { Look.photo(url, recipe: recipe) } }
         developments[key] = task
         let photo = await task.value
         if let photo, shots.first?.id == url.deletingPathExtension().lastPathComponent {
-            recent = (url, recipe.crop, recipe.baseExposure, photo)
+            recent = (key, photo)
         }
         developments[key] = nil
         return photo

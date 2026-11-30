@@ -365,7 +365,7 @@ struct PhotoView: View {
         .onChange(of: recipe) { old, new in
             guard loaded, !deleted else { return }
             guard new.profile != nil else { return }
-            if old.profile == nil { base = nil }
+            if old.profile == nil || old.developmentFamily != new.developmentFamily { base = nil } // family changed: other development
             guard library.store(new, for: id) else {
                 recipe = library.recipe(id)
                 return
@@ -453,11 +453,16 @@ struct PhotoView: View {
         var tile = recipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: recipe.crop) : recipe
         if recipe.profile == nil { tile.baseExposure = regradeExposure }
         tile.resetSliders()
-        guard let base = await library.developed(url, recipe: tile) else { return }
-        let small = Look.fit(base, 160)
+        var bases: [Int: CIImage] = [:]   // V1 and V2 Spectral need different RAW developments
         for filter in Filter.all {
             guard !Task.isCancelled, !deleted else { return }
             tile.filter = filter.id
+            let family = tile.developmentFamily
+            if bases[family] == nil {
+                guard let base = await library.developed(url, recipe: tile) else { continue }
+                bases[family] = Look.fit(base, 160)
+            }
+            guard let small = bases[family] else { continue }
             let recipe = tile
             let thumbnail = await Task.detached(priority: .utility) {
                 Look.apply(recipe, to: small).flatMap(Look.uiImage)

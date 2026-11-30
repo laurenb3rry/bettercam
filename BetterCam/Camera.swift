@@ -240,6 +240,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                                "targetOffset": d.exposureTargetOffset, "wbGains": [wb.redGain, wb.greenGain, wb.blueGain],
                                "wbTemperature": tt.temperature, "wbTint": tt.tint, "lensPosition": d.lensPosition,
                                "device": d.deviceType.rawValue, "format": "\(d.activeFormat.formatDescription.dimensions)",
+                               "primaryConstituent": Diagnostics.plain(d.activePrimaryConstituent?.deviceType.rawValue ?? d.deviceType.rawValue),
+                               "activeColorSpace": d.activeColorSpace.rawValue,
+                               "supportedColorSpaces": d.activeFormat.supportedColorSpaces.map(\.rawValue),
                                "requestUptime": requested]
         }
         lock.withLock { pending[settings.uniqueID] = request0 }
@@ -344,7 +347,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         session.commitConfiguration()
 
         DispatchQueue.main.async { self.stops = stops; self.front = front }
-        use((stops + [front].compactMap { $0 }).first { $0.id == preferred } ?? stops.first { $0.label == "1×" }!)
+        let initial = (stops + [front].compactMap { $0 }).first { $0.id == preferred }
+        use(initial ?? stops.first { $0.device == wide }!)
         session.startRunning()
     }
 
@@ -575,7 +579,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                ProcessInfo.processInfo.systemUptime - preview.time < 0.25 {
                 shutterPreviews[id] = preview.image
             }
-            if Diagnostics.enabled, let frame = diagnosticFrame { diagnosticFrames[id] = frame }
+            if Diagnostics.enabled, let frame = diagnosticFrame, let request = pending[id],
+               frame.generation == request.generation, frame.info["filter"] as? String == request.filter,
+               frame.info["userEV"] as? Double == request.exposure,
+               ProcessInfo.processInfo.systemUptime - frame.uptime < 0.25 {
+                diagnosticFrames[id] = frame
+            }
         }
         DispatchQueue.main.async { self.shutterCount += 1 }
     }
@@ -650,7 +659,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 info["previewPTS"] = frame.pts
                 info["previewAgeSeconds"] = photo.timestamp.seconds - frame.pts
             }
-            shot.diagnostic = Diagnostics.Capture(ungraded: frame?.ungraded, graded: frame?.graded, info: info)
+            shot.diagnostic = Diagnostics.Capture(frame: frame, info: info)
         }
         lock.withLock { _ = writing.insert(id) }
         Task {
@@ -710,7 +719,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         var recipe = Recipe(filter: filter)
         recipe.exposure = ev - bias
-        guard let out = Look.apply(recipe, to: Look.adaptPreview(img)) else { return }
+        guard let out = Look.applyPreview(recipe, to: img) else { return }
         if let cg = Look.previewContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: Look.outputSpace) {
             guard lock.withLock({
                 guard self.generation == generation else { return false }
@@ -724,10 +733,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }) else { return }
             if Diagnostics.enabled, frameCount % 4 == 0, let ungraded = Look.previewContext.createCGImage(img, from: img.extent, format: .RGBA8, colorSpace: Look.outputSpace) {
                 let attachments = CMCopyDictionaryOfAttachments(allocator: nil, target: sb, attachmentMode: kCMAttachmentMode_ShouldPropagate) as? [String: Any]
-                let frame = Diagnostics.Frame(ungraded: ungraded, graded: cg, pts: CMSampleBufferGetPresentationTimeStamp(sb).seconds, uptime: now,
+                let frame = Diagnostics.Frame(ungraded: ungraded, graded: cg, buffer: pb, preLook: img,
+                    pts: CMSampleBufferGetPresentationTimeStamp(sb).seconds, uptime: now, generation: generation,
                     info: ["exif": Diagnostics.plain(attachments?[kCGImagePropertyExifDictionary as String]), "filter": filter,
                            "renderEV": ev - bias, "userEV": ev, "targetBias": bias, "crop": k, "size": "\(Int(img.extent.width))x\(Int(img.extent.height))",
                            "pixelFormat": Self.fourCC(CVPixelBufferGetPixelFormatType(pb)), "domain": "ISP video, display-referred",
+                           "pixelBufferAttachments": Diagnostics.plain(CVBufferCopyAttachments(pb, .shouldPropagate) as? [String: Any]),
+                           "pixelBufferLocalAttachments": Diagnostics.plain(CVBufferCopyAttachments(pb, .shouldNotPropagate) as? [String: Any]),
                            "lookVersion": Look.version, "gradeRevision": Grade.revision])
                 lock.withLock { diagnosticFrame = frame }
             }

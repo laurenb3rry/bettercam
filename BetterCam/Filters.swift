@@ -1,17 +1,21 @@
-/// The looks offered in the camera and editor. Soleil first: the default for new captures.
+/// The looks offered in the camera and editor. V2 Spectral first: the default for new captures.
 struct Filter: Identifiable, Equatable {
     let id: String
     let name: String
 
-    static let all = Grade.Look.active.map { Filter(id: $0.id, name: $0.name) }
+    /// V2 Spectral Print is the default camera engine; V1 looks remain available in the strip.
+    static let all = V2.Profile.allCases.map { Filter(id: $0.id, name: $0.name) }
+        + Grade.Look.active.map { Filter(id: $0.id, name: $0.name) }
 
     static func named(_ id: String) -> Filter {
         all.first { $0.id == id } ?? all[0]
     }
 
-    /// A saved camera choice from revision 4 ("v1.<look>") or 5 ("v1r5.<look>") carries over to its revision-6
-    /// successor. Recipes are not migrated: a photo saved with a revision-5 look keeps rendering with it.
+    /// Migrates saved camera choices from earlier revisions or retired experiments to their current successors.
+    /// Existing photo recipes are preserved non-destructively.
     static func migrated(_ id: String) -> String {
+        if id == "v2neon.spectral" || id.hasPrefix("v2.editorial") { return V2.Profile.spectral.id }
+        if id == "v2neon.spectral.clean" { return V2.Profile.clean.id }
         let name = id.hasPrefix("v1r5.") ? String(id.dropFirst(5)) : id.hasPrefix("v1.") ? String(id.dropFirst(3)) : nil
         switch name {
         case "signature": return Grade.Look.soleil.id
