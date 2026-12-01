@@ -307,27 +307,32 @@ enum Grade {
     }
 
     static let space = CGColorSpace(name: CGColorSpace.displayP3)!
-    private static var baked: [Look: Data] = [:]
+    private static var baked: [Look: NSData] = [:]
     private static let bakeLock = NSLock()
     /// Baked once per look on first use; archived looks only when an old recipe needs them.
     static func cube(_ look: Look) -> Data {
+        cubeNSData(look) as Data
+    }
+
+    private static func cubeNSData(_ look: Look) -> NSData {
         bakeLock.lock(); defer { bakeLock.unlock() }
         if let d = baked[look] { return d }
-        let d = cubeData(look)
+        let d = cubeData(look) as NSData
         baked[look] = d
         return d
     }
 
     /// Bakes the active cubes off the main thread at launch (≈0.15 s optimized, ≈1.5 s in an unoptimized Debug build).
     static func warm() {
-        DispatchQueue.global(qos: .userInitiated).async { for look in Look.active { _ = cube(look) } }
+        DispatchQueue.global(qos: .userInitiated).async { for look in Look.active { _ = cubeNSData(look) } }
     }
 
     /// Applies the look exactly once. `data` overrides the baked cube (identity / diagnostic tests).
     static func apply(_ look: Look, to image: CIImage, data: Data? = nil) -> CIImage {
-        image.applyingFilter("CIColorCubeWithColorSpace", parameters: [
+        let cubeObj: Any = data.map { $0 as NSData } ?? cubeNSData(look)
+        return image.applyingFilter("CIColorCubeWithColorSpace", parameters: [
             "inputCubeDimension": dimension,
-            "inputCubeData": data ?? cube(look),
+            "inputCubeData": cubeObj,
             "inputColorSpace": space,
         ])
     }

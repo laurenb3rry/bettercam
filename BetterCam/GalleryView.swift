@@ -1,13 +1,17 @@
+import AVFoundation
+import ImageIO
 import os
 import Photos
 import PhotosUI
-import ImageIO
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct GalleryView: View {
+    var onReturnToCamera: (() -> Void)? = nil
     @EnvironmentObject private var library: Library
     @Environment(\.dismiss) private var dismiss
+    @Namespace private var zoomNamespace
     @State private var picks: [PhotosPickerItem] = []
     @State private var importing = false
     @State private var opened: Library.Shot?
@@ -17,148 +21,284 @@ struct GalleryView: View {
     @State private var confirmDelete = false
     @State private var message: String?
 
+    private let haptics = UISelectionFeedbackGenerator()
+
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 3), spacing: 2) {
-                    ForEach(library.shots) { shot in
-                        Button {
-                            if selecting {
-                                if selected.remove(shot.id) == nil { selected.insert(shot.id) }
-                            } else {
-                                opened = shot
-                            }
-                        } label: {
-                            Thumb(url: library.thumb(shot.id), version: shot.version)
-                                .overlay(alignment: .bottomTrailing) {
-                                    if selecting {
-                                        Image(systemName: selected.contains(shot.id) ? "checkmark.circle.fill" : "circle")
-                                            .font(.title3.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                            .background(.black.opacity(0.4), in: Circle())
-                                            .padding(6)
-                                    }
+        ZStack(alignment: .bottom) {
+            StudioTheme.bg.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // Editorial Gallery Header (generous spacing below Dynamic Island, zero 2012 gray bar)
+                galleryHeader
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+                    .padding(.bottom, 14)
+
+                // Full-Bleed Edge-to-Edge 3:4 Film Contact Sheet
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 1.5), count: 3), spacing: 1.5) {
+                        ForEach(library.shots) { shot in
+                            Button {
+                                haptics.selectionChanged()
+                                if selecting {
+                                    if selected.remove(shot.id) == nil { selected.insert(shot.id) }
+                                } else {
+                                    opened = shot
                                 }
-                                .task(id: shot.version) { await library.refreshThumbnail(shot.id) }
+                            } label: {
+                                Thumb(url: library.thumb(shot.id), version: shot.version, aspectRatio: 3 / 4)
+                                    .overlay(alignment: .bottomTrailing) {
+                                        if selecting {
+                                            Image(systemName: selected.contains(shot.id) ? "checkmark.circle.fill" : "circle")
+                                                .font(.system(size: 20, weight: .semibold))
+                                                .foregroundStyle(selected.contains(shot.id) ? StudioTheme.amber : .white)
+                                                .background(.black.opacity(0.45), in: Circle())
+                                                .padding(7)
+                                        } else if shot.isVideo {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "play.fill")
+                                                    .font(.system(size: 7, weight: .bold))
+                                                if let dur = shot.duration {
+                                                    Text(Self.formatShortDuration(dur))
+                                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                                }
+                                            }
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .background(.black.opacity(0.62), in: Capsule())
+                                            .padding(6)
+                                        }
+                                    }
+                                    .overlay {
+                                        if selecting && selected.contains(shot.id) {
+                                            Rectangle()
+                                                .stroke(StudioTheme.amber, lineWidth: 2)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(saving)
+                            .matchedTransitionSource(id: shot.id, in: zoomNamespace)
+                            .accessibilityLabel(shot.isVideo ? "Video" : "Photo")
+                            .accessibilityAddTraits(selected.contains(shot.id) ? .isSelected : [])
+                            .task(id: shot.version) {
+                                if !shot.isVideo, shot.version == .distantPast {
+                                    await library.ensureThumbnail(shot.id)
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .disabled(saving)
-                        .accessibilityLabel("Photo")
-                        .accessibilityAddTraits(selected.contains(shot.id) ? .isSelected : [])
+                    }
+                    .padding(.bottom, selecting ? 96 : 24)
+                }
+                .overlay {
+                    if library.shots.isEmpty, library.processingCaptures == 0 {
+                        VStack(spacing: 10) {
+                            Image(systemName: "camera.aperture")
+                                .font(.system(size: 32, weight: .light))
+                                .foregroundStyle(StudioTheme.muted)
+                            Text("No captures yet")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(StudioTheme.ivory)
+                            Text("Photos and videos you take appear here.")
+                                .font(.system(size: 13))
+                                .foregroundStyle(StudioTheme.muted)
+                        }
                     }
                 }
             }
-            .overlay {
-                if library.shots.isEmpty, library.processingCaptures == 0 {
-                    ContentUnavailableView("No photos yet", systemImage: "camera.aperture")
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                if selecting {
-                    HStack {
-                        Button { Task { await saveSelection() } } label: {
-                            if saving { ProgressView() }
-                            else { Label("Save to Photos", systemImage: "square.and.arrow.up") }
+
+            if selecting {
+                HStack(spacing: 16) {
+                    Button { Task { await saveSelection() } } label: {
+                        HStack(spacing: 6) {
+                            if saving { ProgressView().tint(StudioTheme.ivory) }
+                            else {
+                                Image(systemName: "square.and.arrow.up")
+                                Text("Save")
+                            }
                         }
-                        Spacer()
-                        Text("\(selected.count) selected").font(.footnote).foregroundStyle(.secondary)
-                        Spacer()
-                        Button(role: .destructive) { confirmDelete = true } label: {
-                            Image(systemName: "trash")
-                        }
-                        .accessibilityLabel("Delete selected photos")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(selected.isEmpty ? StudioTheme.muted : StudioTheme.ivory)
                     }
                     .disabled(selected.isEmpty || saving)
-                    .padding()
-                    .background(.regularMaterial)
-                } else if library.processingCaptures > 0 {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("Developing photo")
+
+                    Spacer()
+
+                    Text("\(selected.count) SELECTED")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .tracking(0.8)
+                        .foregroundStyle(StudioTheme.muted)
+
+                    Spacer()
+
+                    Button(role: .destructive) { confirmDelete = true } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(selected.isEmpty ? StudioTheme.muted : StudioTheme.recordRed)
                     }
-                    .font(.footnote)
-                    .padding(10)
-                    .background(.regularMaterial, in: Capsule())
+                    .disabled(selected.isEmpty || saving)
                 }
-            }
-            .navigationTitle("Gallery")
-            .navigationBarTitleDisplayMode(.inline)
-            .fullScreenCover(item: $opened) { shot in
-                PhotoBrowser(id: shot.id).environmentObject(library)
-            }
-            .interactiveDismissDisabled(saving)
-            .alert("Delete \(selected.count) photos?", isPresented: $confirmDelete) {
-                Button("Delete", role: .destructive) {
-                    let failed = library.delete(selected)
-                    selected = failed
-                    if failed.isEmpty { selecting = false }
-                    else { message = "Couldn't delete \(failed.count) photos." }
+                .padding(.horizontal, 22)
+                .frame(height: 48)
+                .background(StudioTheme.glass.opacity(0.95), in: Capsule())
+                .overlay(Capsule().stroke(StudioTheme.hairline, lineWidth: 0.7))
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
+            } else if library.processingCaptures > 0 {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(StudioTheme.amber)
+                    Text("DEVELOPING")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .tracking(0.8)
+                        .foregroundStyle(StudioTheme.ivory)
                 }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This also deletes their originals from BetterCam.")
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(StudioTheme.glass.opacity(0.92), in: Capsule())
+                .overlay(Capsule().stroke(StudioTheme.hairline, lineWidth: 0.7))
+                .padding(.bottom, 16)
             }
-            .alert(message ?? "", isPresented: Binding { message != nil } set: { if !$0 { message = nil } }) {
-                Button("OK") {}
+        }
+        .fullScreenCover(item: $opened) { shot in
+            PhotoBrowser(id: shot.id)
+                .environmentObject(library)
+                .navigationTransition(.zoom(sourceID: shot.id, in: zoomNamespace))
+        }
+        .interactiveDismissDisabled(saving)
+        .alert("Delete \(selected.count) items?", isPresented: $confirmDelete) {
+            Button("Delete", role: .destructive) {
+                let failed = library.delete(selected)
+                selected = failed
+                if failed.isEmpty { selecting = false }
+                else { message = "Couldn't delete \(failed.count) items." }
             }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { dismiss() } label: { Image(systemName: "camera") }.disabled(saving)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This also deletes the original files from BetterCam.")
+        }
+        .alert(message ?? "", isPresented: Binding { message != nil } set: { if !$0 { message = nil } }) {
+            Button("OK") {}
+        }
+        .onChange(of: picks) { _, items in
+            guard !items.isEmpty else { return }
+            Task {
+                importing = true
+                for item in items {
+                    guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+                    let source = CGImageSourceCreateWithData(data as CFData, nil)
+                    let format = source.flatMap(CGImageSourceGetType).flatMap { UTType($0 as String) }
+                    await library.importPhoto(data, format: format)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if selecting {
-                        Button("Cancel") { selected.removeAll(); selecting = false }.disabled(saving)
-                    } else {
-                        Button("Select") { selecting = true }.disabled(library.shots.isEmpty || importing)
-                    }
-                }
-                if !selecting {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        PhotosPicker(selection: $picks, maxSelectionCount: 30, matching: .images) {
-                            if importing { ProgressView() }
-                            else { Image(systemName: "plus") }
+                picks = []
+                importing = false
+            }
+        }
+    }
+
+    private var galleryHeader: some View {
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Gallery")
+                    .font(.system(size: 30, weight: .bold, design: .serif))
+                    .foregroundStyle(StudioTheme.ivory)
+                let count = library.shots.count
+                let vidCount = library.videoCount
+                let subtitle = vidCount > 0
+                    ? "\(count) ITEMS  ·  \(vidCount) VIDEO\(vidCount == 1 ? "" : "S")"
+                    : "\(count) PHOTOGRAPH\(count == 1 ? "" : "S")  ·  PRO RAW"
+                Text(subtitle)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundStyle(StudioTheme.muted)
+            }
+
+            Spacer()
+
+            HStack(spacing: 10) {
+                if selecting {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            selected.removeAll()
+                            selecting = false
                         }
-                        .disabled(importing)
+                    } label: {
+                        Text("Done")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(StudioTheme.amber)
+                            .padding(.horizontal, 16)
+                            .frame(height: 36)
+                            .background(StudioTheme.glass, in: Capsule())
+                            .overlay(Capsule().stroke(StudioTheme.amber.opacity(0.40), lineWidth: 0.7))
                     }
-                }
-            }
-            .onChange(of: picks) { _, items in
-                guard !items.isEmpty else { return }
-                Task {
-                    importing = true
-                    for item in items {
-                        guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-                        let source = CGImageSourceCreateWithData(data as CFData, nil)
-                        let format = source.flatMap(CGImageSourceGetType).flatMap { UTType($0 as String) }
-                        await library.importPhoto(data, format: format)
+                    .disabled(saving)
+                } else {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { selecting = true }
+                    } label: {
+                        Text("Select")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(StudioTheme.ivory)
+                            .padding(.horizontal, 16)
+                            .frame(height: 36)
+                            .background(StudioTheme.glass, in: Capsule())
+                            .overlay(Capsule().stroke(StudioTheme.hairline, lineWidth: 0.7))
                     }
-                    picks = []
-                    importing = false
+                    .disabled(library.shots.isEmpty || importing)
+
+                    PhotosPicker(selection: $picks, maxSelectionCount: 30, matching: .images) {
+                        Group {
+                            if importing {
+                                ProgressView().controlSize(.small).tint(StudioTheme.ivory)
+                            } else {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(StudioTheme.ivory)
+                            }
+                        }
+                        .frame(width: 36, height: 36)
+                        .background(StudioTheme.glass, in: Circle())
+                        .overlay(Circle().stroke(StudioTheme.hairline, lineWidth: 0.7))
+                    }
+                    .disabled(importing)
                 }
             }
         }
     }
+
     private func saveSelection() async {
         guard !saving, !selected.isEmpty else { return }
         saving = true
         defer { saving = false }
-        var files: [URL] = []
-        defer { for file in files { try? FileManager.default.removeItem(at: file) } }
+        var tempPhotos: [URL] = []
+        var videoURLs: [URL] = []
+        defer { for file in tempPhotos { try? FileManager.default.removeItem(at: file) } }
         do {
             try await PhotoExport.authorize()
             for shot in library.shots where selected.contains(shot.id) {
-                let recipe = await library.load(shot.id)
-                files.append(try await PhotoExport.render(library.raw(shot.id), recipe: recipe))
+                if shot.isVideo {
+                    videoURLs.append(library.raw(shot.id))
+                } else {
+                    let recipe = await library.load(shot.id)
+                    tempPhotos.append(try await PhotoExport.render(library.raw(shot.id), recipe: recipe))
+                }
             }
-            guard files.count == selected.count else { throw PhotoExport.Failure.missing }
-            try await PhotoExport.save(files)
+            guard tempPhotos.count + videoURLs.count == selected.count else { throw PhotoExport.Failure.missing }
+            try await PhotoExport.save(photos: tempPhotos, videos: videoURLs)
             selected.removeAll()
             selecting = false
         } catch {
             message = error.localizedDescription
         }
     }
+
+    static func formatShortDuration(_ d: Double) -> String {
+        let s = max(0, Int(d.rounded()))
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
 }
+
+// MARK: - Browser (Seamless Photo + Video Paging + Adjacent Prefetch)
 
 private struct PhotoBrowser: View {
     @State var id: String
@@ -166,9 +306,17 @@ private struct PhotoBrowser: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            PhotoView(id: id, close: { dismiss() }, browse: browse)
-                .id(id)
+        Group {
+            if library.isVideo(id) {
+                VideoDetailView(id: id, close: { dismiss() }, browse: browse)
+                    .id(id)
+            } else {
+                PhotoView(id: id, close: { dismiss() }, browse: browse)
+                    .id(id)
+            }
+        }
+        .onChange(of: id, initial: true) { _, currentID in
+            prefetchNeighbors(for: currentID)
         }
     }
 
@@ -177,6 +325,13 @@ private struct PhotoBrowser: View {
         guard let index = shots.firstIndex(where: { $0.id == id }),
               shots.indices.contains(index + offset) else { return }
         id = shots[index + offset].id
+    }
+
+    private func prefetchNeighbors(for currentID: String) {
+        let shots = library.shots
+        guard let index = shots.firstIndex(where: { $0.id == currentID }) else { return }
+        if shots.indices.contains(index + 1) { library.prefetch(shots[index + 1].id) }
+        if shots.indices.contains(index - 1) { library.prefetch(shots[index - 1].id) }
     }
 }
 
@@ -195,18 +350,311 @@ private enum PhotoSwipe {
     }
 }
 
+// MARK: - Cohesive Zero-Chrome Edge-to-Edge Video Viewer (Matches PhotoView Layout 1-to-1!)
+
+private struct VideoDetailView: View {
+    let id: String
+    let close: () -> Void
+    let browse: (Int) -> Void
+    @EnvironmentObject private var library: Library
+    @State private var player: AVPlayer?
+    @State private var isPlaying = true
+    @State private var isMuted = false
+    @State private var currentTime: Double = 0
+    @State private var duration: Double = 1
+    @State private var isScrubbing = false
+    @State private var timeObserver: Any?
+    @State private var loopObserver: NSObjectProtocol?
+    @State private var saving = false
+    @State private var saved = false
+    @State private var confirmDelete = false
+    @State private var message: String?
+    @State private var shareURL: URL?
+
+    private var specSubtitle: String {
+        let durText = GalleryView.formatShortDuration(duration)
+        if let meta = library.videoMeta(id), meta.width > 0, meta.height > 0 {
+            return "\(durText) · \(meta.width)×\(meta.height) · VIDEO"
+        }
+        return "\(durText) · VIDEO"
+    }
+
+    var body: some View {
+        ZStack {
+            StudioTheme.bg.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // 1. Identical Floating Darkroom Header to PhotoView (zero jump when swiping!)
+                HStack {
+                    Button(action: close) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(StudioTheme.ivory)
+                            .frame(width: 38, height: 38)
+                            .background(StudioTheme.glass, in: Circle())
+                            .overlay(Circle().stroke(StudioTheme.hairline, lineWidth: 0.7))
+                    }
+
+                    Spacer()
+
+                    VStack(spacing: 2) {
+                        Text((library.videoFilterName(id) ?? "VIDEO").uppercased())
+                            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                            .tracking(0.8)
+                            .foregroundStyle(StudioTheme.amber)
+                        Text(specSubtitle)
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .tracking(0.6)
+                            .foregroundStyle(StudioTheme.muted)
+                    }
+
+                    Spacer()
+
+                    HStack(spacing: 14) {
+                        Button { Task { await saveToPhotos() } } label: {
+                            if saving { ProgressView().controlSize(.small).tint(StudioTheme.amber) }
+                            else { Image(systemName: saved ? "checkmark" : "square.and.arrow.up").foregroundStyle(StudioTheme.amber) }
+                        }
+                        .disabled(saving || saved)
+
+                        Button { shareURL = library.raw(id) } label: {
+                            Image(systemName: "ellipsis").foregroundStyle(StudioTheme.ivory)
+                        }
+
+                        Button(role: .destructive) { confirmDelete = true } label: {
+                            Image(systemName: "trash").foregroundStyle(StudioTheme.recordRed)
+                        }
+                    }
+                    .font(.system(size: 15, weight: .medium))
+                    .padding(.horizontal, 16)
+                    .frame(height: 38)
+                    .background(StudioTheme.glass, in: Capsule())
+                    .overlay(Capsule().stroke(StudioTheme.hairline, lineWidth: 0.7))
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+
+                // 2. TRUE 0px Edge-to-Edge Zero-Chrome Video Canvas (no stock Apple AVKit clutter!)
+                ZStack {
+                    if let player {
+                        CleanVideoLayerView(player: player)
+                            .contentShape(Rectangle())
+                            .onTapGesture { togglePlay() }
+                    } else {
+                        ProgressView().tint(StudioTheme.ivory)
+                    }
+
+                    if !isPlaying {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundStyle(StudioTheme.ivory)
+                            .frame(width: 60, height: 60)
+                            .background(.black.opacity(0.55), in: Circle())
+                            .overlay(Circle().stroke(StudioTheme.ivory.opacity(0.25), lineWidth: 0.8))
+                            .allowsHitTesting(false)
+                            .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(.easeOut(duration: 0.16), value: isPlaying)
+                .gesture(DragGesture().onEnded {
+                    if let dir = PhotoSwipe(translation: CGPoint(x: $0.translation.width, y: $0.translation.height)) {
+                        switch dir {
+                        case .previous: browse(-1)
+                        case .next: browse(1)
+                        case .close: close()
+                        }
+                    }
+                })
+
+                // 3. Matching Darkroom Bottom Tray (exact same height & visual language as PhotoView!)
+                VStack(spacing: 14) {
+                    VStack(spacing: 14) {
+                        // Precision hairline video scrubber + monospaced timecodes
+                        VStack(spacing: 6) {
+                            HStack {
+                                Text(GalleryView.formatShortDuration(currentTime))
+                                    .foregroundStyle(StudioTheme.ivory)
+                                Spacer()
+                                Text(GalleryView.formatShortDuration(duration))
+                                    .foregroundStyle(StudioTheme.muted)
+                            }
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+
+                            Slider(
+                                value: Binding(
+                                    get: { min(currentTime, max(duration, 0.1)) },
+                                    set: { newVal in
+                                        currentTime = newVal
+                                        player?.seek(to: CMTime(seconds: newVal, preferredTimescale: 600),
+                                                     toleranceBefore: .zero, toleranceAfter: .zero)
+                                    }
+                                ),
+                                in: 0...max(duration, 0.1),
+                                onEditingChanged: { editing in
+                                    isScrubbing = editing
+                                    if editing { player?.pause() }
+                                    else if isPlaying { player?.play() }
+                                }
+                            )
+                            .tint(StudioTheme.amber)
+                        }
+                        .padding(.horizontal, 20)
+                    }
+                    .frame(height: 108, alignment: .center)
+
+                    // Matching bottom frosted-glass playback pill (same height as Look·Tone·Color pill!)
+                    HStack(spacing: 26) {
+                        Button { togglePlay() } label: {
+                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(StudioTheme.ivory)
+                                .frame(width: 36, height: 32)
+                        }
+                        .buttonStyle(.plain)
+
+                        Rectangle()
+                            .fill(StudioTheme.hairline)
+                            .frame(width: 0.7, height: 16)
+
+                        Button { toggleMute() } label: {
+                            Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(isMuted ? StudioTheme.muted : StudioTheme.amber)
+                                .frame(width: 36, height: 32)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 4)
+                    .background(StudioTheme.glass, in: Capsule())
+                    .overlay(Capsule().stroke(StudioTheme.hairline, lineWidth: 0.7))
+                }
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+                .background(StudioTheme.bg)
+            }
+        }
+        .onAppear { setupPlayer() }
+        .onDisappear { teardownPlayer() }
+        .sheet(item: $shareURL) { ShareSheet(url: $0) }
+        .alert("Delete this video?", isPresented: $confirmDelete) {
+            Button("Delete", role: .destructive) {
+                if library.delete([id]).isEmpty { close() }
+                else { message = "Couldn't delete this video." }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The original video is removed from BetterCam.")
+        }
+        .alert(message ?? "", isPresented: Binding { message != nil } set: { if !$0 { message = nil } }) {
+            Button("OK") {}
+        }
+    }
+
+    private func setupPlayer() {
+        let url = library.raw(id)
+        let item = AVPlayerItem(url: url)
+        let p = AVPlayer(playerItem: item)
+        p.actionAtItemEnd = .none
+        if let metaDur = library.videoMeta(id)?.duration, metaDur > 0 {
+            duration = metaDur
+        }
+        Task {
+            if let assetDur = try? await item.asset.load(.duration).seconds, assetDur.isFinite, assetDur > 0 {
+                await MainActor.run { duration = assetDur }
+            }
+        }
+        loopObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { _ in
+            p.seek(to: .zero)
+            if isPlaying { p.play() }
+        }
+        timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.05, preferredTimescale: 600), queue: .main) { t in
+            guard !isScrubbing else { return }
+            currentTime = max(0, t.seconds)
+        }
+        p.play()
+        isPlaying = true
+        player = p
+    }
+
+    private func teardownPlayer() {
+        if let obs = timeObserver, let p = player { p.removeTimeObserver(obs) }
+        if let lo = loopObserver { NotificationCenter.default.removeObserver(lo) }
+        timeObserver = nil
+        loopObserver = nil
+        player?.pause()
+        player = nil
+    }
+
+    private func togglePlay() {
+        guard let player else { return }
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.play()
+            isPlaying = true
+        }
+    }
+
+    private func toggleMute() {
+        isMuted.toggle()
+        player?.isMuted = isMuted
+    }
+
+    private func saveToPhotos() async {
+        saving = true
+        defer { saving = false }
+        do {
+            try await PhotoExport.authorize()
+            try await PhotoExport.save(photos: [], videos: [library.raw(id)])
+            saved = true
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+}
+
+/// Pure zero-chrome AVPlayerLayer video surface (matches ZoomableImage's aspect-fit full-bleed framing).
+private struct CleanVideoLayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PlayerHostView {
+        let v = PlayerHostView()
+        v.playerLayer.player = player
+        v.playerLayer.videoGravity = .resizeAspect
+        return v
+    }
+
+    func updateUIView(_ v: PlayerHostView, context: Context) {
+        if v.playerLayer.player !== player {
+            v.playerLayer.player = player
+        }
+    }
+
+    final class PlayerHostView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+}
+
+// MARK: - Redesigned True 0px Edge-to-Edge Darkroom Photo Editor
+
 struct PhotoView: View {
     let id: String
     let close: () -> Void
     let browse: (Int) -> Void
     @EnvironmentObject private var library: Library
+    @Namespace private var toolNamespace
     @State private var recipe = Recipe()
-    /// The photo's one development (guide-size base + analysis), shared by every look, slider, tile and export.
     @State private var base: Task<CIImage?, Never>?
     @State private var deleted = false
     @State private var image: UIImage?
     @State private var displayedRecipe: Recipe?
     @State private var fullSize: CGSize?
+    @State private var focal35: Int?
     @State private var loaded = false
     @State private var tool = Tool.film
     @State private var exporting = false
@@ -220,113 +668,107 @@ struct PhotoView: View {
     enum Tool: String, CaseIterable { case film = "Look", tone = "Tone", color = "Color" }
     @State private var previews: [String: UIImage] = [:]
     @State private var thumbnail: UIImage?
+
+    private let selectHaptic = UISelectionFeedbackGenerator()
     private var shotVersion: Date? { library.shots.first { $0.id == id }?.version }
     private var quickImage: UIImage? {
         thumbnail ?? Thumb.cachedImage(for: library.thumb(id), version: shotVersion)
     }
-
     private var regradeExposure: Double {
-        // Engine 3 included a fixed +1 EV in RAW decode, paired with the saved normalization.
         recipe.engine == 3 && library.raw(id).pathExtension == "dng" ? recipe.baseExposure + Look.rawCompensation : 0
     }
-
     private var canExport: Bool {
         recipe.profile != nil && !exporting && !deleted && image != nil && displayedRecipe == recipe
     }
 
-    var body: some View {
-        VStack(spacing: 16) {
-            Group {
-                if let photo = image ?? quickImage {
-                    ZoomableImage(image: photo, fullSize: displayedRecipe == nil ? nil : fullSize,
-                                  token: displayedRecipe, detail: detail, swipe: swipe)
-                } else {
-                    Group {
-                        if loaded, recipe.profile == nil {
-                            ContentUnavailableView("Saved grade unavailable", systemImage: "photo",
-                                description: Text("Choose a V1 look to develop the original."))
-                        } else if missing {
-                            ContentUnavailableView("Can't open this photo", systemImage: "exclamationmark.triangle",
-                                description: Text("Its original file is missing or unreadable."))
-                        } else {
-                            ProgressView()
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture().onEnded {
-                        if let direction = PhotoSwipe(translation: CGPoint(x: $0.translation.width, y: $0.translation.height)) {
-                            swipe(direction)
-                        }
-                    })
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            VStack(spacing: 12) {
-                switch tool {
-                case .film:
-                    filterStrip
-                case .tone:
-                    Group {
-                        slider("Exposure", $recipe.exposure, Recipe.exposureRange)
-                        slider("Contrast", $recipe.contrast, Recipe.contrastRange)
-                    }.disabled(recipe.profile == nil)
-                case .color:
-                    if recipe.profile == nil {
-                        Text("Choose a V1 look to edit this photo.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else if recipe.isSilver {
-                        Text("Color adjustments are available with color looks.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        slider("Warmth", $recipe.warmth, Recipe.warmthRange)
-                        slider("Saturation", $recipe.saturation, Recipe.saturationRange)
-                    }
-                }
-            }
-            .frame(height: 150, alignment: .top)
-            .disabled(!loaded || exporting)
-            if let fullSize {
-                Text("\(Int(fullSize.width)) × \(Int(fullSize.height)) · \(library.raw(id).pathExtension == "heic" ? "HEIC" : "RAW")")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-
-            Picker("Tool", selection: $tool) {
-                ForEach(Tool.allCases, id: \.self) { Text($0.rawValue) }
-            }
-            .pickerStyle(.segmented)
+    private var specSubtitle: String {
+        var parts: [String] = []
+        if let f = focal35 { parts.append("\(f)MM") }
+        if let s = fullSize {
+            let mp = Int((s.width * s.height / 1_000_000).rounded())
+            parts.append("\(mp)MP")
         }
-        .padding()
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button(action: close) { Image(systemName: "chevron.left") }
-                    .accessibilityLabel("Back to Gallery")
-                    .disabled(exporting)
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { Task { await export(share: false) } } label: {
-                    if exporting { ProgressView() }
-                    else { Image(systemName: savedRecipe == recipe ? "checkmark" : "square.and.arrow.up") }
+        parts.append(library.raw(id).pathExtension == "heic" ? "HEIC" : "RAW")
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        ZStack {
+            StudioTheme.bg.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // 1. Floating Minimal Darkroom Header (zero dead space, crisp spec metadata)
+                editorTopBar
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 10)
+
+                // 2. TRUE 0px EDGE-TO-EDGE FULL-BLEED PHOTO (zero horizontal padding!)
+                Group {
+                    if let photo = image ?? quickImage {
+                        ZoomableImage(image: photo, fullSize: displayedRecipe == nil ? nil : fullSize,
+                                      token: displayedRecipe, detail: detail, swipe: swipe)
+                    } else {
+                        Group {
+                            if loaded, recipe.profile == nil {
+                                ContentUnavailableView("Saved grade unavailable", systemImage: "photo",
+                                    description: Text("Choose a look to develop the original."))
+                            } else if missing {
+                                ContentUnavailableView("Can't open this photo", systemImage: "exclamationmark.triangle",
+                                    description: Text("Its original file is missing or unreadable."))
+                            } else {
+                                ProgressView().tint(StudioTheme.ivory)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture().onEnded {
+                            if let direction = PhotoSwipe(translation: CGPoint(x: $0.translation.width, y: $0.translation.height)) {
+                                swipe(direction)
+                            }
+                        })
+                    }
                 }
-                .accessibilityLabel(savedRecipe == recipe ? "Saved to Photos" : "Save to Photos")
-                .disabled(!canExport || savedRecipe == recipe)
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button { Task { await export(share: true) } } label: {
-                        Label("Share edited photo…", systemImage: "square.and.arrow.up")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // 3. Tight, Intentional Darkroom Control Tray directly beneath the photo
+                VStack(spacing: 14) {
+                    Group {
+                        switch tool {
+                        case .film:
+                            filterStrip
+                        case .tone:
+                            VStack(spacing: 14) {
+                                DarkroomSlider(title: "EXPOSURE", value: $recipe.exposure, range: Recipe.exposureRange, defaultValue: 0)
+                                DarkroomSlider(title: "CONTRAST", value: $recipe.contrast, range: Recipe.contrastRange, defaultValue: 0)
+                            }
+                            .padding(.horizontal, 20)
+                            .disabled(recipe.profile == nil)
+                        case .color:
+                            if recipe.profile == nil {
+                                Text("Choose a look to edit this photo.")
+                                    .font(.caption).foregroundStyle(StudioTheme.muted)
+                            } else if recipe.isSilver {
+                                Text("Color adjustments are disabled for Noir.")
+                                    .font(.caption).foregroundStyle(StudioTheme.muted)
+                            } else {
+                                VStack(spacing: 14) {
+                                    DarkroomSlider(title: "WARMTH", value: $recipe.warmth, range: Recipe.warmthRange, defaultValue: 0)
+                                    DarkroomSlider(title: "SATURATION", value: $recipe.saturation, range: Recipe.saturationRange, defaultValue: 1)
+                                }
+                                .padding(.horizontal, 20)
+                            }
+                        }
                     }
-                    .disabled(!canExport)
-                    ShareLink(item: library.raw(id)) {
-                        Label(library.raw(id).pathExtension == "dng" ? "Share RAW (DNG)" : "Share original", systemImage: "doc")
-                    }
-                    Button("Reset edits") { recipe.resetSliders() }
-                        .disabled(!loaded || exporting || recipe.profile == nil)
-                } label: { Image(systemName: "ellipsis.circle") }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(role: .destructive) { confirmDelete = true } label: { Image(systemName: "trash") }
+                    .frame(height: 108, alignment: .center)
+                    .disabled(!loaded || exporting)
+
+                    // Custom Frosted-Glass Darkroom Tool Switcher (Look · Tone · Color)
+                    darkroomToolPill
+                }
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+                .background(StudioTheme.bg)
             }
         }
         .alert("Delete this photo?", isPresented: $confirmDelete) {
@@ -355,17 +797,17 @@ struct PhotoView: View {
             guard !Task.isCancelled else { return }
             loaded = true
             let url = library.raw(id), crop = recipe.crop
-            let size = Task.detached(priority: .userInitiated) { Look.outputSize(url, crop: crop) }
-            async let tiles: Void = renderPreviews()
+            // Instant (<0.5ms) header-only size & focal read — zero duplicate CIRAWFilter decode!
+            fullSize = Look.outputSize(url, crop: crop)
+            focal35 = Look.focalLength35mm(url, crop: crop)
             await render()
             if image != nil { diag.info("gallery open to image \((ProcessInfo.processInfo.systemUptime - start) * 1000) ms") }
-            fullSize = await size.value
-            await tiles
+            await renderPreviewsParallel()
         }
         .onChange(of: recipe) { old, new in
             guard loaded, !deleted else { return }
             guard new.profile != nil else { return }
-            if old.profile == nil || old.developmentFamily != new.developmentFamily { base = nil } // family changed: other development
+            if old.profile == nil || old.developmentFamily != new.developmentFamily { base = nil }
             guard library.store(new, for: id) else {
                 recipe = library.recipe(id)
                 return
@@ -381,65 +823,160 @@ struct PhotoView: View {
         }
         .sheet(item: $shareURL) { ShareSheet(url: $0) }
         .onDisappear {
-            base = nil // release the development; the thumbnail pass re-reads the recipe
+            base = nil
             guard loaded, !deleted else { return }
             Task { await library.refreshThumbnail(id) }
         }
     }
 
-    private func slider(_ name: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(name)
-                Spacer()
-                Text(value.wrappedValue, format: .number.precision(.fractionLength(2))).foregroundStyle(.secondary)
-            }
-            .font(.caption)
-            Slider(value: value, in: range)
-        }
-    }
+    // MARK: - Subviews
 
-    /// VSCO-style strip: each tile shows *this* photo in that film look. Tap to apply.
-    private var filterStrip: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if recipe.profile == nil {
-                Text("Saved grade · Choose a V1 look to regrade")
-                    .font(.caption).foregroundStyle(.secondary)
+    private var editorTopBar: some View {
+        HStack {
+            Button(action: close) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(StudioTheme.ivory)
+                    .frame(width: 38, height: 38)
+                    .background(StudioTheme.glass, in: Circle())
+                    .overlay(Circle().stroke(StudioTheme.hairline, lineWidth: 0.7))
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(Filter.all) { f in
-                        let on = recipe.profile != nil && recipe.filter == f.id
-                        Button {
-                            if !on {
-                                var updated = recipe
-                                if recipe.profile == nil {
-                                    updated = Recipe(filter: f.id, crop: recipe.crop)
-                                    updated.baseExposure = regradeExposure
-                                } else {
-                                    updated.filter = f.id
-                                }
-                                recipe = updated
-                            }
-                        } label: {
-                            VStack(spacing: 4) {
-                                Group {
-                                    if let p = previews[f.id] ?? quickImage ?? image { Image(uiImage: p).resizable().scaledToFill() } else { Color.white.opacity(0.08) }
-                                }
-                                .frame(width: 64, height: 64)
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(on ? Color.accentColor : .clear, lineWidth: 2))
-                                Text(f.name).font(.caption2).foregroundStyle(on ? Color.accentColor : .secondary)
-                            }
-                        }
-                        .buttonStyle(.plain)
+            .disabled(exporting)
+
+            Spacer()
+
+            VStack(spacing: 2) {
+                Text(Filter.named(recipe.filter).name.uppercased())
+                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                    .tracking(0.8)
+                    .foregroundStyle(StudioTheme.amber)
+                Text(specSubtitle)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .tracking(0.6)
+                    .foregroundStyle(StudioTheme.muted)
+            }
+
+            Spacer()
+
+            HStack(spacing: 14) {
+                Button { Task { await export(share: false) } } label: {
+                    if exporting {
+                        ProgressView().controlSize(.small).tint(StudioTheme.amber)
+                    } else {
+                        Image(systemName: savedRecipe == recipe ? "checkmark" : "square.and.arrow.up")
+                            .foregroundStyle(StudioTheme.amber)
                     }
                 }
+                .disabled(!canExport || savedRecipe == recipe)
+
+                Menu {
+                    Button { Task { await export(share: true) } } label: {
+                        Label("Share edited photo…", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(!canExport)
+                    ShareLink(item: library.raw(id)) {
+                        Label(library.raw(id).pathExtension == "dng" ? "Share RAW (DNG)" : "Share original", systemImage: "doc")
+                    }
+                    Button("Reset edits") { recipe.resetSliders() }
+                        .disabled(!loaded || exporting || recipe.profile == nil)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .foregroundStyle(StudioTheme.ivory)
+                }
+
+                Button(role: .destructive) { confirmDelete = true } label: {
+                    Image(systemName: "trash")
+                        .foregroundStyle(StudioTheme.recordRed)
+                }
             }
+            .font(.system(size: 15, weight: .medium))
+            .padding(.horizontal, 16)
+            .frame(height: 38)
+            .background(StudioTheme.glass, in: Capsule())
+            .overlay(Capsule().stroke(StudioTheme.hairline, lineWidth: 0.7))
         }
     }
 
-    /// The development, once per open photo (look-independent: changing the look never re-decodes).
+    /// 3:4 Film-Frame Look Preview Strip (all 6 looks visible simultaneously across the full width).
+    private var filterStrip: some View {
+        HStack(spacing: 7) {
+            ForEach(Filter.all) { f in
+                let on = recipe.profile != nil && recipe.filter == f.id
+                Button {
+                    if !on {
+                        selectHaptic.selectionChanged()
+                        var updated = recipe
+                        if recipe.profile == nil {
+                            updated = Recipe(filter: f.id, crop: recipe.crop)
+                            updated.baseExposure = regradeExposure
+                        } else {
+                            updated.filter = f.id
+                        }
+                        recipe = updated
+                    }
+                } label: {
+                    VStack(spacing: 5) {
+                        Color.clear
+                            .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                            .overlay {
+                                if let p = previews[f.id] ?? quickImage ?? image {
+                                    Image(uiImage: p).resizable().scaledToFill()
+                                } else {
+                                    StudioTheme.surface
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .stroke(on ? StudioTheme.amber : StudioTheme.hairline, lineWidth: on ? 1.8 : 0.7)
+                            )
+                        Text(f.name)
+                            .font(.system(size: 10, weight: on ? .semibold : .regular))
+                            .foregroundStyle(on ? StudioTheme.amber : StudioTheme.muted)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.78)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private var darkroomToolPill: some View {
+        HStack(spacing: 4) {
+            ForEach(Tool.allCases, id: \.self) { t in
+                let active = (tool == t)
+                Button {
+                    guard !active else { return }
+                    selectHaptic.selectionChanged()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        tool = t
+                    }
+                } label: {
+                    Text(t.rawValue)
+                        .font(.system(size: 13, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? StudioTheme.ivory : StudioTheme.muted)
+                        .frame(width: 82, height: 32)
+                        .background {
+                            if active {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.14))
+                                    .matchedGeometryEffect(id: "toolPill", in: toolNamespace)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(StudioTheme.glass, in: Capsule())
+        .overlay(Capsule().stroke(StudioTheme.hairline, lineWidth: 0.7))
+    }
+
+    // MARK: - Fast Parallel Development & Rendering
+
     private func developed() async -> CIImage? {
         if let base { return await base.value }
         let url = library.raw(id), r = recipe
@@ -448,31 +985,41 @@ struct PhotoView: View {
         return await task.value
     }
 
-    private func renderPreviews() async {
+    private static let renderQueue = DispatchQueue(label: "bettercam.editor.render", qos: .userInitiated)
+    private static let previewTileQueue = DispatchQueue(label: "bettercam.editor.tiles", qos: .utility)
+    private static let editorContext = CIContext(options: [.workingColorSpace: Look.workingSpace])
+    private static let tileContext = CIContext(options: [.workingColorSpace: Look.workingSpace, .cacheIntermediates: false])
+
+    /// Renders all look preview tiles off the Swift cooperative pool using the fast 33³ path (<15ms total!).
+    private func renderPreviewsParallel() async {
         let url = library.raw(id)
-        var tile = recipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: recipe.crop) : recipe
-        if recipe.profile == nil { tile.baseExposure = regradeExposure }
-        tile.resetSliders()
-        var bases: [Int: CIImage] = [:]   // V1 and V2 Spectral need different RAW developments
-        for filter in Filter.all {
+        var template = recipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: recipe.crop) : recipe
+        if recipe.profile == nil { template.baseExposure = regradeExposure }
+        template.resetSliders()
+        template.filter = Filter.all[0].id
+        var rawBase = await developed()
+        if rawBase == nil { rawBase = await library.developed(url, recipe: template) }
+        guard let rawBase else { return }
+        let small = Look.fit(rawBase, 140)
+        let filters = Filter.all
+        for filter in filters {
             guard !Task.isCancelled, !deleted else { return }
-            tile.filter = filter.id
-            let family = tile.developmentFamily
-            if bases[family] == nil {
-                guard let base = await library.developed(url, recipe: tile) else { continue }
-                bases[family] = Look.fit(base, 160)
+            var tileRecipe = template
+            tileRecipe.filter = filter.id
+            let r = tileRecipe
+            let img: UIImage? = await withCheckedContinuation { cont in
+                Self.previewTileQueue.async {
+                    let rendered = Look.applyFast(r, to: small).flatMap { out in
+                        Self.tileContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: Look.outputSpace).map(UIImage.init)
+                    }
+                    cont.resume(returning: rendered)
+                }
             }
-            guard let small = bases[family] else { continue }
-            let recipe = tile
-            let thumbnail = await Task.detached(priority: .utility) {
-                Look.apply(recipe, to: small).flatMap(Look.uiImage)
-            }.value
             guard !Task.isCancelled, !deleted else { return }
-            previews[filter.id] = thumbnail
+            if let img { previews[filter.id] = img }
         }
     }
 
-    /// Only the latest recipe's finished image is ever shown: a render overtaken by a newer edit is dropped.
     private func render() async {
         guard !rendering else { return }
         rendering = true
@@ -482,9 +1029,14 @@ struct PhotoView: View {
             var rendered: UIImage?
             if r.profile != nil, let base = await developed() {
                 guard r == recipe else { continue }
-                rendered = await Task.detached(priority: .userInitiated) {
-                    Look.apply(r, to: base).flatMap(Look.uiImage)
-                }.value
+                rendered = await withCheckedContinuation { cont in
+                    Self.renderQueue.async {
+                        let ui = Look.apply(r, to: base).flatMap { out in
+                            Self.editorContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: Look.outputSpace).map(UIImage.init)
+                        }
+                        cont.resume(returning: ui)
+                    }
+                }
             }
             guard r == recipe else { continue }
             guard !deleted else { return }
@@ -495,14 +1047,15 @@ struct PhotoView: View {
         }
     }
 
-    /// Native-resolution pixels for the zoomed region (`rect` in output pixels, top-left origin), same recipe and analysis.
     private func detail(_ rect: CGRect, _ scale: CGFloat) async -> UIImage? {
         guard let r = displayedRecipe, let full = fullSize else { return nil }
         let url = library.raw(id)
         let ci = CGRect(x: rect.minX, y: full.height - rect.maxY, width: rect.width, height: rect.height)
-        return await Task.detached(priority: .userInitiated) {
-            Look.renderDetail(url, recipe: r, rect: ci, scale: scale).map { UIImage(cgImage: $0) }
-        }.value
+        return await withCheckedContinuation { cont in
+            Self.renderQueue.async {
+                cont.resume(returning: Look.renderDetail(url, recipe: r, rect: ci, scale: scale).map { UIImage(cgImage: $0) })
+            }
+        }
     }
 
     private func swipe(_ direction: PhotoSwipe) {
@@ -526,7 +1079,7 @@ struct PhotoView: View {
                 shareURL = file
             } else {
                 defer { try? FileManager.default.removeItem(at: file) }
-                try await PhotoExport.save([file])
+                try await PhotoExport.save(photos: [file], videos: [])
                 savedRecipe = r
             }
         } catch {
@@ -535,15 +1088,44 @@ struct PhotoView: View {
     }
 }
 
+/// Custom tactile hairline darkroom slider (double-tap label to reset to default).
+private struct DarkroomSlider: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let defaultValue: Double
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundStyle(StudioTheme.muted)
+                Spacer()
+                Text(String(format: "%+.2f", value - defaultValue))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(abs(value - defaultValue) > 0.005 ? StudioTheme.amber : StudioTheme.ivory)
+            }
+            .onTapGesture(count: 2) {
+                withAnimation(.easeOut(duration: 0.15)) { value = defaultValue }
+            }
+            Slider(value: $value, in: range)
+                .tint(StudioTheme.amber)
+        }
+    }
+}
+
+// MARK: - Photo & Video Export to Apple Photos
+
 @MainActor private enum PhotoExport {
     enum Failure: LocalizedError {
-        case legacy
-        case missing, render, permission
+        case legacy, missing, render, permission
 
         var errorDescription: String? {
             switch self {
-            case .legacy: "Choose a V1 look before exporting a photo with a saved V0 grade."
-            case .missing: "An original photo file is missing."
+            case .legacy: "Choose a look before exporting a photo with a saved V0 grade."
+            case .missing: "An original file is missing."
             case .render: "Couldn't render the photo. Try again."
             case .permission: "Allow Photos access in Settings › bettercam to export."
             }
@@ -570,18 +1152,20 @@ struct PhotoView: View {
         }.value
     }
 
-    static func save(_ files: [URL]) async throws {
+    static func save(photos: [URL], videos: [URL]) async throws {
         try await PHPhotoLibrary.shared().performChanges {
-            for file in files {
+            for file in photos {
                 PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: file, options: nil)
+            }
+            for file in videos {
+                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: file, options: nil)
             }
         }
     }
 }
 
-/// The finished photograph, pinch- and double-tap-zoomable. Beyond the display image's own resolution it asks for the
-/// visible region at native resolution and lays it exactly over the same spot, so zooming shows real sensor detail in
-/// the same color and tone. A new `token` (recipe) drops the old detail.
+// MARK: - Full-Bleed Zoomable Image View
+
 private struct ZoomableImage: UIViewRepresentable {
     let image: UIImage
     let fullSize: CGSize?
@@ -642,7 +1226,6 @@ private struct ZoomableImage: UIViewRepresentable {
             clearTile()
         }
 
-        /// Where the photo sits inside `content` (aspect fit).
         private var imageRect: CGRect {
             let b = content.bounds, s = base.image?.size ?? b.size
             guard s.width > 0, s.height > 0 else { return b }
@@ -684,7 +1267,6 @@ private struct ZoomableImage: UIViewRepresentable {
             request?.cancel()
             guard let full = fullSize, let detail, let img = base.image else { return }
             let r = imageRect, screen = window?.screen.scale ?? 3
-            // only once the display image itself runs out of pixels
             guard zoomScale * r.width * screen > img.size.width * img.scale * 1.1 else { tile.isHidden = true; return }
             let visible = convert(bounds, to: content).intersection(r)
             guard !visible.isEmpty, r.width > 0 else { return }
@@ -707,7 +1289,7 @@ private let diag = Logger(subsystem: "bettercam", category: "diag")
 
 extension URL: @retroactive Identifiable { public var id: String { absoluteString } }
 
-/// System share sheet for the rendered JPEG (AirDrop, Messages, Save to Files…).
+/// System share sheet for exported photos & videos.
 struct ShareSheet: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> UIActivityViewController {

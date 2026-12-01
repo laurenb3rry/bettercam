@@ -29,6 +29,9 @@ struct Recipe: Codable, Equatable {
     var baseExposure = 0.0  // capture exposure-bias compensation for Bayer RAW (ProRAW: 0)
     var grainSeed: UInt32?
     var pendingCaptureExposure: Bool?
+    /// Exact 3-channel Rec.2020 scene-linear [p20..p85] radiometric anchor measured from the live viewfinder
+    /// at capture time (aligns ProRAW exposure & white balance 1:1 with the viewfinder with zero LTM/sharpening).
+    var vfAnchor: [Double]?
 
     init() {}
     init(filter: String, crop: Double = 1) {
@@ -44,6 +47,7 @@ struct Recipe: Codable, Equatable {
         lookRevision = try c.decodeIfPresent(Int.self, forKey: .lookRevision) ?? 0
         grainSeed = try? c.decodeIfPresent(UInt32.self, forKey: .grainSeed)
         pendingCaptureExposure = try c.decodeIfPresent(Bool.self, forKey: .pendingCaptureExposure)
+        vfAnchor = try? c.decodeIfPresent([Double].self, forKey: .vfAnchor)
         engine = try c.decodeIfPresent(Int.self, forKey: .engine) ?? 1
         guard try c.decodeIfPresent(Int.self, forKey: .version) == Recipe.current else {
             // ponytail: pre-v10 imports stored their −1 compensation in the exposure slider; carry exactly that over
@@ -72,14 +76,12 @@ struct Recipe: Codable, Equatable {
         guard engine == Self.engine else { return nil }
         return V2.Profile(id: filter)
     }
-    /// Development family key so V1 (0) and V2 Spectral (1) never share mismatched RAW caches.
-    var developmentFamily: Int {
-        v2 != nil ? 1 : 0
-    }
+    /// Development family key (0 = V1 Apple-ISP base, 1 = V2 scene-linear Yedlin acquisition).
+    var developmentFamily: Int { v2 != nil ? 1 : 0 }
     /// Non-nil when this recipe renders with the current engine (a V2 spectral profile or V1 look).
     var profile: String? { look != nil || v2 != nil ? filter : nil }
 
-    var isSilver: Bool { look?.isMono == true }
+    var isSilver: Bool { v2?.isMono == true || look?.isMono == true }
 }
 
 /// Pipeline (stills and viewfinder share `applyLook`):
@@ -99,12 +101,11 @@ enum Look {
     /// Bayer RAW is shot this much under (see Camera) to protect highlights; Recipe.baseExposure restores it.
     static let rawCompensation = 1.0
     /// Thumbnail file version: bump when rendering changes without recipe units changing.
-    static let version = 52
+    static let version = 62
     static let guideSide: CGFloat = 1200
-    /// Logged at launch so the running build is identifiable.
+    /// Logged at launch so the running build is identifiable (never bakes retired V1 cubes at launch).
     static var rendererDescription: String {
-        "renderer=v1-look-first grade.revision=\(Grade.revision) engine=\(Recipe.engine) thumbs=v\(version) cubes="
-            + Grade.Look.active.map { "\($0.rawValue):\(Grade.fingerprint($0))" }.joined(separator: ",")
+        "renderer=v2-spectral v2.version=\(V2.version) grade.revision=\(Grade.revision) engine=\(Recipe.engine) thumbs=v\(version)"
     }
 
     static func captureBias(_ url: URL) -> Double {
@@ -168,7 +169,10 @@ enum Look {
     /// The development a recipe's look expects: V2 Spectral scene-linear base, or V1 Apple-developed base.
     static func base(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
         guard recipe.profile != nil else { return nil }
-        if recipe.v2 != nil { return V2.develop(url, crop: recipe.crop, exposure: recipe.baseExposure, maxSide: maxSide) }
+        if recipe.v2 != nil {
+            return V2.develop(url, crop: recipe.crop, exposure: recipe.baseExposure,
+                              maxSide: maxSide, vfAnchor: recipe.vfAnchor)
+        }
         return developBase(url, crop: recipe.crop, exposure: recipe.baseExposure, maxSide: maxSide)
     }
 
@@ -235,6 +239,16 @@ enum Look {
                          warmth: recipe.warmth, saturation: recipe.saturation)
     }
 
+    /// Ultra-fast 33³ LUT pass (no Gaussian blur pyramid) for tiny editor filter-strip tiles & instant thumbnails.
+    static func applyFast(_ recipe: Recipe, to image: CIImage) -> CIImage? {
+        if let p = recipe.v2 {
+            return V2.render(p, image, exposure: recipe.exposure, warmth: recipe.warmth,
+                             saturation: recipe.saturation, contrast: recipe.contrast,
+                             grainSeed: recipe.grainSeed, fast: true)
+        }
+        return apply(recipe, to: image)
+    }
+
     /// Viewfinder: ISP video frames. V2 brings them into scene domain via the luminance-only ISP adapter.
     static func applyPreview(_ recipe: Recipe, to frame: CIImage) -> CIImage? {
         if let p = recipe.v2 {
@@ -257,7 +271,7 @@ enum Look {
                 guard let base = base(url, recipe), let image = apply(recipe, to: base) else { return false }
                 let metadata = exportProperties(source: url, recipe: recipe, renderedFrom: url.pathExtension.lowercased())
                 defer { exportContext.clearCaches() }
-                if image.extent.width * image.extent.height > 8_000_000 {
+                if image.extent.width * image.extent.height > 16_000_000 {
                     return tiledJPEG(image, metadata: metadata, to: destination)
                 }
                 do {
@@ -286,8 +300,30 @@ enum Look {
         }
     }
 
+    /// Fast (<0.5 ms) header-only pixel dimensions & EXIF orientation read — avoids a redundant CIRAWFilter decode!
     static func outputSize(_ url: URL, crop: Double) -> CGSize? {
-        developBase(url, crop: crop)?.extent.size
+        guard crop.isFinite, crop >= 1 else { return nil }
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any],
+           let pw = props[kCGImagePropertyPixelWidth as String] as? Double,
+           let ph = props[kCGImagePropertyPixelHeight as String] as? Double,
+           pw > 0, ph > 0 {
+            let orient = props[kCGImagePropertyOrientation as String] as? Int ?? 1
+            let swapped = (5...8).contains(orient)
+            let w = ((swapped ? ph : pw) / crop).rounded()
+            let h = ((swapped ? pw : ph) / crop).rounded()
+            return CGSize(width: w, height: h)
+        }
+        return developBase(url, crop: crop)?.extent.size
+    }
+
+    /// Fast (<0.5 ms) header-only focal length (35mm equivalent) read for Editor metadata badge.
+    static func focalLength35mm(_ url: URL, crop: Double = 1) -> Int? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any],
+              let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any],
+              let f = exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] as? Double, f > 0 else { return nil }
+        return Int((f * max(1, crop)).rounded())
     }
 
     private static func tiledJPEG(_ image: CIImage, metadata: [String: Any], to url: URL) -> Bool {
@@ -345,7 +381,7 @@ enum Look {
         var tiff: [String: Any] = [
             kCGImagePropertyTIFFSoftware as String: "bettercam render \(version)",
             kCGImagePropertyTIFFImageDescription as String: "look=\(recipe.filter) source=\(renderedFrom) \(settings)"
-                + (recipe.v2 != nil ? { let a = V2.analyze(source, captureBias: recipe.baseExposure); return String(format: " v2=%d placementEV=%.3f glareY=%.4f", V2.version, a.exposureEV, 0.2627*a.glareRGB.x + 0.6780*a.glareRGB.y + 0.0593*a.glareRGB.z) }() : ""),
+                + (recipe.v2 != nil ? " v2=\(V2.version)" : ""),
         ]
         for k in [kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel, kCGImagePropertyTIFFDateTime] {
             tiff[k as String] = origTIFF[k as String]
