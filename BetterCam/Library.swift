@@ -189,8 +189,10 @@ final class Library: ObservableObject {
                         recipe.crop = 1
                         recipe.baseExposure = 0
                         recipe.pendingCaptureExposure = nil
+                        recipe.isSport = true
                     } else {
                         // Fallback: never lose the user's photo if Sport synthesis fails
+                        recipe.isSport = true
                         try? FileManager.default.moveItem(at: rawWriteURL, to: fallbackURL)
                         finalSource = fallbackURL
                     }

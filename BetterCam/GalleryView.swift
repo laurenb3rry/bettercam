@@ -688,7 +688,11 @@ struct PhotoView: View {
             let mp = Int((s.width * s.height / 1_000_000).rounded())
             parts.append("\(mp)MP")
         }
-        parts.append(library.raw(id).pathExtension == "heic" ? "HEIC" : "RAW")
+        if recipe.isSport == true {
+            parts.append("SPORT")
+        } else {
+            parts.append(library.raw(id).pathExtension == "heic" ? "HEIC" : "RAW")
+        }
         return parts.joined(separator: " · ")
     }
 

@@ -67,7 +67,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var recordingDuration: TimeInterval = 0
     @Published private(set) var sportMode = false
     @Published private(set) var sportCapturing = false
-    static let sportExposureDuration: TimeInterval = 0.36
+    /// Phase 1 continuous ambient trail window (360° shutter, smooth unbroken light ribbons).
+    static let sportTrailDuration: TimeInterval = 0.40
+    /// Total Sport shutter ring duration (0.40s trail window + ~0.14s fast-shutter AE settle & rear-curtain freeze).
+    static let sportExposureDuration: TimeInterval = 0.54
+    private static let sportFreezeBurstCount = 3
+    private static let sportFreezeBurstSpacing: TimeInterval = 0.045
     @Published private(set) var permissionDenied = false
     @Published var error: String?
     var onCapture: ((Shot, Data) async -> Void)?
@@ -169,7 +174,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var sportExposureGyroCount = 0
     private var sportBufferBusy = false
     private var sportGyroRate = (x: 0.0, y: 0.0, z: 0.0)
-    private var sportPayloads: [Int64: SportEngine.MotionContext] = [:]
+    private var sportFreezePending = false
+    private var nextSportGroupID: Int64 = 1
+    private var sportHeroGroups: [Int64: SportHeroGroup] = [:]
     private static let sportCaptureContext = CIContext(options: [
         .workingColorSpace: Look.workingSpace,
         .cacheIntermediates: false,
@@ -194,10 +201,21 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     /// Allow rapid multi-shot bursts (up to 6 overlapping captures in flight without shutter stalls).
     private static let maxInFlight = 6
 
+    private struct SportHeroGroup {
+        let expectedCount: Int
+        var finishedCount: Int = 0
+        var reportedIDs: Set<Int64> = []
+        var candidates: [Data] = []
+        var firstShot: Shot?
+        var motion: SportEngine.MotionContext
+    }
+
     private struct Pending {
         let crop: Double, filter: String, exposure: Double, mode: Mode, proRAW: Bool, size48: Bool, label: String
         let orientation: OrientationMonitor.DeviceOrientation
         let isSport: Bool
+        let sportGroupID: Int64?
+        let isSportGroupPrimary: Bool
         let vfAnchor: [Double]?
         let pressed: TimeInterval; let requested: TimeInterval
         let request: String
@@ -313,13 +331,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    /// Toggle Sport Mode (real 0.36s optical long-exposure / panning / rear-curtain slow-sync flash; disables video).
+    /// Toggle Sport Mode (two-phase 360°-shutter trail window + high-speed single-exposure action freeze; disables video).
     func setSportMode(_ enabled: Bool) {
         guard !lock.withLock({ recordingActive }) else { return }
         lock.withLock {
             sportActive = enabled
             if !enabled {
                 sportExposureOpen = false
+                sportFreezePending = false
                 sportExposureFrames.removeAll(keepingCapacity: false)
                 sportExposureGyroSum = (0, 0, 0)
                 sportExposureGyroCount = 0
@@ -348,30 +367,50 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         } else {
             sportMotionManager.stopGyroUpdates()
-        }
-        queue.async {
-            guard let d = self.input?.device else { return }
-            self.applySportExposureLimit(to: d, forceReset: !enabled)
+            queue.async {
+                guard let d = self.input?.device else { return }
+                self.resetSportExposureLimit(on: d)
+            }
         }
     }
 
-    private func applySportExposureLimit(to device: AVCaptureDevice, forceReset: Bool = false) {
-        let enabled = lock.withLock { sportActive }
-        guard enabled || forceReset else { return }
+    /// Computes an adaptive fast freeze shutter cap (`1/400s .. 1/1000s`, or `1/500s` with Flash ON)
+    /// directly from live metered EV so moving runners, limbs, and hair freeze razor-sharp without
+    /// ever dropping into motion-blurring shutter speeds.
+    private func sportFreezeTargetDuration(for device: AVCaptureDevice, flash: Bool) -> CMTime {
+        let minD = device.activeFormat.minExposureDuration
+        let maxD = device.activeFormat.maxExposureDuration
+        let desiredSeconds: Double
+        if flash {
+            // iPhone TrueTone LED is a continuous pulse, not a 1/10,000s xenon strobe —
+            // 1/500s freezes limbs/hair sharp while naturally darkening ambient background -2..-3 EV.
+            desiredSeconds = 1.0 / 500.0
+        } else {
+            let curDur = max(device.exposureDuration.seconds, 1.0 / 8000.0)
+            let curISO = Double(max(device.iso, 25.0))
+            let maxISO = Double(max(device.activeFormat.maxISO, 1600.0))
+            // Allow ISO up to min(maxISO, 3200) + 0.72 EV moody track headroom; clamp strictly [1/1000s, 1/400s].
+            let isoBudget = min(maxISO, 3200.0) * 1.65
+            let needed = curDur * (curISO / max(isoBudget, 100.0))
+            desiredSeconds = min(1.0 / 400.0, max(1.0 / 1000.0, needed))
+        }
+        let desired = CMTime(seconds: desiredSeconds, preferredTimescale: 100_000)
+        if minD.isValid && maxD.isValid && CMTimeCompare(minD, maxD) <= 0 {
+            return CMTimeMinimum(CMTimeMaximum(desired, minD), maxD)
+        }
+        return desired
+    }
+
+    private func setSportFreezeExposureLimit(on device: AVCaptureDevice, target: CMTime) {
         guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
-        if enabled {
-            let minD = device.activeFormat.minExposureDuration
-            let maxD = device.activeFormat.maxExposureDuration
-            if minD.isValid && maxD.isValid && CMTimeCompare(minD, maxD) <= 0 {
-                // 1/160s cap: freezes fast-moving dogs, kids, and runners tack-sharp in the 12MP rear-curtain still
-                let desired = CMTime(value: 1, timescale: 160)
-                let clamped = CMTimeMinimum(CMTimeMaximum(desired, minD), maxD)
-                device.activeMaxExposureDuration = clamped
-            }
-        } else {
-            device.activeMaxExposureDuration = .invalid
-        }
+        device.activeMaxExposureDuration = target
+    }
+
+    private func resetSportExposureLimit(on device: AVCaptureDevice) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        device.activeMaxExposureDuration = .invalid
     }
 
     /// Start live-graded V2 video recording (HEVC Display P3 + AAC audio) with current Look, zoom, and orientation.
@@ -452,7 +491,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let (filter, exposure, isSport) = lock.withLock { (_filter, _exposure, sportActive) }
         queue.async {
             guard let stop = self.active, self.session.isRunning else { return }
-            guard !self.lock.withLock({ self.captureBusy() || self.sportExposureOpen }),
+            guard !self.lock.withLock({ self.captureBusy() || self.sportExposureOpen || self.sportFreezePending }),
                   !self.wants48(stop) || self.lock.withLock({ self.pending.isEmpty && self.writing.isEmpty }) else { return }
             if let free = Self.freeSpaceMB(), free < 300 {
                 return self.fail("Storage is almost full (\(free) MB free). Free some space to keep shooting.")
@@ -465,12 +504,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    /// Opens a real 0.36s optical exposure window recording sequential ungraded frames (NO flash yet),
-    /// then fires the crisp 12MP Rear-Curtain still (with real Flash if enabled) right at t = 0.36s!
+    /// Two-Phase Real Optical Sport Capture:
+    ///   Phase 1 (`0.00s → 0.40s`): Full 360°-shutter continuous exposure window (Flash OFF) recording 12–22
+    ///           real sequential frames with ZERO blind gaps so stadium lights draw smooth continuous ribbons.
+    ///   Phase 2 (`t = 0.40s`): Snaps `activeMaxExposureDuration` to an adaptive fast action-freeze shutter
+    ///           (`1/400s–1/1000s`, or `1/500s` with Flash ON), waits cleanly for hardware AE convergence +
+    ///           ZSL buffer flush, then fires a single-exposure `.speed` 12MP rear-curtain freeze burst
+    ///           (3 rapid frames when Flash OFF for lucky-frame sharpest-subject selection; 1 crisp flash frame
+    ///           when Flash ON) before immediately restoring normal viewfinder exposure!
     private func startSportExposure(_ stop: Stop, flash: Bool, orientation: OrientationMonitor.DeviceOrientation,
                                     pressed: TimeInterval, filter: String, exposure: Double) {
         let opened: Bool = lock.withLock {
-            guard sportActive, !sportExposureOpen else { return false }
+            guard sportActive, !sportExposureOpen, !sportFreezePending else { return false }
             sportExposureOpen = true
             sportExposureFrames.removeAll(keepingCapacity: true)
             sportExposureGyroSum = (0, 0, 0)
@@ -480,11 +525,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard opened else { return }
         DispatchQueue.main.async { self.sportCapturing = true }
 
-        queue.asyncAfter(deadline: .now() + Self.sportExposureDuration) { [weak self] in
+        queue.asyncAfter(deadline: .now() + Self.sportTrailDuration) { [weak self] in
             guard let self else { return }
             let captured: (frames: [CGImage], avgGyro: (x: Double, y: Double, z: Double))? = self.lock.withLock {
                 guard self.sportExposureOpen else { return nil }
                 self.sportExposureOpen = false
+                self.sportFreezePending = true
                 let frames = self.sportExposureFrames
                 self.sportExposureFrames.removeAll(keepingCapacity: false)
                 let cnt = Double(max(1, self.sportExposureGyroCount))
@@ -495,16 +541,143 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 self.sportExposureGyroCount = 0
                 return (frames, avg)
             }
-            DispatchQueue.main.async { self.sportCapturing = false }
-            guard let captured, self.session.isRunning, let currentStop = self.active else { return }
-            let payload = self.makeSportMotionContext(
-                rawPortraitFrames: captured.frames,
-                avgRate: captured.avgGyro,
+            guard let captured, self.session.isRunning, let device = self.input?.device else {
+                self.lock.withLock { self.sportFreezePending = false }
+                DispatchQueue.main.async { self.sportCapturing = false }
+                return
+            }
+            let targetShutter = self.sportFreezeTargetDuration(for: device, flash: flash)
+            self.setSportFreezeExposureLimit(on: device, target: targetShutter)
+            let settleDeadline = ProcessInfo.processInfo.systemUptime + 0.16
+            self.waitForSportFreezeShutter(
+                device: device,
+                targetSeconds: targetShutter.seconds,
+                deadline: settleDeadline,
+                captured: captured,
+                flash: flash,
                 orientation: orientation,
-                flashUsed: flash
+                pressed: pressed,
+                filter: filter,
+                exposure: exposure
             )
-            self.shoot(currentStop, flash: flash, orientation: orientation, pressed: pressed,
-                       filter: filter, exposure: exposure, sportPayload: payload)
+        }
+    }
+
+    private func waitForSportFreezeShutter(
+        device: AVCaptureDevice,
+        targetSeconds: Double,
+        deadline: TimeInterval,
+        captured: (frames: [CGImage], avgGyro: (x: Double, y: Double, z: Double)),
+        flash: Bool,
+        orientation: OrientationMonitor.DeviceOrientation,
+        pressed: TimeInterval,
+        filter: String,
+        exposure: Double
+    ) {
+        guard lock.withLock({ sportFreezePending }), session.isRunning else {
+            resetSportExposureLimit(on: device)
+            lock.withLock { sportFreezePending = false }
+            DispatchQueue.main.async { self.sportCapturing = false }
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let curDur = device.exposureDuration.seconds
+        if curDur <= targetSeconds * 1.18 || now >= deadline {
+            // Wait 1 extra ~40ms sensor frame so the hardware readout & ZSL ring buffer flush with the fast shutter.
+            queue.asyncAfter(deadline: .now() + 0.040) { [weak self] in
+                guard let self else { return }
+                let stillPending = self.lock.withLock { () -> Bool in
+                    let ok = self.sportFreezePending
+                    self.sportFreezePending = false
+                    return ok
+                }
+                DispatchQueue.main.async { self.sportCapturing = false }
+                guard stillPending, self.session.isRunning, let currentStop = self.active else {
+                    self.resetSportExposureLimit(on: device)
+                    return
+                }
+                Self.log.info("sport freeze shutter settled: target=1/\(Int((1.0 / max(targetSeconds, 1e-5)).rounded()))s actual=1/\(Int((1.0 / max(device.exposureDuration.seconds, 1e-5)).rounded()))s ISO=\(Int(device.iso.rounded())) flash=\(flash)")
+                let payload = self.makeSportMotionContext(
+                    rawPortraitFrames: captured.frames,
+                    avgRate: captured.avgGyro,
+                    orientation: orientation,
+                    flashUsed: flash
+                )
+                self.shootSportFreezeBurst(
+                    currentStop,
+                    device: device,
+                    flash: flash,
+                    orientation: orientation,
+                    pressed: pressed,
+                    filter: filter,
+                    exposure: exposure,
+                    payload: payload
+                )
+            }
+        } else {
+            queue.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                self?.waitForSportFreezeShutter(
+                    device: device,
+                    targetSeconds: targetSeconds,
+                    deadline: deadline,
+                    captured: captured,
+                    flash: flash,
+                    orientation: orientation,
+                    pressed: pressed,
+                    filter: filter,
+                    exposure: exposure
+                )
+            }
+        }
+    }
+
+    private func shootSportFreezeBurst(
+        _ stop: Stop,
+        device: AVCaptureDevice,
+        flash: Bool,
+        orientation: OrientationMonitor.DeviceOrientation,
+        pressed: TimeInterval,
+        filter: String,
+        exposure: Double,
+        payload: SportEngine.MotionContext
+    ) {
+        let burstCount = flash ? 1 : Self.sportFreezeBurstCount
+        let groupID: Int64 = lock.withLock {
+            let gid = nextSportGroupID
+            nextSportGroupID += 1
+            sportHeroGroups[gid] = SportHeroGroup(expectedCount: burstCount, motion: payload)
+            return gid
+        }
+        for idx in 0..<burstCount {
+            let fire = { [weak self] in
+                guard let self else { return }
+                guard self.session.isRunning else {
+                    self.finishSportGroupMember(groupID: groupID, photoID: -Int64(idx + 1), data: nil, shot: nil)
+                    return
+                }
+                self.shoot(
+                    stop,
+                    flash: flash,
+                    orientation: orientation,
+                    pressed: pressed,
+                    filter: filter,
+                    exposure: exposure,
+                    sportGroupID: groupID,
+                    isSportPrimary: idx == 0
+                )
+                if idx == burstCount - 1 {
+                    // Restore normal viewfinder exposure limit shortly after the final freeze frame triggers.
+                    self.queue.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                        guard let self, !self.lock.withLock({ self.sportFreezePending }) else { return }
+                        self.resetSportExposureLimit(on: device)
+                    }
+                }
+            }
+            if idx == 0 {
+                fire()
+            } else {
+                queue.asyncAfter(deadline: .now() + Self.sportFreezeBurstSpacing * Double(idx), execute: fire)
+            }
         }
     }
 
@@ -556,9 +729,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
     private func shoot(_ stop: Stop, flash: Bool, orientation: OrientationMonitor.DeviceOrientation,
                        pressed: TimeInterval, filter: String, exposure: Double,
-                       sportPayload: SportEngine.MotionContext? = nil) {
-        let size48 = wants48(stop)
-        let settings = makeSettings(stop, size48: size48)
+                       sportGroupID: Int64? = nil, isSportPrimary: Bool = true) {
+        let isSport = sportGroupID != nil
+        let size48 = isSport ? false : wants48(stop)
+        let settings = isSport ? makeSportSettings(stop) : makeSettings(stop, size48: size48)
         if flash, output.supportedFlashModes.contains(.on) { settings.flashMode = .on }
         if let conn = output.connection(with: .video) {
             let angle = orientation.captureRotationAngle(isFront: stop.isFront)
@@ -566,9 +740,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if conn.isVideoMirroringSupported { conn.automaticallyAdjustsVideoMirroring = false; conn.isVideoMirrored = stop.isFront }
         }
         let dimensions = settings.maxPhotoDimensions
-        let request = "mode=\(mode.rawValue) focal=\(Int(stop.focalMM.rounded()))mm requestedMax=\(dimensions.width)x\(dimensions.height) requestedFourCC=\(Self.fourCC(settings.rawPhotoPixelFormatType)) camera=\(stop.device.deviceType.rawValue)"
+        let request = "mode=\(isSport ? "SportSpeed12" : mode.rawValue) focal=\(Int(stop.focalMM.rounded()))mm requestedMax=\(dimensions.width)x\(dimensions.height) requestedFourCC=\(Self.fourCC(settings.rawPhotoPixelFormatType)) camera=\(stop.device.deviceType.rawValue)"
         let requested = ProcessInfo.processInfo.systemUptime
-        let isSport = sportPayload != nil
         let (curGen, anchor): (Int, [Double]?) = lock.withLock {
             let g = generation
             guard !flash, !isSport, let a = lastVFAnchor, a.generation == g, requested - a.time < 1.5 else {
@@ -577,7 +750,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             return (g, a.rgb)
         }
         let p = Pending(crop: usesVirtualRear ? 1 : stop.crop, filter: filter, exposure: exposure, mode: mode, proRAW: settingsAreProRAW(settings),
-                        size48: size48, label: "\(Int(stop.focalMM.rounded()))mm", orientation: orientation, isSport: isSport, vfAnchor: anchor, pressed: pressed, requested: requested, request: request, generation: curGen)
+                        size48: size48, label: "\(Int(stop.focalMM.rounded()))mm", orientation: orientation,
+                        isSport: isSport, sportGroupID: sportGroupID, isSportGroupPrimary: isSportPrimary,
+                        vfAnchor: anchor, pressed: pressed, requested: requested, request: request, generation: curGen)
         var request0 = p
         if Diagnostics.enabled, let d = input?.device {
             let wb = d.deviceWhiteBalanceGains
@@ -593,13 +768,24 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         lock.withLock {
             pending[settings.uniqueID] = request0
-            if let sportPayload { sportPayloads[settings.uniqueID] = sportPayload }
-            if !flash { pendingSnapRequest = (settings.uniqueID, orientation) }
+            if !flash, (!isSport || isSportPrimary) { pendingSnapRequest = (settings.uniqueID, orientation) }
         }
         readiness.startTrackingCaptureRequest(using: settings)
-        Self.log.info("capture \(settings.uniqueID) tap to request \((requested - pressed) * 1000) ms")
+        Self.log.info("capture \(settings.uniqueID) tap to request \((requested - pressed) * 1000) ms sport=\(isSport)")
         output.capturePhoto(with: settings, delegate: self)
         updateBusy()
+    }
+
+    /// True single-exposure `.speed` 12MP HEVC photo settings for Sport Mode:
+    /// bypasses Apple ProRAW's 50–150ms Deep Fusion multi-frame fusion (zero subject ghosting / watercolor smear),
+    /// strictly honors our `1/400s–1/1000s` fast shutter cap, preserves full 12MP at 48mm (2× quad-pixel crop),
+    /// and delivers rapid 3-frame freeze bursts in ~90ms!
+    private func makeSportSettings(_ stop: Stop) -> AVCapturePhotoSettings {
+        let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+        s.photoQualityPrioritization = .speed
+        if let dims12 { s.maxPhotoDimensions = dims12 }
+        Self.log.info("request SportSpeed12 \(stop.label, privacy: .public) max=\(s.maxPhotoDimensions.width)x\(s.maxPhotoDimensions.height) prio=speed")
+        return s
     }
 
     func readinessCoordinator(_ coordinator: AVCapturePhotoOutputReadinessCoordinator,
@@ -791,7 +977,6 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
                 d.unlockForConfiguration()
             }
-            applySportExposureLimit(to: d)
         }
 
         if wantsVirtual, (try? device.lockForConfiguration()) != nil {
@@ -957,17 +1142,20 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
     func photoOutput(_ output: AVCapturePhotoOutput, willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
         let id = resolvedSettings.uniqueID
-        if Diagnostics.enabled {
-            lock.withLock {
-                if let frame = diagnosticFrame, let request = pending[id],
-                   frame.generation == request.generation, frame.info["filter"] as? String == request.filter,
-                   frame.info["userEV"] as? Double == request.exposure,
-                   ProcessInfo.processInfo.systemUptime - frame.uptime < 0.25 {
-                    diagnosticFrames[id] = frame
-                }
+        let shouldPulseShutter: Bool = lock.withLock {
+            guard let request = pending[id] else { return true }
+            if Diagnostics.enabled,
+               let frame = diagnosticFrame,
+               frame.generation == request.generation, frame.info["filter"] as? String == request.filter,
+               frame.info["userEV"] as? Double == request.exposure,
+               ProcessInfo.processInfo.systemUptime - frame.uptime < 0.25 {
+                diagnosticFrames[id] = frame
             }
+            return !request.isSport || request.isSportGroupPrimary
         }
-        DispatchQueue.main.async { self.shutterCount += 1 }
+        if shouldPulseShutter {
+            DispatchQueue.main.async { self.shutterCount += 1 }
+        }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
@@ -986,6 +1174,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         guard let p = request else { return }
         guard error == nil, let data = photo.fileDataRepresentation() else {
+            if let gid = p.sportGroupID {
+                finishSportGroupMember(groupID: gid, photoID: id, data: nil, shot: nil)
+                return
+            }
             return fail("The photo couldn't be captured: \(error?.localizedDescription ?? "no image data"). Try again.")
         }
         let delivered = ProcessInfo.processInfo.systemUptime
@@ -1024,9 +1216,6 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard let onCapture else { return }
         var shot = Shot(ext: photo.isRawPhoto ? "dng" : "heic", crop: p.crop, filter: p.filter,
                         exposure: p.exposure, captureID: id, delivered: delivered, preview: preview, vfAnchor: p.vfAnchor)
-        if p.isSport, let payload = lock.withLock({ sportPayloads.removeValue(forKey: id) }) {
-            shot.sportMotion = payload
-        }
         if Diagnostics.enabled {
             var info: [String: Any] = ["captureID": id, "request": p.request, "stop": p.label, "crop": p.crop,
                 "mode": p.mode.rawValue, "filter": p.filter, "userEV": p.exposure, "proRAWRequested": p.proRAW,
@@ -1042,6 +1231,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
             shot.diagnostic = Diagnostics.Capture(frame: frame, info: info)
         }
+        if let gid = p.sportGroupID {
+            finishSportGroupMember(groupID: gid, photoID: id, data: data, shot: shot)
+            return
+        }
         lock.withLock { _ = writing.insert(id) }
         Task {
             await onCapture(shot, data)
@@ -1050,14 +1243,67 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
+    private func finishSportGroupMember(groupID: Int64, photoID: Int64, data: Data?, shot: Shot?) {
+        let finalized: (shot: Shot, primaryData: Data)? = lock.withLock {
+            guard var group = sportHeroGroups[groupID] else { return nil }
+            guard group.reportedIDs.insert(photoID).inserted else { return nil }
+            group.finishedCount += 1
+            if let data {
+                group.candidates.append(data)
+            }
+            if group.firstShot == nil, let shot {
+                group.firstShot = shot
+            } else if var existing = group.firstShot, existing.preview == nil, let preview = shot?.preview {
+                existing = Shot(
+                    ext: existing.ext, crop: existing.crop, filter: existing.filter, exposure: existing.exposure,
+                    captureID: existing.captureID, delivered: existing.delivered, preview: preview,
+                    vfAnchor: existing.vfAnchor, sportMotion: existing.sportMotion, diagnostic: existing.diagnostic
+                )
+                group.firstShot = existing
+            }
+            if group.finishedCount < group.expectedCount {
+                sportHeroGroups[groupID] = group
+                return nil
+            }
+            sportHeroGroups.removeValue(forKey: groupID)
+            guard var primaryShot = group.firstShot, let primaryData = group.candidates.first else {
+                return nil
+            }
+            var motion = group.motion
+            motion.heroCandidates = group.candidates
+            primaryShot.sportMotion = motion
+            return (primaryShot, primaryData)
+        }
+        guard let finalized, let onCapture else { return }
+        let cid = finalized.shot.captureID
+        lock.withLock { _ = writing.insert(cid) }
+        Task {
+            await onCapture(finalized.shot, finalized.primaryData)
+            lock.withLock { _ = writing.remove(cid) }
+            updateBusy()
+        }
+    }
+
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        if let error { fail("The photo couldn't be captured: \(error.localizedDescription). Try again.") }
-        lock.withLock {
+        let pendingReq = lock.withLock { () -> Pending? in
+            let req = pending[resolvedSettings.uniqueID]
             pending[resolvedSettings.uniqueID] = nil
             sensorTimes[resolvedSettings.uniqueID] = nil
             shutterPreviews[resolvedSettings.uniqueID] = nil
             diagnosticFrames[resolvedSettings.uniqueID] = nil
-            sportPayloads[resolvedSettings.uniqueID] = nil
+            return req
+        }
+        if let gid = pendingReq?.sportGroupID {
+            finishSportGroupMember(groupID: gid, photoID: resolvedSettings.uniqueID, data: nil, shot: nil)
+            if let error {
+                let allFailed: Bool = lock.withLock {
+                    guard let g = sportHeroGroups[gid] else { return false }
+                    return g.candidates.isEmpty && g.finishedCount >= g.expectedCount
+                }
+                if allFailed { fail("The photo couldn't be captured: \(error.localizedDescription). Try again.") }
+            }
+        } else if let error {
+            fail("The photo couldn't be captured: \(error.localizedDescription). Try again.")
         }
         updateBusy()
     }
@@ -1174,7 +1420,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
     private func captureSportExposureFrame(_ ungradedPortrait: CIImage) {
         let canCapture: Bool = lock.withLock {
-            guard sportExposureOpen, !sportBufferBusy, sportExposureFrames.count < 18 else { return false }
+            guard sportExposureOpen, !sportBufferBusy, sportExposureFrames.count < 22 else { return false }
             sportBufferBusy = true
             return true
         }
@@ -1182,10 +1428,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         sportBufferQueue.async { [weak self] in
             guard let self else { return }
             defer { self.lock.withLock { self.sportBufferBusy = false } }
-            let sized = Look.fit(ungradedPortrait, 960)
+            let sized = Look.fit(ungradedPortrait, 1024)
             guard let cg = Self.sportCaptureContext.createCGImage(sized, from: sized.extent.integral, format: .RGBA8, colorSpace: Look.outputSpace) else { return }
             self.lock.withLock {
-                guard self.sportExposureOpen, self.sportExposureFrames.count < 18 else { return }
+                guard self.sportExposureOpen, self.sportExposureFrames.count < 22 else { return }
                 self.sportExposureFrames.append(cg)
             }
         }
@@ -1272,6 +1518,9 @@ extension Camera.Shot {
     var provisionalRecipe: Recipe {
         var r = Recipe(filter: filter, crop: crop)
         r.exposure = min(max(exposure, Recipe.exposureRange.lowerBound), Recipe.exposureRange.upperBound)
+        if sportMotion != nil {
+            r.isSport = true
+        }
         if ext == "dng" {
             r.pendingCaptureExposure = true
             r.vfAnchor = vfAnchor

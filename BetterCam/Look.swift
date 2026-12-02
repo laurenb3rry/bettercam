@@ -32,6 +32,8 @@ struct Recipe: Codable, Equatable {
     /// Exact 3-channel Rec.2020 scene-linear [p20..p85] radiometric anchor measured from the live viewfinder
     /// at capture time (aligns ProRAW exposure & white balance 1:1 with the viewfinder with zero LTM/sharpening).
     var vfAnchor: [Double]?
+    /// True when captured in Sport Mode (displays `SPORT` badge instead of `HEIC` in the gallery header).
+    var isSport: Bool?
 
     init() {}
     init(filter: String, crop: Double = 1) {
@@ -48,6 +50,7 @@ struct Recipe: Codable, Equatable {
         grainSeed = try? c.decodeIfPresent(UInt32.self, forKey: .grainSeed)
         pendingCaptureExposure = try c.decodeIfPresent(Bool.self, forKey: .pendingCaptureExposure)
         vfAnchor = try? c.decodeIfPresent([Double].self, forKey: .vfAnchor)
+        isSport = try? c.decodeIfPresent(Bool.self, forKey: .isSport)
         engine = try c.decodeIfPresent(Int.self, forKey: .engine) ?? 1
         guard try c.decodeIfPresent(Int.self, forKey: .version) == Recipe.current else {
             // ponytail: pre-v10 imports stored their −1 compensation in the exposure slider; carry exactly that over

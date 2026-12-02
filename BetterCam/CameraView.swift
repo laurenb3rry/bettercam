@@ -713,7 +713,7 @@ private struct StudioShutterButton: View {
                 )
                 .frame(width: 72, height: 72)
 
-            // Smooth 0.36s real slow-shutter exposure sweep during Sport capture
+            // Smooth two-phase real slow-shutter exposure sweep during Sport capture
             if sportCapturing {
                 Circle()
                     .trim(from: 0, to: sportProgress)
