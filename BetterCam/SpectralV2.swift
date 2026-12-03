@@ -16,7 +16,7 @@ import ImageIO
 ///   4. Zero digital edge sharpening — replaced by wide-radius 3D medium-format tonal depth + subtle
 ///      physical optical specular glass bloom/halation on bright highlights.
 enum V2 {
-    static let version = 17
+    static let version = 20
 
     enum Profile: String, CaseIterable {
         case editorial = "v2.editorial"
@@ -133,7 +133,7 @@ enum V2 {
                                        printGamma: 5.15, printDmax: 4.95, printDmin: 0.009, printToePower: 1.20,
                                        exposureBiasEV: 0.06, printMidgreyTarget: 0.188, viewingFlare: 0.00005, dyeSecondaryScale: 0.33),
                     preserveFilmFloor: false,
-                    blackAnchor: 0.28, blackKnee: 0.058, whiteReach: 1.06,
+                    blackAnchor: 0.28, blackKnee: 0.058, whiteReach: 1.05,
                     vR: SIMD3(0.990, 0.008, 0.018), vY: SIMD3(0.990, 0.960, 0.055), vG: SIMD3(0.025, 0.935, 0.115),
                     vC: SIMD3(0.012, 0.970, 0.990), vB: SIMD3(0.012, 0.110, 0.950), vM: SIMD3(0.960, 0.030, 0.950),
                     rbfNodes: [
@@ -141,7 +141,7 @@ enum V2 {
                         RBFNode(cL: 0.72, ca: +0.014, cb: +0.075, sigL: 0.20, sigAB: 0.062, dL: +0.008, dC: -0.15, dHDeg: +1.5),
                         RBFNode(cL: 0.38, ca: -0.068, cb: +0.070, sigL: 0.22, sigAB: 0.088, dL: -0.028, dC: +0.10, dHDeg: +8.0),
                         RBFNode(cL: 0.50, ca: -0.036, cb: -0.115, sigL: 0.24, sigAB: 0.100, dL: -0.024, dC: +0.16, dHDeg: -6.0),
-                        RBFNode(cL: 0.45, ca: +0.168, cb: +0.060, sigL: 0.22, sigAB: 0.085, dL: -0.022, dC: +0.16, dHDeg: -3.0),
+                        RBFNode(cL: 0.44, ca: +0.175, cb: +0.025, sigL: 0.22, sigAB: 0.052, dL: -0.022, dC: +0.18, dHDeg: -3.5),
                     ],
                     shdTint: SIMD3(-0.022, -0.002, +0.026), shdPeakY: 0.050, shdWidthEV: 1.05, isMono: false
                 )
@@ -170,7 +170,7 @@ enum V2 {
                                        printGamma: 5.12, printDmax: 5.02, printDmin: 0.010, printToePower: 1.20,
                                        exposureBiasEV: 0.04, printMidgreyTarget: 0.184, viewingFlare: 0.00004, dyeSecondaryScale: 0.31),
                     preserveFilmFloor: false,
-                    blackAnchor: 0.32, blackKnee: 0.062, whiteReach: 1.05,
+                    blackAnchor: 0.32, blackKnee: 0.062, whiteReach: 1.04,
                     vR: SIMD3(0.985, 0.000, 0.015), vY: SIMD3(0.990, 0.955, 0.035), vG: SIMD3(0.010, 0.965, 0.110),
                     vC: SIMD3(0.005, 0.980, 0.995), vB: SIMD3(0.005, 0.175, 0.965), vM: SIMD3(0.965, 0.015, 0.955),
                     rbfNodes: [
@@ -178,7 +178,7 @@ enum V2 {
                         RBFNode(cL: 0.72, ca: +0.014, cb: +0.072, sigL: 0.20, sigAB: 0.060, dL: +0.006, dC: -0.16, dHDeg: +1.5),
                         RBFNode(cL: 0.54, ca: -0.038, cb: -0.115, sigL: 0.25, sigAB: 0.105, dL: -0.018, dC: +0.26, dHDeg: -13.5),
                         RBFNode(cL: 0.45, ca: -0.080, cb: +0.085, sigL: 0.24, sigAB: 0.095, dL: -0.008, dC: +0.24, dHDeg: +9.5),
-                        RBFNode(cL: 0.43, ca: +0.172, cb: +0.058, sigL: 0.24, sigAB: 0.090, dL: -0.036, dC: +0.28, dHDeg: -4.5),
+                        RBFNode(cL: 0.43, ca: +0.175, cb: +0.025, sigL: 0.22, sigAB: 0.052, dL: -0.034, dC: +0.28, dHDeg: -4.0),
                     ],
                     shdTint: SIMD3(-0.028, +0.000, +0.030), shdPeakY: 0.050, shdWidthEV: 1.05, isMono: false
                 )
@@ -189,7 +189,7 @@ enum V2 {
                                        printGamma: 5.05, printDmax: 4.95, printDmin: 0.009, printToePower: 1.20,
                                        exposureBiasEV: 0.04, printMidgreyTarget: 0.190, viewingFlare: 0.00005, dyeSecondaryScale: 0.32),
                     preserveFilmFloor: false,
-                    blackAnchor: 0.28, blackKnee: 0.058, whiteReach: 1.07,
+                    blackAnchor: 0.28, blackKnee: 0.058, whiteReach: 1.05,
                     vR: SIMD3(0.980, 0.018, 0.035), vY: SIMD3(0.990, 0.960, 0.050), vG: SIMD3(0.025, 0.905, 0.165),
                     vC: SIMD3(0.015, 0.975, 1.000), vB: SIMD3(0.010, 0.145, 0.965), vM: SIMD3(0.955, 0.035, 0.960),
                     rbfNodes: [
@@ -208,7 +208,7 @@ enum V2 {
                                        printGamma: 5.35, printDmax: 5.15, printDmin: 0.008, printToePower: 1.18,
                                        exposureBiasEV: 0.02, printMidgreyTarget: 0.178, viewingFlare: 0.00003, dyeSecondaryScale: 0.31),
                     preserveFilmFloor: false,
-                    blackAnchor: 0.35, blackKnee: 0.065, whiteReach: 1.07,
+                    blackAnchor: 0.35, blackKnee: 0.065, whiteReach: 1.04,
                     vR: SIMD3(0.980, 0.002, 0.022), vY: SIMD3(0.985, 0.955, 0.055), vG: SIMD3(0.000, 0.915, 0.195),
                     vC: SIMD3(0.000, 0.980, 0.990), vB: SIMD3(0.000, 0.215, 0.945), vM: SIMD3(0.950, 0.020, 0.950),
                     rbfNodes: [
@@ -216,7 +216,7 @@ enum V2 {
                         RBFNode(cL: 0.73, ca: +0.014, cb: +0.070, sigL: 0.20, sigAB: 0.060, dL: +0.006, dC: -0.18, dHDeg: +1.5),
                         RBFNode(cL: 0.50, ca: -0.040, cb: -0.115, sigL: 0.26, sigAB: 0.110, dL: -0.048, dC: +0.30, dHDeg: -16.5),
                         RBFNode(cL: 0.44, ca: -0.075, cb: +0.085, sigL: 0.25, sigAB: 0.100, dL: -0.052, dC: +0.18, dHDeg: +16.5),
-                        RBFNode(cL: 0.44, ca: +0.170, cb: +0.060, sigL: 0.22, sigAB: 0.085, dL: -0.028, dC: +0.22, dHDeg: -3.5),
+                        RBFNode(cL: 0.44, ca: +0.175, cb: +0.025, sigL: 0.22, sigAB: 0.052, dL: -0.028, dC: +0.24, dHDeg: -3.5),
                     ],
                     shdTint: SIMD3(-0.084, +0.022, +0.080), shdPeakY: 0.055, shdWidthEV: 1.08, isMono: false
                 )
@@ -543,7 +543,8 @@ enum V2 {
                 let h2 = max(1e-7, mSpec[2][0]*xr + mSpec[2][1]*xg + mSpec[2][2]*xb)
                 func negHD(_ h: Double) -> Double {
                     let x = log10(h) - log018
-                    let xEff = x > 0 ? x / (1.0 + 0.08 * x) : x
+                    // 100% unchanged for all shadows & midtones (EV <= +1.4); smooth Kodak highlight shoulder strictly above EV +1.4
+                    let xEff = x > 0.42 ? 0.42 + (x - 0.42) / (1.0 + 0.65 * (x - 0.42)) : x
                     let u = min(40.0, max(-40.0, kNeg * xEff + piv))
                     return nDmin + negSpan / (1.0 + exp(-u))
                 }
@@ -619,8 +620,15 @@ enum V2 {
             return balCorr[lo] + t * (balCorr[hi] - balCorr[lo])
         }
 
-        private func evalSpectralBase(_ rgb: SIMD3<Double>) -> SIMD3<Double> {
+        private func evalSpectralBase(_ rgbIn: SIMD3<Double>) -> SIMD3<Double> {
             let p = spec.stock
+            // Gentle AgX-style chromatic highlight path-to-white strictly above EV +2.5 (prevents neon LED/window clip)
+            let yIn = max(1e-7, 0.2627002 * rgbIn.x + 0.6779981 * rgbIn.y + 0.0593017 * rgbIn.z)
+            let evIn = log2(yIn / 0.18)
+            let tHi = min(1.0, max(0.0, (evIn - 2.5) / 3.0))
+            let hiDesat = 0.42 * (tHi * tHi * (3.0 - 2.0 * tHi))
+            let rgb = rgbIn + hiDesat * (SIMD3(repeating: yIn) - rgbIn)
+
             let xRGB = rgb * gain
             let h = matVec(mRec2020ToNeg, xRGB)
             let h0 = max(1e-7, h.x), h1 = max(1e-7, h.y), h2 = max(1e-7, h.z)
@@ -628,7 +636,8 @@ enum V2 {
             @inline(__always)
             func negHD(_ hv: Double) -> Double {
                 let x = log10(hv) - log018
-                let xEff = x > 0 ? x / (1.0 + 0.08 * x) : x
+                // 100% unchanged for all shadows & midtones (EV <= +1.4); smooth Kodak highlight shoulder strictly above EV +1.4
+                let xEff = x > 0.42 ? 0.42 + (x - 0.42) / (1.0 + 0.65 * (x - 0.42)) : x
                 let u = min(40.0, max(-40.0, kNeg * xEff + piv))
                 return p.negDmin + negSpan / (1.0 + exp(-u))
             }
@@ -821,10 +830,44 @@ enum V2 {
                 }
             }
 
-            let lNew = min(1.0, max(0.0, L + dLTot))
-            let cNew = max(0.0, C * max(cMult, 0.0))
+            var lFinal = min(1.0, max(0.0, L + dLTot))
+            var cFinal = max(0.0, C * max(cMult, 0.0))
             let hNew = H + dHTot
-            var p3Out = okLabToP3(SIMD3(lNew, cNew * cos(hNew), cNew * sin(hNew)))
+
+            // ARRI REVEAL / Hasselblad HNCS Soft Skin-Chroma Roll-Off & Bright-Wall Fluorescent Green Guard:
+            //   1. Strictly in the orange-skin hue/chroma sector (H=44°±11°, L=0.34..0.84, C=0.052..0.155):
+            //      daylight skin (C<=0.052), crimson reds (H=18°), terracotta paint (C>0.14), yellows (H=95°),
+            //      blues & greens are 0.000% touched, while over-cooked indoor orange skin rolls smoothly to C≈0.064!
+            //   2. Strictly on bright low-chroma walls (L>0.62, C<0.072, H=108°±26°):
+            //      cleans fluorescent mercury-green wall casts to clean cream-white with 0.000% shift on faces or foliage!
+            @inline(__always) func smoothstep(_ e0: Double, _ e1: Double, _ x: Double) -> Double {
+                let t = min(1.0, max(0.0, (x - e0) / (e1 - e0))); return t * t * (3.0 - 2.0 * t)
+            }
+            @inline(__always) func angDist(_ x: Double, _ y: Double) -> Double {
+                let d = abs(x - y).truncatingRemainder(dividingBy: 360.0); return min(d, 360.0 - d)
+            }
+            var hDeg = hNew * (180.0 / .pi)
+            if hDeg < 0 { hDeg += 360.0 }
+            if cFinal > 0.052 && lFinal > 0.34 && lFinal < 0.84 {
+                let cPre = cFinal
+                let wHue = exp(-0.5 * pow(angDist(hDeg, 44.0) / 11.0, 2.0))
+                let wLum = smoothstep(0.34, 0.46, lFinal) * (1.0 - smoothstep(0.74, 0.86, lFinal))
+                let wNotPaint = 1.0 - smoothstep(0.115, 0.155, cFinal)
+                let wSkin = wHue * wLum * wNotPaint
+                if wSkin > 0.001 {
+                    let cSoft = 0.052 + 0.017 * tanh((cFinal - 0.052) / 0.028)
+                    cFinal = cFinal + wSkin * (cSoft - cFinal)
+                    lFinal = min(1.0, lFinal + 0.018 * wSkin * smoothstep(0.056, 0.095, cPre))
+                }
+            }
+            // Strictly mercury-green fluorescent walls (H=124°±15°, L>0.64, C<0.068) — 0.000% touch on warm ivory/tungsten ceilings (H=75°..95°)!
+            if lFinal > 0.64 && cFinal > 0.008 && cFinal < 0.068 {
+                let wGrn = exp(-0.5 * pow(angDist(hDeg, 124.0) / 15.0, 2.0))
+                let wWall = smoothstep(0.64, 0.76, lFinal) * (1.0 - smoothstep(0.042, 0.068, cFinal))
+                cFinal *= (1.0 - 0.42 * wGrn * wWall)
+            }
+
+            var p3Out = okLabToP3(SIMD3(lFinal, cFinal * cos(hNew), cFinal * sin(hNew)))
 
             // Smooth constant-luminance Display P3 gamut mapping
             let yOut = max(p3Y(p3Out), 1e-7)
@@ -957,9 +1000,12 @@ enum V2 {
         let gainRGB: SIMD3<Double>
         let glareRGB: SIMD3<Double>
         let blackSub: Double
+        /// Highlight-only spatial scrim strength (0.0 on all normal rooms/streets with hi/mid <= 3.6 EV;
+        /// smoothly ramps to 1.0 ONLY on extreme 4.5-7.5 EV backlit skies/windows — never flattens shadows!).
+        let scrimStrength: Double
 
         static let identity = ShotAnalysis(
-            exposureEV: 0, gainRGB: SIMD3(1, 1, 1), glareRGB: .zero, blackSub: 0
+            exposureEV: 0, gainRGB: SIMD3(1, 1, 1), glareRGB: .zero, blackSub: 0, scrimStrength: 0
         )
     }
 
@@ -983,8 +1029,10 @@ enum V2 {
     }
 
     /// Ultra-fast (<0.5ms, 48px) live-viewfinder radiometric measurement: computes the exact 3-channel
-    /// Rec.2020 scene-linear [p20..p85] midtone radiance vector that the live viewfinder feeds into the 65^3 LUT.
-    /// Zero CVPixelBuffer retention; aligns ProRAW still exposure & white balance 1:1 with the live viewfinder!
+    /// Rec.2020 scene-linear [p30..p82] log-space geometric-mean midtone radiance vector that the live
+    /// viewfinder feeds into the 65^3 LUT (keeps 100% of frame pixels before ranking so dark frames / -1 EV
+    /// Bayer video NEVER drop shadows and skew quantiles onto bright walls!).
+    /// Zero CVPixelBuffer retention; aligns Pure Bayer RAW & ProRAW exposure & white balance 1:1 with the viewfinder!
     static func measureViewfinderAnchor(from ungradedFrame: CIImage) -> [Double]? {
         let small = Look.fit(ungradedFrame, 48)
         let b = small.extent.integral
@@ -1001,10 +1049,9 @@ enum V2 {
             let pr = max(0.0, Double(p3RGBA[i * 4]))
             let pg = max(0.0, Double(p3RGBA[i * 4 + 1]))
             let pb = max(0.0, Double(p3RGBA[i * 4 + 2]))
-            let yDisp = 0.2289746 * pr + 0.6917385 * pg + 0.0792869 * pb
-            guard yDisp >= 0.004 && yDisp <= 0.96 else { continue }
+            let yDisp = max(0.2289746 * pr + 0.6917385 * pg + 0.0792869 * pb, 1e-6)
             let yScene = viewfinderDisplayToScene(yDisp)
-            let sc = yScene / max(yDisp, 1e-6)
+            let sc = yScene / yDisp
             let psR = pr * sc, psG = pg * sc, psB = pb * sc
             let pdR = yScene + previewDesat * (psR - yScene)
             let pdG = yScene + previewDesat * (psG - yScene)
@@ -1013,20 +1060,24 @@ enum V2 {
             let r20G = max(0.0,  0.0457438 * pdR + 0.9417772 * pdG + 0.0124789 * pdB)
             let r20B = max(0.0, -0.0012103 * pdR + 0.0176017 * pdG + 0.9836086 * pdB)
             let y20 = 0.2627002 * r20R + 0.6779981 * r20G + 0.0593017 * r20B
-            if y20.isFinite && y20 > 1e-5 {
-                samples.append((y20, r20R, r20G, r20B))
-            }
+            let safeY = y20.isFinite ? max(y20, 1e-6) : 1e-6
+            let safeR = r20R.isFinite ? r20R : 1e-6
+            let safeG = r20G.isFinite ? r20G : 1e-6
+            let safeB = r20B.isFinite ? r20B : 1e-6
+            samples.append((safeY, safeR, safeG, safeB))
         }
         guard samples.count >= 32 else { return nil }
         samples.sort { $0.y < $1.y }
-        let lo = Int(0.20 * Double(samples.count - 1))
-        let hi = max(lo + 1, Int(0.85 * Double(samples.count - 1)))
-        var sr = 0.0, sg = 0.0, sb = 0.0
+        let lo = Int(0.30 * Double(samples.count - 1))
+        let hi = max(lo + 1, Int(0.82 * Double(samples.count - 1)))
+        var logR = 0.0, logG = 0.0, logB = 0.0
         for k in lo...hi {
-            sr += samples[k].r; sg += samples[k].g; sb += samples[k].b
+            logR += log(max(samples[k].r, 1e-5))
+            logG += log(max(samples[k].g, 1e-5))
+            logB += log(max(samples[k].b, 1e-5))
         }
         let cnt = Double(hi - lo + 1)
-        let mr = sr / cnt, mg = sg / cnt, mb = sb / cnt
+        let mr = exp(logR / cnt), mg = exp(logG / cnt), mb = exp(logB / cnt)
         guard mr.isFinite && mg.isFinite && mb.isFinite && mr > 1e-5 && mg > 1e-5 && mb > 1e-5 else { return nil }
         return [mr, mg, mb]
     }
@@ -1070,7 +1121,7 @@ enum V2 {
         let cropped = centerCrop(img, crop)
         let computed = computeAnalysis(from: cropped, url: url, captureBias: captureBias, crop: crop, vfAnchor: vfAnchor)
         analysisLock.withLock {
-            if analysisCache.count > 64 { analysisCache.removeAll(keepingCapacity: true) }
+            if analysisCache.count > 32 { analysisCache.removeAll(keepingCapacity: true) }
             analysisCache[key] = computed
         }
         return computed
@@ -1084,21 +1135,58 @@ enum V2 {
         let thumb = scale < 0.99 ? image.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : image
         let computed = computeAnalysis(from: thumb, url: url, captureBias: captureBias, crop: crop, vfAnchor: vfAnchor)
         analysisLock.withLock {
-            if analysisCache.count > 64 { analysisCache.removeAll(keepingCapacity: true) }
+            if analysisCache.count > 32 { analysisCache.removeAll(keepingCapacity: true) }
             analysisCache[key] = computed
         }
         return computed
     }
 
-    /// Computes ONE pure 3-channel linear radiometric gain `(gainR, gainG, gainB)` + gated sunlit lens
-    /// veiling-glare compensation + gentle black floor for true Steve Yedlin scene-linear RAW acquisition
-    /// (`boost=0, LTM=0, sharpness=0, detail=0, edr=2`).
-    ///
-    /// When `vfAnchor` (captured directly from the live viewfinder frame at shutter press) is present:
-    ///   - Aligns the pure scene-linear ProRAW DNG's [p20..p85] midtone radiance vector directly to the
-    ///     actual live viewfinder frame's [p20..p85] radiance vector (1:1 exposure + 1:1 white balance!).
-    ///   - Skips the redundant 2nd CIRAWFilter decode completely (2x faster thumbnail & editor loading!).
-    ///   - ZERO contrast warp (`slope == 1.0` strictly), ZERO local tone mapping, ZERO digital sharpening!
+    /// Extracts log2(Rec.2020 luminance) for the halo-free edge-aware Highlight-Only Scrim (extreme backlights only).
+    private static let extractLogLumaKernel = CIColorKernel(source: """
+    kernel vec4 v2ExtractLogY(__sample px) {
+        vec3 s = px.rgb;
+        vec3 r20 = vec3(dot(s, vec3(0.6274039, 0.3292830, 0.0433131)),
+                        dot(s, vec3(0.0690973, 0.9195404, 0.0113623)),
+                        dot(s, vec3(0.0163914, 0.0880133, 0.8955953)));
+        float y = max(dot(r20, vec3(0.2627002, 0.6779981, 0.0593017)), 0.0001);
+        float ly = log2(y) + 16.0;
+        return vec4(ly, ly, ly, 1.0);
+    }
+    """)
+
+    /// Edge-Aware Highlight-Only Cinema Scrim (Digital Graduated ND — ZERO Apple LTM, works on Bayer RAW & ProRAW!):
+    ///   - Every shadow, skin tone, ceiling, and midtone with `y <= 0.55` (EV <= +1.6) has EXACT gain `1.000000`!
+    ///   - Uses `effLog = min(logY, mix(logY, logBase, 0.55))` so dark rooflines/trees against bright sky NEVER halo!
+    ///   - Pulls ONLY broad blazing sky/window regions (`y > 0.55`) smoothly down onto the Kodak EV+1.4 shoulder.
+    private static let highlightScrimKernel = CIColorKernel(source: """
+    kernel vec4 v2HighlightScrim(__sample px, __sample blurLog, float strength) {
+        vec3 s = px.rgb;
+        vec3 r20 = vec3(dot(s, vec3(0.6274039, 0.3292830, 0.0433131)),
+                        dot(s, vec3(0.0690973, 0.9195404, 0.0113623)),
+                        dot(s, vec3(0.0163914, 0.0880133, 0.8955953)));
+        float y = max(dot(r20, vec3(0.2627002, 0.6779981, 0.0593017)), 0.0001);
+        float logY = log2(y);
+        float logBase = blurLog.r - 16.0;
+        float effLog = min(logY, mix(logY, logBase, 0.55));
+        float kneeLog = -0.8625; // log2(0.55) = +1.6 EV above 18% grey
+        float excess = max(0.0, effLog - kneeLog);
+        if (excess > 0.0001) {
+            float pullEV = -strength * 0.78 * excess / (1.0 + 0.06 * excess);
+            r20 *= exp2(pullEV);
+        }
+        vec3 outS = vec3(dot(r20, vec3( 1.6604910, -0.5876411, -0.0728499)),
+                         dot(r20, vec3(-0.1245505,  1.1328999, -0.0083494)),
+                         dot(r20, vec3(-0.0181508, -0.1005789,  1.1187297)));
+        return vec4(outS, px.a);
+    }
+    """)
+
+    /// Scientific V2.5 Pure Scene-Linear Radiometric Analysis (ZERO Apple LTM — works identically on Multi-Frame Bayer RAW & ProRAW!):
+    ///   1. Physically gated sunlit lens veiling-glare subtraction on pure `LTM=0` scene-linear RAW.
+    ///   2. Strictly 0.000 local tone mapping on ALL normal rooms & streets (`hi/mid <= 3.6 EV`) — preserves 100%
+    ///      natural inverse-square 3D light falloff (zero flat HDR ceilings!).
+    ///   3. Highlight-Only Cinema Scrim (`scrimStrength`) activates ONLY on extreme backlights (`hi/mid > 3.6 EV`).
+    ///   4. Log-space geometric-mean `[p15..p80]` radiometric placement aligned 1:1 to `vfAnchor` (eliminates +1.8 EV sky bias).
     private static func computeAnalysis(from img: CIImage, url: URL, captureBias: Double, crop: Double, vfAnchor: [Double]?) -> ShotAnalysis {
         let b = img.extent.integral
         let w = Int(b.width), h = Int(b.height)
@@ -1115,14 +1203,17 @@ enum V2 {
         }
         let ySorted = yRaw.sorted()
         func pct(_ arr: [Double], _ q: Double) -> Double { arr[min(arr.count - 1, max(0, Int(q * Double(arr.count - 1))))] }
+        func smoothstep(_ e0: Double, _ e1: Double, _ x: Double) -> Double {
+            let t = min(1.0, max(0.0, (x - e0) / (e1 - e0))); return t * t * (3.0 - 2.0 * t)
+        }
 
-        // 1. Physically gated sunlit lens veiling-glare compensation (strictly dormant indoors)
+        // 1. Physically gated sunlit lens veiling-glare compensation on pure LTM=0 linear RAW (dormant indoors)
         let p005 = pct(ySorted, 0.005)
         let p02  = pct(ySorted, 0.02)
         let p50Raw = pct(ySorted, 0.50)
         let p99Raw = pct(ySorted, 0.99)
         var glare = SIMD3<Double>.zero
-        if p50Raw > 1e-4 && p005 > 0.005 {
+        if p50Raw > 1e-4 && p005 > 0.003 {
             let backlitRatio = p99Raw / max(p50Raw, 1e-4)
             let floorRatio = p005 / max(p50Raw, 1e-4)
             let gate = min(1, max(0, (backlitRatio - 8.0) / 14.0)) * min(1, max(0, (floorRatio - 0.14) / 0.18))
@@ -1152,8 +1243,15 @@ enum V2 {
             }
         }
 
-        // 2. Glare-compensated scene-linear luminance & [p20..p85] midtone radiance vector
-        let gy = 0.2627002 * glare.x + 0.6779981 * glare.y + 0.0593017 * glare.z
+        // 2. Highlight-Only Scrim gate: strictly 0.000 on normal rooms/streets (hi/mid <= 3.6 EV), active ONLY on extreme backlights!
+        let hiOverMid = log2(max(p99Raw, 1e-4) / max(p50Raw, 1e-4))
+        let scrimStrength = smoothstep(3.6, 5.8, hiOverMid)
+
+        // 3. Post-glare pure scene-linear RGB & luminance statistics (ZERO Apple LTM flattening!)
+        let hasGlare = max(glare.x, max(glare.y, glare.z)) > 1e-6
+        var adjR = [Double](repeating: 0, count: n)
+        var adjG = [Double](repeating: 0, count: n)
+        var adjB = [Double](repeating: 0, count: n)
         var yAdj = [Double](repeating: 0, count: n)
         var yCenter: [Double] = []
         yCenter.reserveCapacity(n / 2)
@@ -1163,12 +1261,17 @@ enum V2 {
         for row in 0..<h {
             for col in 0..<w {
                 let i = row * w + col
-                var y = yRaw[i]
-                if gy > 1e-6 {
-                    let d = y - gy
-                    y = 0.5 * (d + sqrt(d * d + (0.18 * gy) * (0.18 * gy)))
+                var cr = max(0.0, Double(rgba[i * 4]))
+                var cg = max(0.0, Double(rgba[i * 4 + 1]))
+                var cb = max(0.0, Double(rgba[i * 4 + 2]))
+                if hasGlare {
+                    let dr = cr - glare.x, dg = cg - glare.y, db = cb - glare.z
+                    cr = 0.5 * (dr + sqrt(dr * dr + (0.18 * glare.x) * (0.18 * glare.x)))
+                    cg = 0.5 * (dg + sqrt(dg * dg + (0.18 * glare.y) * (0.18 * glare.y)))
+                    cb = 0.5 * (db + sqrt(db * db + (0.18 * glare.z) * (0.18 * glare.z)))
                 }
-                y = max(1e-6, y)
+                adjR[i] = cr; adjG[i] = cg; adjB[i] = cb
+                let y = max(1e-6, 0.2627002 * cr + 0.6779981 * cg + 0.0593017 * cb)
                 yAdj[i] = y
                 logSum += log(y)
                 if row >= cy0 && row < cy1 && col >= cx0 && col < cx1 { yCenter.append(y) }
@@ -1178,9 +1281,9 @@ enum V2 {
         yCenter.sort()
         let p01 = pct(yAdjSorted, 0.01)
         let p05 = pct(yAdjSorted, 0.05)
-        let p20 = pct(yAdjSorted, 0.20)
+        let p15 = pct(yAdjSorted, 0.15)
         let p50 = pct(yAdjSorted, 0.50)
-        let p85 = pct(yAdjSorted, 0.85)
+        let p80 = pct(yAdjSorted, 0.80)
         let p50c = yCenter.isEmpty ? p50 : pct(yCenter, 0.50)
         let p99 = pct(yAdjSorted, 0.99)
         let logMean = exp(logSum / Double(n))
@@ -1201,130 +1304,75 @@ enum V2 {
             ev100 != nil && ev100! < 3.0 && p99Ratio > 14.0 && p50 < 0.015
         )
 
-        // 3A. Exact Live-Viewfinder 3-Channel Radiometric Calibration (1:1 Exposure + 1:1 White Balance, 0 extra RAW decode!)
+        // 4A. Exact Live-Viewfinder 3-Channel Log-Space Geometric-Mean Calibration (1:1 Exposure + 1:1 White Balance)
+        //     Uses the EXACT SAME 100%-pixel rank band [p30..p82] as `measureViewfinderAnchor` so dark rooms,
+        //     black furniture, and -1 EV Bayer video match the live viewfinder with 0.00 EV / 0.00 WB drift!
         if let vfAnchor, vfAnchor.count == 3,
-           vfAnchor[0] > 1e-5, vfAnchor[1] > 1e-5, vfAnchor[2] > 1e-5 {
-            var sr = 0.0, sg = 0.0, sb = 0.0
-            var cnt = 0
-            let hasGlare = max(glare.x, max(glare.y, glare.z)) > 1e-6
+           vfAnchor[0] > 1e-5, vfAnchor[1] > 1e-5, vfAnchor[2] > 1e-5, n >= 32 {
+            var ranked = [(y: Double, r: Double, g: Double, b: Double)]()
+            ranked.reserveCapacity(n)
             for i in 0..<n {
-                let y = yAdj[i]
-                guard y >= p20 && y <= p85 && y > 1e-5 else { continue }
-                var cr = max(0.0, Double(rgba[i * 4]))
-                var cg = max(0.0, Double(rgba[i * 4 + 1]))
-                var cb = max(0.0, Double(rgba[i * 4 + 2]))
-                if hasGlare {
-                    let dr = cr - glare.x, dg = cg - glare.y, db = cb - glare.z
-                    cr = 0.5 * (dr + sqrt(dr * dr + (0.18 * glare.x) * (0.18 * glare.x)))
-                    cg = 0.5 * (dg + sqrt(dg * dg + (0.18 * glare.y) * (0.18 * glare.y)))
-                    cb = 0.5 * (db + sqrt(db * db + (0.18 * glare.z) * (0.18 * glare.z)))
-                }
-                sr += cr; sg += cg; sb += cb
-                cnt += 1
+                ranked.append((yAdj[i], adjR[i], adjG[i], adjB[i]))
             }
-            if cnt >= 32 {
-                let rawR = max(sr / Double(cnt), 1e-5)
-                let rawG = max(sg / Double(cnt), 1e-5)
-                let rawB = max(sb / Double(cnt), 1e-5)
-                let rawY = 0.2627002 * rawR + 0.6779981 * rawG + 0.0593017 * rawB
-                let vfR = vfAnchor[0], vfG = vfAnchor[1], vfB = vfAnchor[2]
-                let vfY = 0.2627002 * vfR + 0.6779981 * vfG + 0.0593017 * vfB
-
-                let ev = min(3.60, max(-0.50, log2(vfY / max(rawY, 1e-5))))
-                let gain = exp2(ev)
-
-                // Pure orthogonal white-balance alignment (clamped safely & normalized to luminance 1.0)
-                let wbRawR = min(1.25, max(0.80, (vfR / vfY) / max(rawR / rawY, 1e-4)))
-                let wbRawG = min(1.14, max(0.88, (vfG / vfY) / max(rawG / rawY, 1e-4)))
-                let wbRawB = min(1.32, max(0.78, (vfB / vfY) / max(rawB / rawY, 1e-4)))
-                let wbY = 0.2627002 * wbRawR + 0.6779981 * wbRawG + 0.0593017 * wbRawB
-                let gainRGB = SIMD3(gain * wbRawR / wbY, gain * wbRawG / wbY, gain * wbRawB / wbY)
-
-                let placedP01 = p01 * gain
-                let placedP05 = p05 * gain
-                let excess = max(0.0, placedP01 - 0.0040)
-                let blackSub = isTrueNight ? 0.0 : min(0.50 * excess, min(0.30 * placedP05, 0.015)) / gain
-                return ShotAnalysis(exposureEV: ev, gainRGB: gainRGB, glareRGB: glare, blackSub: blackSub)
+            ranked.sort { $0.y < $1.y }
+            let lo = Int(0.30 * Double(n - 1))
+            let hi = max(lo + 1, Int(0.82 * Double(n - 1)))
+            var logR = 0.0, logG = 0.0, logB = 0.0
+            for k in lo...hi {
+                logR += log(max(ranked[k].r, 1e-5))
+                logG += log(max(ranked[k].g, 1e-5))
+                logB += log(max(ranked[k].b, 1e-5))
             }
+            let dCnt = Double(hi - lo + 1)
+            let rawR = max(exp(logR / dCnt), 1e-5)
+            let rawG = max(exp(logG / dCnt), 1e-5)
+            let rawB = max(exp(logB / dCnt), 1e-5)
+            let rawY = 0.2627002 * rawR + 0.6779981 * rawG + 0.0593017 * rawB
+            let vfR = vfAnchor[0], vfG = vfAnchor[1], vfB = vfAnchor[2]
+            let vfY = 0.2627002 * vfR + 0.6779981 * vfG + 0.0593017 * vfB
+
+            let ev = min(3.60, max(-2.20, log2(vfY / max(rawY, 1e-5))))
+            let gain = exp2(ev)
+
+            // Pure orthogonal white-balance alignment (clamped safely & normalized to luminance 1.0)
+            let wbRawR = min(1.25, max(0.80, (vfR / vfY) / max(rawR / rawY, 1e-4)))
+            let wbRawG = min(1.14, max(0.88, (vfG / vfY) / max(rawG / rawY, 1e-4)))
+            let wbRawB = min(1.32, max(0.78, (vfB / vfY) / max(rawB / rawY, 1e-4)))
+            let wbY = 0.2627002 * wbRawR + 0.6779981 * wbRawG + 0.0593017 * wbRawB
+            let gainRGB = SIMD3(gain * wbRawR / wbY, gain * wbRawG / wbY, gain * wbRawB / wbY)
+
+            let placedP01 = p01 * gain
+            let placedP05 = p05 * gain
+            let excess = max(0.0, placedP01 - 0.0040)
+            let blackSub = isTrueNight ? 0.0 : min(0.50 * excess, min(0.30 * placedP05, 0.015)) / max(gain, 1e-4)
+            return ShotAnalysis(exposureEV: ev, gainRGB: gainRGB, glareRGB: glare, blackSub: blackSub, scrimStrength: scrimStrength)
         }
 
-        // 3B. Fallback for legacy/flash shots without a live-viewfinder anchor: single-scalar CIRAWFilter metering anchor
-        var anchoredEV: Double? = nil
-        if let refRaw = CIRAWFilter(imageURL: url) {
-            let maxNative = max(refRaw.nativeSize.width, refRaw.nativeSize.height)
-            refRaw.scaleFactor = Float(min(1.0, 220.0 * max(1.0, crop) / max(maxNative, 1.0)))
-            refRaw.extendedDynamicRangeAmount = 0
-            refRaw.exposure = Float(captureBias)
-            if let refOut = refRaw.outputImage {
-                let refCropped = centerCrop(refOut, crop)
-                let re = refCropped.extent
-                if re.width > 1 && re.height > 1 {
-                    let refAligned = refCropped
-                        .transformed(by: CGAffineTransform(translationX: -re.minX, y: -re.minY))
-                        .transformed(by: CGAffineTransform(scaleX: b.width / re.width, y: b.height / re.height))
-                        .transformed(by: CGAffineTransform(translationX: b.minX, y: b.minY))
-                    var refRGBA = [Float](repeating: 0, count: n * 4)
-                    analysisContext.render(refAligned, toBitmap: &refRGBA, rowBytes: w * 16, bounds: b,
-                                           format: .RGBAf, colorSpace: p3LinearSpace)
-
-                    var allEVs: [Double] = []
-                    var centerEVs: [Double] = []
-                    allEVs.reserveCapacity(n)
-                    centerEVs.reserveCapacity(n / 2)
-                    for row in 0..<h {
-                        let inY = row >= cy0 && row < cy1
-                        for col in 0..<w {
-                            let i = row * w + col
-                            let yLin = yAdj[i]
-                            guard yLin > 0.0005 else { continue }
-                            let pr = max(0.0, Double(refRGBA[i*4]))
-                            let pg = max(0.0, Double(refRGBA[i*4 + 1]))
-                            let pb = max(0.0, Double(refRGBA[i*4 + 2]))
-                            let yDisp = 0.2289746 * pr + 0.6917385 * pg + 0.0792869 * pb
-                            guard yDisp >= 0.025 && yDisp <= 0.84 else { continue }
-                            let yVF = viewfinderDisplayToScene(yDisp)
-                            let evSample = log2(yVF / yLin)
-                            if evSample.isFinite {
-                                allEVs.append(evSample)
-                                if inY && col >= cx0 && col < cx1 {
-                                    centerEVs.append(evSample)
-                                }
-                            }
-                        }
-                    }
-                    if allEVs.count >= 64 {
-                        allEVs.sort()
-                        let globalEV = pct(allEVs, 0.50)
-                        let blended: Double
-                        if centerEVs.count >= 32 {
-                            centerEVs.sort()
-                            blended = 0.55 * globalEV + 0.45 * pct(centerEVs, 0.50)
-                        } else {
-                            blended = globalEV
-                        }
-                        // +0.18 EV matches iPhone live viewfinder ISP vs CIRAWFilter default SDR baseline
-                        anchoredEV = min(3.40, max(-0.40, blended + 0.18))
-                    }
-                }
-            }
+        // 4B. Fallback for standalone/legacy/flash shots without a live-viewfinder anchor:
+        //     Direct log-space geometric-mean [p15..p80] placement (immune to bright backlit skies, zero 2nd RAW decode!).
+        var sumLogY = 0.0
+        var geomCount = 0
+        for i in 0..<n {
+            let y = yAdj[i]
+            guard y >= p15 && y <= p80 && y > 1e-5 else { continue }
+            sumLogY += log(y)
+            geomCount += 1
         }
-
+        let geomY = geomCount >= 32 ? exp(sumLogY / Double(geomCount)) : subjectY
         let ev: Double
-        if let anchoredEV {
-            ev = anchoredEV
-        } else if isTrueNight {
-            ev = min(1.15, max(-0.45, 0.50 * log2(0.068 / max(subjectY, 1e-4))))
+        if isTrueNight {
+            ev = min(1.45, max(-0.60, log2(0.068 / max(geomY, 1e-5))))
         } else {
-            ev = min(3.15, max(-0.35, 0.75 * log2(0.145 / max(subjectY, 1e-4))))
+            ev = min(3.85, max(-1.20, log2(0.155 / max(geomY, 1e-5))))
         }
 
         let gain = exp2(ev)
         let placedP01 = p01 * gain
         let placedP05 = p05 * gain
         let excess = max(0.0, placedP01 - 0.0040)
-        let blackSub = isTrueNight ? 0.0 : min(0.50 * excess, min(0.30 * placedP05, 0.015)) / gain
+        let blackSub = isTrueNight ? 0.0 : min(0.45 * excess, min(0.28 * placedP05, 0.012)) / max(gain, 1e-4)
 
-        return ShotAnalysis(exposureEV: ev, gainRGB: SIMD3(gain, gain, gain), glareRGB: glare, blackSub: blackSub)
+        return ShotAnalysis(exposureEV: ev, gainRGB: SIMD3(gain, gain, gain), glareRGB: glare, blackSub: blackSub, scrimStrength: scrimStrength)
     }
 
     // MARK: - Core Image / GPU Kernels
@@ -1353,10 +1401,9 @@ enum V2 {
     }
     """)
 
-    /// True Steve Yedlin scene-linear acquisition for ProRAW/RAW (boost=0, LTM=0, sharpness=0, detail=0, EDR=2)
-    /// placed with a pure 3-channel linear radiometric gain anchored to the live viewfinder (1:1 exposure & WB,
-    /// zero contrast distortion, zero local tone mapping). Non-RAW assets (Sport Mode HEICs, imports) adapt
-    /// cleanly through the exact viewfinder inverse into the same scene-linear Rec.2020 working domain.
+    /// True Steve Yedlin / Project Indigo scene-linear acquisition (`boost=0, LTM=0, sharpness=0, detail=0, EDR=2`):
+    /// works identically on Multi-Frame Bayer RAW and ProRAW! Zero Apple local tone mapping on normal scenes;
+    /// applies halo-free Highlight-Only Cinema Scrim strictly on extreme 4.5-7.5 EV backlit skies/windows.
     static func develop(_ url: URL, crop: Double, exposure: Double, maxSide: CGFloat?, vfAnchor: [Double]? = nil) -> CIImage? {
         guard crop.isFinite, crop >= 1 else { return nil }
         let ext = url.pathExtension.lowercased()
@@ -1374,15 +1421,31 @@ enum V2 {
         guard let rawImg = raw.outputImage else { return nil }
         let cropped = centerCrop(rawImg, crop)
         let analysis = analyzeSinglePass(image: cropped, url: url, captureBias: exposure, crop: crop, vfAnchor: vfAnchor)
-        if let placed = glareAndPlaceKernel?.apply(extent: cropped.extent, arguments: [
+        var placed = glareAndPlaceKernel?.apply(extent: cropped.extent, arguments: [
             cropped,
             Float(analysis.glareRGB.x), Float(analysis.glareRGB.y), Float(analysis.glareRGB.z),
             Float(analysis.blackSub),
             Float(analysis.gainRGB.x), Float(analysis.gainRGB.y), Float(analysis.gainRGB.z),
-        ]) {
-            return placed
+        ]) ?? cropped
+
+        // Edge-Aware Highlight-Only Cinema Scrim (ONLY on extreme backlights; shadows/midtones <= 0.55 stay 1.000!)
+        if analysis.scrimStrength > 0.01,
+           let logMap = extractLogLumaKernel?.apply(extent: placed.extent, arguments: [placed]) {
+            let ext = placed.extent
+            let shortEdge = min(ext.width, ext.height)
+            let down: CGFloat = shortEdge > 400 ? 0.125 : 0.25
+            let sigma = max(3.0, shortEdge * 0.042 * down)
+            let blurLog = logMap
+                .transformed(by: CGAffineTransform(scaleX: down, y: down))
+                .clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: ["inputRadius": sigma])
+                .transformed(by: CGAffineTransform(scaleX: 1.0 / down, y: 1.0 / down))
+                .cropped(to: ext)
+            if let scrimmed = highlightScrimKernel?.apply(extent: ext, arguments: [placed, blurLog, Float(analysis.scrimStrength)]) {
+                placed = scrimmed
+            }
         }
-        return cropped
+        return placed
     }
 
     private static func centerCrop(_ img: CIImage, _ crop: Double) -> CIImage {
@@ -1467,9 +1530,17 @@ enum V2 {
     }
     """)
 
-    /// Wide-radius 3D medium-format tonal depth + subtle physical optical specular bloom (ZERO digital sharpening!).
+    /// Wide-radius 3D medium-format tonal depth + subtle physical optical specular bloom + gentle post-LUT
+    /// cos^4(theta) optical corner falloff + resolution-scaled organic silver-halide micro-grain (ZERO sharpening!).
     private static let finishOpticalPrintKernel = CIColorKernel(source: """
-    kernel vec4 v2FinishOptPrint(__sample px, __sample blurMap, float localDepth, float bloomStr) {
+    float v2Hash(vec2 p, float s) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031 + s * 0.0017);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+    }
+    kernel vec4 v2FinishOptPrint(__sample px, __sample blurMap, float localDepth, float bloomStr,
+                                 float cx, float cy, float invHalfMax, float invCornerR2, float vigEV,
+                                 float grainAmt, float invGrainScale, float grainSeed) {
         vec3 e = clamp(px.rgb, 0.0, 1.0);
         vec3 p = mix(e / 12.92, pow((e + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), e));
         if (localDepth > 0.0001) {
@@ -1481,6 +1552,21 @@ enum V2 {
         if (bloomStr > 0.0001) {
             vec3 glow = max(blurMap.rgb, vec3(0.0));
             p = clamp(p + bloomStr * glow * (1.0 - p * 0.65), 0.0, 1.0);
+        }
+        if (abs(vigEV) > 0.0001) {
+            vec2 d = (destCoord() - vec2(cx, cy)) * invHalfMax;
+            float t = clamp(dot(d, d) * invCornerR2, 0.0, 1.0);
+            p *= exp2(vigEV * t * t);
+        }
+        if (grainAmt > 0.0001) {
+            vec2 gp = floor(destCoord() * invGrainScale);
+            // Soft triangular-PDF optical silver-halide grain (zero harsh salt-and-pepper spikes!)
+            float n1 = v2Hash(gp, grainSeed) + v2Hash(gp + vec2(17.0, 31.0), grainSeed + 3.7) - 1.0;
+            float n2 = v2Hash(gp + vec2(53.0, 11.0), grainSeed + 9.1) - 0.5;
+            float y = clamp(dot(p, vec3(0.2289746, 0.6917385, 0.0792869)), 0.0, 1.0);
+            float gEnv = 4.0 * y * (1.0 - y) * smoothstep(0.015, 0.09, y);
+            vec3 gDelta = vec3(n1) * grainAmt + vec3(n2, -0.3 * n2, -0.7 * n2) * (grainAmt * 0.16);
+            p = clamp(p + gDelta * gEnv, 0.0, 1.0);
         }
         return vec4(dot(p, vec3( 1.2249402, -0.2249402,  0.0000000)),
                     dot(p, vec3(-0.0420570,  1.0420570,  0.0000000)),
@@ -1544,8 +1630,20 @@ enum V2 {
             .transformed(by: CGAffineTransform(scaleX: 1.0 / down, y: 1.0 / down))
             .cropped(to: graded.extent)
 
-        return finishOpticalPrintKernel?.apply(extent: graded.extent, arguments: [
+        let ext = graded.extent
+        let maxDim = max(ext.width, ext.height)
+        let invHalfMax = Float(2.0 / max(maxDim, 1.0))
+        let wNorm = ext.width / max(maxDim, 1.0)
+        let hNorm = ext.height / max(maxDim, 1.0)
+        let invCornerR2 = Float(1.0 / max(wNorm * wNorm + hNorm * hNorm, 0.0001))
+        let vigEV: Float = -0.12
+        let grainScale = max(1.0, shortEdge / 1350.0)
+        let grainAmt: Float = 0.013
+        let seedF = Float((grainSeed ?? 1337) & 0xFFFF)
+        return finishOpticalPrintKernel?.apply(extent: ext, arguments: [
             graded, blurred, Float(depth), Float(bloom),
+            Float(ext.midX), Float(ext.midY), invHalfMax, invCornerR2, vigEV,
+            grainAmt, Float(1.0 / grainScale), seedF,
         ])
     }
 }

@@ -28,6 +28,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let delivered: TimeInterval
         let preview: CGImage?
         var vfAnchor: [Double]? = nil
+        var focusPoint: [Double]? = nil
         var sportMotion: SportEngine.MotionContext? = nil
         var diagnostic: Diagnostics.Capture? = nil
     }
@@ -39,10 +40,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     enum Mode: String, CaseIterable, Identifiable {
-        case proRAW12 = "ProRAW 12MP", proRAW48 = "ProRAW 48MP", bayer = "Bayer RAW 12MP"
+        case pureRAW = "Pure RAW (Burst)", proRAW12 = "ProRAW 12MP", proRAW48 = "ProRAW 48MP"
         var id: String { rawValue }
         var proRAW: Bool { self == .proRAW12 || self == .proRAW48 }
-        static let standard = Mode.proRAW12
+        var bayerBurst: Bool { self == .pureRAW }
+        static let standard = Mode.pureRAW
     }
 
     /// Default 35mm-equivalent focal length: 35mm eliminates iPhone's 24mm wide-angle distortion.
@@ -115,6 +117,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var pendingSnapRequest: (id: Int64, orientation: OrientationMonitor.DeviceOrientation)?
     /// Latest 3-Double Rec.2020 radiometric anchor from the live viewfinder (48px, <0.5ms, zero buffer pinning).
     private var lastVFAnchor: (rgb: [Double], time: TimeInterval, generation: Int)?
+    /// Latest user tap-to-focus normalized top-left `[x, y]` coordinate (forwarded to automatic Hasselblad optics).
+    private var lastFocusTap: (point: [Double], time: TimeInterval, generation: Int)?
     private var vfAnchorBusy = false
     private var shutterPreviews: [Int64: CGImage] = [:]
     private static let snapContext = CIContext(options: [
@@ -177,6 +181,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var sportFreezePending = false
     private var nextSportGroupID: Int64 = 1
     private var sportHeroGroups: [Int64: SportHeroGroup] = [:]
+    private var bayerBurstGroups: [Int64: BayerBurstGroup] = [:]
+    private var pulsedShutters: Set<Int64> = []
     private static let sportCaptureContext = CIContext(options: [
         .workingColorSpace: Look.workingSpace,
         .cacheIntermediates: false,
@@ -210,13 +216,22 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         var motion: SportEngine.MotionContext
     }
 
+    private struct BayerBurstGroup {
+        let expectedCount: Int
+        var receivedCount: Int = 0
+        var frames: [BayerBurstEngine.RawFrame] = []
+        var firstShot: Shot?
+    }
+
     private struct Pending {
         let crop: Double, filter: String, exposure: Double, mode: Mode, proRAW: Bool, size48: Bool, label: String
         let orientation: OrientationMonitor.DeviceOrientation
         let isSport: Bool
         let sportGroupID: Int64?
         let isSportGroupPrimary: Bool
+        let bayerBurstCount: Int
         let vfAnchor: [Double]?
+        let focusPoint: [Double]?
         let pressed: TimeInterval; let requested: TimeInterval
         let request: String
         let generation: Int
@@ -682,9 +697,17 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     func focus(at point: CGPoint) {
+        let now = ProcessInfo.processInfo.systemUptime
         queue.async {
             guard let d = self.input?.device, (try? d.lockForConfiguration()) != nil else { return }
-            let k = self.lock.withLock { self._crop }
+            let isFront = d.position == .front
+            // Convert landscape sensor coordinates back to upright portrait top-left [x, y] for optical focus tracking.
+            let nx = min(max(Double(isFront ? point.y : (1.0 - point.y)), 0.0), 1.0)
+            let ny = min(max(Double(point.x), 0.0), 1.0)
+            let k = self.lock.withLock {
+                self.lastFocusTap = ([nx, ny], now, self.generation)
+                return self._crop
+            }
             let point = CGPoint(x: 0.5 + (point.x - 0.5) / k, y: 0.5 + (point.y - 0.5) / k)
             if d.isFocusPointOfInterestSupported {
                 d.focusPointOfInterest = point
@@ -732,27 +755,30 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                        sportGroupID: Int64? = nil, isSportPrimary: Bool = true) {
         let isSport = sportGroupID != nil
         let size48 = isSport ? false : wants48(stop)
-        let settings = isSport ? makeSportSettings(stop) : makeSettings(stop, size48: size48)
-        if flash, output.supportedFlashModes.contains(.on) { settings.flashMode = .on }
+        let settings = isSport ? makeSportSettings(stop) : makeSettings(stop, size48: size48, flash: flash)
+        let bayerBurstCount = (settings as? AVCapturePhotoBracketSettings)?.bracketedSettings.count ?? 1
+        if flash, bayerBurstCount <= 1, output.supportedFlashModes.contains(.on) { settings.flashMode = .on }
         if let conn = output.connection(with: .video) {
             let angle = orientation.captureRotationAngle(isFront: stop.isFront)
             if conn.isVideoRotationAngleSupported(angle) { conn.videoRotationAngle = angle }
             if conn.isVideoMirroringSupported { conn.automaticallyAdjustsVideoMirroring = false; conn.isVideoMirrored = stop.isFront }
         }
         let dimensions = settings.maxPhotoDimensions
-        let request = "mode=\(isSport ? "SportSpeed12" : mode.rawValue) focal=\(Int(stop.focalMM.rounded()))mm requestedMax=\(dimensions.width)x\(dimensions.height) requestedFourCC=\(Self.fourCC(settings.rawPhotoPixelFormatType)) camera=\(stop.device.deviceType.rawValue)"
+        let request = "mode=\(isSport ? "SportSpeed12" : mode.rawValue) burst=\(bayerBurstCount) focal=\(Int(stop.focalMM.rounded()))mm requestedMax=\(dimensions.width)x\(dimensions.height) requestedFourCC=\(Self.fourCC(settings.rawPhotoPixelFormatType)) camera=\(stop.device.deviceType.rawValue)"
         let requested = ProcessInfo.processInfo.systemUptime
-        let (curGen, anchor): (Int, [Double]?) = lock.withLock {
+        let (curGen, anchor, focusPt): (Int, [Double]?, [Double]?) = lock.withLock {
             let g = generation
-            guard !flash, !isSport, let a = lastVFAnchor, a.generation == g, requested - a.time < 1.5 else {
-                return (g, nil)
-            }
-            return (g, a.rgb)
+            let aVal: [Double]? = (!flash && !isSport && lastVFAnchor?.generation == g && requested - (lastVFAnchor?.time ?? 0) < 1.5)
+                ? lastVFAnchor?.rgb : nil
+            let fVal: [Double]? = (!isSport && lastFocusTap?.generation == g && requested - (lastFocusTap?.time ?? 0) < 12.0)
+                ? lastFocusTap?.point : nil
+            return (g, aVal, fVal)
         }
         let p = Pending(crop: usesVirtualRear ? 1 : stop.crop, filter: filter, exposure: exposure, mode: mode, proRAW: settingsAreProRAW(settings),
                         size48: size48, label: "\(Int(stop.focalMM.rounded()))mm", orientation: orientation,
                         isSport: isSport, sportGroupID: sportGroupID, isSportGroupPrimary: isSportPrimary,
-                        vfAnchor: anchor, pressed: pressed, requested: requested, request: request, generation: curGen)
+                        bayerBurstCount: bayerBurstCount,
+                        vfAnchor: anchor, focusPoint: focusPt, pressed: pressed, requested: requested, request: request, generation: curGen)
         var request0 = p
         if Diagnostics.enabled, let d = input?.device {
             let wb = d.deviceWhiteBalanceGains
@@ -768,6 +794,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         lock.withLock {
             pending[settings.uniqueID] = request0
+            if bayerBurstCount > 1 {
+                bayerBurstGroups[settings.uniqueID] = BayerBurstGroup(expectedCount: bayerBurstCount)
+            }
             if !flash, (!isSport || isSportPrimary) { pendingSnapRequest = (settings.uniqueID, orientation) }
         }
         readiness.startTrackingCaptureRequest(using: settings)
@@ -812,10 +841,35 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     /// ProRAW at 48 MP: when explicitly requested, or for physical-lens crop stops.
     private func wants48(_ stop: Stop) -> Bool { proRAWActive && dims48 != nil && (!usesVirtualRear && (mode == .proRAW48 || stop.crop > 1.05)) }
 
-    private func makeSettings(_ stop: Stop, size48: Bool) -> AVCapturePhotoSettings {
+    private func makeSettings(_ stop: Stop, size48: Bool, flash: Bool = false) -> AVCapturePhotoSettings {
         let formats = output.availableRawPhotoPixelFormatTypes
         let bayer = formats.first(where: AVCapturePhotoOutput.isBayerRAWPixelFormat)
         let proRAW = formats.first(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat)
+
+        // Option A: True Multi-Frame Underexposed Bayer RAW Burst (Project Indigo / Chromagraph architecture —
+        // 100% bypasses Apple Deep Fusion, Smart HDR & baked sharpening, merged linearly in Metal!)
+        if !proRAWActive, mode.bayerBurst, !flash,
+           let bayer,
+           output.maxBracketedCapturePhotoCount >= 2 {
+            let burstCount = min(4, output.maxBracketedCapturePhotoCount)
+            let bracket = (0..<burstCount).map { _ in
+                AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(
+                    exposureTargetBias: AVCaptureDevice.currentExposureTargetBias
+                )
+            }
+            let settings = AVCapturePhotoBracketSettings(
+                rawPixelFormatType: bayer,
+                processedFormat: nil,
+                bracketedSettings: bracket
+            )
+            if output.isLensStabilizationDuringBracketedCaptureSupported {
+                settings.isLensStabilizationEnabled = true
+            }
+            if let d = dims12 { settings.maxPhotoDimensions = d }
+            Self.log.info("request PureRAWBurst(\(burstCount)x) \(stop.label, privacy: .public) fmt=\(Self.fourCC(bayer), privacy: .public) max=\(settings.maxPhotoDimensions.width)x\(settings.maxPhotoDimensions.height) bias=\(stop.device.exposureTargetBias)")
+            return settings
+        }
+
         guard let raw = proRAWActive ? (proRAW ?? bayer) : (bayer ?? proRAW) else {
             let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
             s.photoQualityPrioritization = .balanced
@@ -994,6 +1048,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 generation += 1
                 pendingSnapRequest = nil
                 lastVFAnchor = nil
+                lastFocusTap = nil
             }
             _analyzeExposure = shootsBayer
         }
@@ -1013,8 +1068,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     private func prepareSettings(_ stop: Stop) {
-        let list = [makeSettings(stop, size48: wants48(stop))]
-        output.setPreparedPhotoSettingsArray(list) { ok, err in
+        // AVFoundation does not support passing AVCapturePhotoBracketSettings to setPreparedPhotoSettingsArray.
+        let s = makeSettings(stop, size48: wants48(stop), flash: false)
+        guard !(s is AVCapturePhotoBracketSettings) else { return }
+        output.setPreparedPhotoSettingsArray([s]) { ok, err in
             if !ok { Self.log.error("prepare failed: \(err?.localizedDescription ?? "?", privacy: .public)") }
         }
     }
@@ -1029,7 +1086,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let size = proRAWActive ? (wants48(stop) ? dims48 : dims12) : dims12
         let crop = usesVirtualRear ? 1 : stop.crop
         let mp = size.map { Int(Double($0.width) * Double($0.height) / (crop * crop) / 1_000_000) }
-        let name = proRAWActive ? "ProRAW" : (hasBayer ? "RAW" : "HEIC")
+        let name = proRAWActive ? "ProRAW" : (hasBayer ? (mode.bayerBurst ? "PURE RAW" : "RAW") : "HEIC")
         var label = mp.map { "\(name) \($0)" } ?? name
         if mode == .proRAW48, proRAWActive, dims48 == nil { label += " · no 48" }
         if mode.proRAW, !proRAWActive { label += " · no ProRAW" }
@@ -1043,6 +1100,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if output.isAppleProRAWEnabled != enableProRAW { output.isAppleProRAWEnabled = enableProRAW }
         proRAWActive = output.isAppleProRAWEnabled
             && output.availableRawPhotoPixelFormatTypes.contains(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat)
+        let isBayerBurstMode = !proRAWActive && hasBayer && mode.bayerBurst
         let dims = d.activeFormat.supportedMaxPhotoDimensions
         func mp(_ x: CMVideoDimensions) -> Int { Int(x.width) * Int(x.height) }
         dims12 = dims.filter { mp($0) <= 14_000_000 }.max { mp($0) < mp($1) }
@@ -1051,12 +1109,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if let maximum = dims48 ?? dims12, (output.maxPhotoDimensions.width != maximum.width || output.maxPhotoDimensions.height != maximum.height) {
             output.maxPhotoDimensions = maximum
         }
-        let priority: AVCapturePhotoOutput.QualityPrioritization = dims48 != nil ? .quality : .balanced
+        let priority: AVCapturePhotoOutput.QualityPrioritization = isBayerBurstMode ? .speed : (dims48 != nil ? .quality : .balanced)
         if output.maxPhotoQualityPrioritization != priority { output.maxPhotoQualityPrioritization = priority }
-        if output.isZeroShutterLagSupported { output.isZeroShutterLagEnabled = true }
-        if output.isResponsiveCaptureSupported { output.isResponsiveCaptureEnabled = true }
-        if output.isFastCapturePrioritizationSupported, output.isFastCapturePrioritizationEnabled != virtual {
-            output.isFastCapturePrioritizationEnabled = virtual
+        // CRITICAL iOS rule: AVCapturePhotoBracketSettings requires ZSL & Responsive Capture disabled!
+        if output.isZeroShutterLagSupported { output.isZeroShutterLagEnabled = !isBayerBurstMode }
+        if output.isResponsiveCaptureSupported { output.isResponsiveCaptureEnabled = !isBayerBurstMode }
+        if output.isFastCapturePrioritizationSupported {
+            let wantFast = virtual && !isBayerBurstMode
+            if output.isFastCapturePrioritizationEnabled != wantFast {
+                output.isFastCapturePrioritizationEnabled = wantFast
+            }
         }
         if mode.proRAW, !proRAWActive {
             Self.log.error("fallback: no ProRAW on \(d.localizedName, privacy: .public), shooting \(hasBayer ? "Bayer RAW" : "HEIC", privacy: .public)")
@@ -1144,6 +1206,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let id = resolvedSettings.uniqueID
         let shouldPulseShutter: Bool = lock.withLock {
             guard let request = pending[id] else { return true }
+            // Fire shutter flash/haptic strictly ONCE per capture request (even on 4-frame Bayer bursts!)
+            guard pulsedShutters.insert(id).inserted else { return false }
             if Diagnostics.enabled,
                let frame = diagnosticFrame,
                frame.generation == request.generation, frame.info["filter"] as? String == request.filter,
@@ -1169,10 +1233,19 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         let id = photo.resolvedSettings.uniqueID
         let callback = ProcessInfo.processInfo.systemUptime
-        let (request, sensor, preview, frame) = lock.withLock {
-            (pending[id], sensorTimes[id], shutterPreviews.removeValue(forKey: id), diagnosticFrames.removeValue(forKey: id))
-        }
+        let (request, sensor) = lock.withLock { (pending[id], sensorTimes[id]) }
         guard let p = request else { return }
+
+        // Multi-frame Bayer RAW Burst (Option A): collect all N raw pixelBuffers cleanly, serialize DNG only for frame 0,
+        // then align & merge linearly on Metal GPU for zero Deep Fusion crunch + 2x cleaner shadows!
+        if p.bayerBurstCount > 1 {
+            handleBayerBurstFrame(id: id, p: p, photo: photo, error: error, callback: callback)
+            return
+        }
+
+        let (preview, frame) = lock.withLock {
+            (shutterPreviews.removeValue(forKey: id), diagnosticFrames.removeValue(forKey: id))
+        }
         guard error == nil, let data = photo.fileDataRepresentation() else {
             if let gid = p.sportGroupID {
                 finishSportGroupMember(groupID: gid, photoID: id, data: nil, shot: nil)
@@ -1215,7 +1288,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         guard let onCapture else { return }
         var shot = Shot(ext: photo.isRawPhoto ? "dng" : "heic", crop: p.crop, filter: p.filter,
-                        exposure: p.exposure, captureID: id, delivered: delivered, preview: preview, vfAnchor: p.vfAnchor)
+                        exposure: p.exposure, captureID: id, delivered: delivered, preview: preview,
+                        vfAnchor: p.vfAnchor, focusPoint: p.focusPoint)
         if Diagnostics.enabled {
             var info: [String: Any] = ["captureID": id, "request": p.request, "stop": p.label, "crop": p.crop,
                 "mode": p.mode.rawValue, "filter": p.filter, "userEV": p.exposure, "proRAWRequested": p.proRAW,
@@ -1284,17 +1358,84 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        let pendingReq = lock.withLock { () -> Pending? in
-            let req = pending[resolvedSettings.uniqueID]
-            pending[resolvedSettings.uniqueID] = nil
-            sensorTimes[resolvedSettings.uniqueID] = nil
-            shutterPreviews[resolvedSettings.uniqueID] = nil
-            diagnosticFrames[resolvedSettings.uniqueID] = nil
-            return req
+    private func handleBayerBurstFrame(id: Int64, p: Pending, photo: AVCapturePhoto, error: Error?, callback: TimeInterval) {
+        let isFirstFrame: Bool = lock.withLock {
+            bayerBurstGroups[id]?.frames.isEmpty ?? true
         }
-        if let gid = pendingReq?.sportGroupID {
-            finishSportGroupMember(groupID: gid, photoID: resolvedSettings.uniqueID, data: nil, shot: nil)
+        var rawFrame: BayerBurstEngine.RawFrame? = nil
+        var firstShot: Shot? = nil
+        if error == nil, let pb = photo.pixelBuffer {
+            let dngData = isFirstFrame ? photo.fileDataRepresentation() : nil
+            if !isFirstFrame || dngData != nil {
+                rawFrame = BayerBurstEngine.RawFrame(pixelBuffer: pb, dngData: dngData)
+                if isFirstFrame {
+                    let preview = lock.withLock { shutterPreviews.removeValue(forKey: id) }
+                    firstShot = Shot(
+                        ext: "dng", crop: p.crop, filter: p.filter, exposure: p.exposure,
+                        captureID: id, delivered: ProcessInfo.processInfo.systemUptime,
+                        preview: preview, vfAnchor: p.vfAnchor, focusPoint: p.focusPoint
+                    )
+                }
+            }
+        }
+        let completed: BayerBurstGroup? = lock.withLock {
+            guard var group = bayerBurstGroups[id] else { return nil }
+            group.receivedCount += 1
+            if let rawFrame { group.frames.append(rawFrame) }
+            if group.firstShot == nil, let firstShot { group.firstShot = firstShot }
+            if group.receivedCount < group.expectedCount {
+                bayerBurstGroups[id] = group
+                return nil
+            }
+            bayerBurstGroups.removeValue(forKey: id)
+            return group
+        }
+        if let completed {
+            finalizeBayerBurst(id: id, group: completed)
+        }
+    }
+
+    private func finalizeBayerBurst(id: Int64, group: BayerBurstGroup) {
+        guard let shot = group.firstShot, !group.frames.isEmpty, let onCapture else {
+            fail("The photo couldn't be captured. Try again.")
+            return
+        }
+        let frames = group.frames
+        lock.withLock { _ = writing.insert(id) }
+        Task {
+            let mergedData: Data? = await Task.detached(priority: .userInitiated) {
+                BayerBurstEngine.merge(frames: frames)
+            }.value
+            if let mergedData {
+                await onCapture(shot, mergedData)
+            } else {
+                self.fail("The photo couldn't be merged. Try again.")
+            }
+            self.lock.withLock { _ = self.writing.remove(id) }
+            self.updateBusy()
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        let id = resolvedSettings.uniqueID
+        let (pendingReq, unfinishedBurst) = lock.withLock { () -> (Pending?, BayerBurstGroup?) in
+            let req = pending[id]
+            pending[id] = nil
+            sensorTimes[id] = nil
+            shutterPreviews[id] = nil
+            diagnosticFrames[id] = nil
+            pulsedShutters.remove(id)
+            let burst = bayerBurstGroups.removeValue(forKey: id)
+            return (req, burst)
+        }
+        if let unfinishedBurst {
+            if !unfinishedBurst.frames.isEmpty {
+                finalizeBayerBurst(id: id, group: unfinishedBurst)
+            } else if let error {
+                fail("The photo couldn't be captured: \(error.localizedDescription). Try again.")
+            }
+        } else if let gid = pendingReq?.sportGroupID {
+            finishSportGroupMember(groupID: gid, photoID: id, data: nil, shot: nil)
             if let error {
                 let allFailed: Bool = lock.withLock {
                     guard let g = sportHeroGroups[gid] else { return false }
@@ -1351,8 +1492,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         frameCount += 1
         if isSportExposing {
             captureSportExposureFrame(img)
-        } else if frameCount % 12 == 0 {
-            sampleVFAnchorAsync(img, generation: generation, uptime: now)
+        } else if frameCount % 6 == 0 {
+            sampleVFAnchorAsync(img, bias: bias, generation: generation, uptime: now)
         }
         if analyzeExposure, !analyzing, frameCount % 12 == 0 {
             analyzeAsync(img, generation: generation)
@@ -1469,7 +1610,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         return SportEngine.MotionContext(burstFrames: orientedFrames, gyroPan: gyroVec, flashUsed: flashUsed)
     }
 
-    private func sampleVFAnchorAsync(_ ungradedImg: CIImage, generation: Int, uptime: TimeInterval) {
+    private func sampleVFAnchorAsync(_ ungradedImg: CIImage, bias: Double, generation: Int, uptime: TimeInterval) {
         let shouldRun: Bool = lock.withLock {
             guard !vfAnchorBusy else { return false }
             vfAnchorBusy = true
@@ -1479,7 +1620,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         analysisQueue.async { [weak self] in
             guard let self else { return }
             defer { self.lock.withLock { self.vfAnchorBusy = false } }
-            guard let rgb = V2.measureViewfinderAnchor(from: ungradedImg) else { return }
+            guard let rawRGB = V2.measureViewfinderAnchor(from: ungradedImg) else { return }
+            // Compensate for Bayer ETTR highlight-protection bias (-bias = +1.0 EV) so vfAnchor matches
+            // 100% what the user actually sees on the live viewfinder screen!
+            let biasGain = exp2(-bias)
+            let rgb = rawRGB.map { $0 * biasGain }
             self.lock.withLock {
                 if self.generation == generation {
                     self.lastVFAnchor = (rgb, uptime, generation)
@@ -1520,6 +1665,9 @@ extension Camera.Shot {
         r.exposure = min(max(exposure, Recipe.exposureRange.lowerBound), Recipe.exposureRange.upperBound)
         if sportMotion != nil {
             r.isSport = true
+        } else {
+            r.opticsAperture = LensOptics.defaultAperture
+            r.focusPoint = focusPoint
         }
         if ext == "dng" {
             r.pendingCaptureExposure = true

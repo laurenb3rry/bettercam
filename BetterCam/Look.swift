@@ -34,6 +34,10 @@ struct Recipe: Codable, Equatable {
     var vfAnchor: [Double]?
     /// True when captured in Sport Mode (displays `SPORT` badge instead of `HEIC` in the gallery header).
     var isSport: Bool?
+    /// Automatic Hasselblad-calibrated matched-focal-length optical aperture (`4.0` default; `0` = off/bypass).
+    var opticsAperture: Double?
+    /// Normalized top-left `[x, y]` focus point (recorded from viewfinder tap-to-focus or Vision subject detection).
+    var focusPoint: [Double]?
 
     init() {}
     init(filter: String, crop: Double = 1) {
@@ -51,6 +55,8 @@ struct Recipe: Codable, Equatable {
         pendingCaptureExposure = try c.decodeIfPresent(Bool.self, forKey: .pendingCaptureExposure)
         vfAnchor = try? c.decodeIfPresent([Double].self, forKey: .vfAnchor)
         isSport = try? c.decodeIfPresent(Bool.self, forKey: .isSport)
+        opticsAperture = try? c.decodeIfPresent(Double.self, forKey: .opticsAperture)
+        focusPoint = try? c.decodeIfPresent([Double].self, forKey: .focusPoint)
         engine = try c.decodeIfPresent(Int.self, forKey: .engine) ?? 1
         guard try c.decodeIfPresent(Int.self, forKey: .version) == Recipe.current else {
             // ponytail: pre-v10 imports stored their −1 compensation in the exposure slider; carry exactly that over
@@ -85,6 +91,12 @@ struct Recipe: Codable, Equatable {
     var profile: String? { look != nil || v2 != nil ? filter : nil }
 
     var isSilver: Bool { v2?.isMono == true || look?.isMono == true }
+
+    /// Effective optical aperture (`4.0` automatic Hasselblad default on all standard V2 photos; `0` on Sport/V1/Off).
+    var effectiveOpticsAperture: Double {
+        guard v2 != nil, isSport != true else { return 0 }
+        return opticsAperture ?? LensOptics.defaultAperture
+    }
 }
 
 /// Pipeline (stills and viewfinder share `applyLook`):
@@ -104,7 +116,7 @@ enum Look {
     /// Bayer RAW is shot this much under (see Camera) to protect highlights; Recipe.baseExposure restores it.
     static let rawCompensation = 1.0
     /// Thumbnail file version: bump when rendering changes without recipe units changing.
-    static let version = 62
+    static let version = 67
     static let guideSide: CGFloat = 1200
     /// Logged at launch so the running build is identifiable (never bakes retired V1 cubes at launch).
     static var rendererDescription: String {
@@ -169,14 +181,100 @@ enum Look {
         return materialize(decoded)
     }
 
-    /// The development a recipe's look expects: V2 Spectral scene-linear base, or V1 Apple-developed base.
-    static func base(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
+    /// The pre-optics scene-linear development (raw decode + radiometric calibration only).
+    static func rawLinearBase(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
         guard recipe.profile != nil else { return nil }
         if recipe.v2 != nil {
             return V2.develop(url, crop: recipe.crop, exposure: recipe.baseExposure,
                               maxSide: maxSide, vfAnchor: recipe.vfAnchor)
         }
         return developBase(url, crop: recipe.crop, exposure: recipe.baseExposure, maxSide: maxSide)
+    }
+
+    /// Stage 2.5: Color-invariant optical image formation in Extended Linear space (BEFORE Stage 3–5 Kodak 2383 LUT):
+    ///   - ProRAW receives ARRI-style edge-preserving OLPF anti-crunch (0.0 on pure Bayer RAW!)
+    ///   - Restrained medium-format depth falloff (f/4.5 default: ±28% sharp subject zone, <=3.0px@1080p, auto-bypassed
+    ///     on landscapes/mirrors/flat walls) + scene-linear Kodak halation + outer anisotropic corner MTF.
+    static func applyOptics(to linearBase: CIImage, url: URL, recipe: Recipe) -> CIImage {
+        guard recipe.v2 != nil, recipe.isSport != true else { return linearBase }
+        let proRAW = isProRAW(url)
+        let aperture = recipe.effectiveOpticsAperture
+        guard aperture > 0.5 else {
+            return LensOptics.applyOpticalField(to: linearBase, isProRAW: proRAW)
+        }
+
+        let depth: DepthEngine.DepthMap
+        if let cached = DepthEngine.loadCached(for: url) {
+            depth = cached
+        } else {
+            // Render a fast display-referred guide for MoGe-2 once and cache `<id>.depth` on disk.
+            let guide = V2.render(.editorial, linearBase, exposure: 0, warmth: 0, saturation: 1, contrast: 0, fast: true) ?? linearBase
+            guard let computed = DepthEngine.ensureDepth(for: url, rgbImage: guide) else {
+                return LensOptics.applyOpticalField(to: linearBase, isProRAW: proRAW)
+            }
+            depth = computed
+        }
+
+        let exif = opticalExif(url, crop: recipe.crop)
+        let focus = recipe.focusPoint ?? [0.5, 0.46]
+        let params = LensOptics.Params(
+            focal35mm: exif.focal35mm,
+            focalActualMM: exif.focalActualMM,
+            fNumberNative: exif.fNumber,
+            aperture: aperture,
+            focusPoint: focus,
+            isProRAW: proRAW
+        )
+        return LensOptics.apply(to: linearBase, depth: depth, params: params)
+    }
+
+    /// The development a recipe's look expects: V2 Spectral scene-linear base (+ Stage 2.5 automatic Hasselblad optics),
+    /// or V1 Apple-developed base.
+    static func base(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
+        guard let rawBase = rawLinearBase(url, recipe, maxSide: maxSide) else { return nil }
+        return applyOptics(to: rawBase, url: url, recipe: recipe)
+    }
+
+    /// Single-pass capture optics preparation + thumbnail base:
+    /// decodes ProRAW ONCE at `maxSide`, applies the fast (<5ms) Pure Optical Glass Field by default (zero CoreML),
+    /// or computes & caches `<id>.depth` + Vision auto-focus only when opt-in depth defocus is enabled.
+    static func prepareCaptureBase(_ recipe: Recipe, source: URL, maxSide: CGFloat = 600) -> (Recipe, CIImage?) {
+        guard let linearBase = rawLinearBase(source, recipe, maxSide: maxSide) else {
+            return (recipe, nil)
+        }
+        guard recipe.v2 != nil, recipe.isSport != true else {
+            return (recipe, linearBase)
+        }
+        let proRAW = isProRAW(source)
+        guard recipe.effectiveOpticsAperture > 0.5 else {
+            return (recipe, LensOptics.applyOpticalField(to: linearBase, isProRAW: proRAW))
+        }
+        var updated = recipe
+        let cachedDepth = DepthEngine.loadCached(for: source)
+        let needsFocus = updated.focusPoint == nil
+        let depth: DepthEngine.DepthMap?
+        if cachedDepth == nil || needsFocus {
+            let guide = V2.render(.editorial, linearBase, exposure: 0, warmth: 0, saturation: 1, contrast: 0, fast: true) ?? linearBase
+            let resolvedDepth = cachedDepth ?? DepthEngine.ensureDepth(for: source, rgbImage: guide)
+            depth = resolvedDepth
+            if needsFocus {
+                updated.focusPoint = DepthEngine.detectAutoFocusPoint(in: guide, depth: resolvedDepth)
+            }
+        } else {
+            depth = cachedDepth
+        }
+        guard let depth else { return (updated, LensOptics.applyOpticalField(to: linearBase, isProRAW: proRAW)) }
+        let exif = opticalExif(source, crop: updated.crop)
+        let params = LensOptics.Params(
+            focal35mm: exif.focal35mm,
+            focalActualMM: exif.focalActualMM,
+            fNumberNative: exif.fNumber,
+            aperture: updated.effectiveOpticsAperture,
+            focusPoint: updated.focusPoint ?? [0.5, 0.46],
+            isProRAW: proRAW
+        )
+        let opted = LensOptics.apply(to: linearBase, depth: depth, params: params)
+        return (updated, opted)
     }
 
     static func normalizeCapture(_ recipe: Recipe, source: URL) -> Recipe {
@@ -327,6 +425,25 @@ enum Look {
               let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any],
               let f = exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] as? Double, f > 0 else { return nil }
         return Int((f * max(1, crop)).rounded())
+    }
+
+    /// Fast (<0.5 ms) header-only optical EXIF bundle (35mm-equiv focal length, physical focal length, native f-number).
+    static func opticalExif(_ url: URL, crop: Double = 1) -> (focal35mm: Double, focalActualMM: Double, fNumber: Double) {
+        var f35 = 35.0, fAct = 6.76, fNum = 1.78
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any],
+           let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+            if let v = exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] as? Double, v > 0 {
+                f35 = v * max(1.0, crop)
+            }
+            if let v = exif[kCGImagePropertyExifFocalLength as String] as? Double, v > 0 {
+                fAct = v
+            }
+            if let v = exif[kCGImagePropertyExifFNumber as String] as? Double, v > 0 {
+                fNum = v
+            }
+        }
+        return (f35, fAct, fNum)
     }
 
     private static func tiledJPEG(_ image: CIImage, metadata: [String: Any], to url: URL) -> Bool {

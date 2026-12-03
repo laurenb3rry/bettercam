@@ -24,7 +24,7 @@ struct CameraView: View {
     @State private var galleryDragX: CGFloat = 0
     @State private var flash = false
     @AppStorage("grid") private var grid = false
-    @AppStorage("rawMode") private var rawMode = Camera.Mode.standard.rawValue
+    @AppStorage("rawModeV2") private var rawMode = Camera.Mode.standard.rawValue
     @State private var ev = 0.0
     @State private var evStart = 0.0
     @State private var blink = false

@@ -18,6 +18,7 @@ struct GalleryView: View {
     @State private var selecting = false
     @State private var selected: Set<String> = []
     @State private var saving = false
+    @State private var saveProgress: (done: Int, total: Int)? = nil
     @State private var confirmDelete = false
     @State private var message: String?
 
@@ -125,10 +126,17 @@ struct GalleryView: View {
 
                     Spacer()
 
-                    Text("\(selected.count) SELECTED")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .tracking(0.8)
-                        .foregroundStyle(StudioTheme.muted)
+                    if let progress = saveProgress {
+                        Text("SAVING \(progress.done) / \(progress.total)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .tracking(0.8)
+                            .foregroundStyle(StudioTheme.amber)
+                    } else {
+                        Text("\(selected.count) SELECTED")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .tracking(0.8)
+                            .foregroundStyle(StudioTheme.muted)
+                    }
 
                     Spacer()
 
@@ -269,22 +277,39 @@ struct GalleryView: View {
     private func saveSelection() async {
         guard !saving, !selected.isEmpty else { return }
         saving = true
-        defer { saving = false }
-        var tempPhotos: [URL] = []
-        var videoURLs: [URL] = []
-        defer { for file in tempPhotos { try? FileManager.default.removeItem(at: file) } }
+        let shotsToSave = library.shots.filter { selected.contains($0.id) }
+        let total = shotsToSave.count
+        saveProgress = (0, total)
+        defer {
+            saving = false
+            saveProgress = nil
+        }
         do {
             try await PhotoExport.authorize()
-            for shot in library.shots where selected.contains(shot.id) {
-                if shot.isVideo {
-                    videoURLs.append(library.raw(shot.id))
-                } else {
-                    let recipe = await library.load(shot.id)
-                    tempPhotos.append(try await PhotoExport.render(library.raw(shot.id), recipe: recipe))
+            let chunkSize = 10
+            var savedCount = 0
+            for start in stride(from: 0, to: total, by: chunkSize) {
+                let end = min(start + chunkSize, total)
+                var chunkPhotos: [URL] = []
+                var chunkVideos: [URL] = []
+                var renderedAny = false
+                for shot in shotsToSave[start..<end] {
+                    if shot.isVideo {
+                        chunkVideos.append(library.raw(shot.id))
+                    } else {
+                        guard let res = await library.ensureExportFile(for: shot.id) else {
+                            let r = library.recipe(shot.id)
+                            throw r.profile == nil ? PhotoExport.Failure.legacy : PhotoExport.Failure.render
+                        }
+                        chunkPhotos.append(res.url)
+                        if res.rendered { renderedAny = true }
+                    }
                 }
+                try await PhotoExport.save(photos: chunkPhotos, videos: chunkVideos)
+                if renderedAny { Look.purge() }
+                savedCount = end
+                saveProgress = (savedCount, total)
             }
-            guard tempPhotos.count + videoURLs.count == selected.count else { throw PhotoExport.Failure.missing }
-            try await PhotoExport.save(photos: tempPhotos, videos: videoURLs)
             selected.removeAll()
             selecting = false
         } catch {
@@ -330,8 +355,13 @@ private struct PhotoBrowser: View {
     private func prefetchNeighbors(for currentID: String) {
         let shots = library.shots
         guard let index = shots.firstIndex(where: { $0.id == currentID }) else { return }
-        if shots.indices.contains(index + 1) { library.prefetch(shots[index + 1].id) }
-        if shots.indices.contains(index - 1) { library.prefetch(shots[index - 1].id) }
+        // Preheat i-2..i+2 crisp 1600px Display P3 images into RAM (<4ms ImageIO decode, zero RAW decode!)
+        for offset in [0, 1, -1, 2, -2] {
+            let idx = index + offset
+            if shots.indices.contains(idx) {
+                library.preheatDisplay(shots[idx].id)
+            }
+        }
     }
 }
 
@@ -655,6 +685,7 @@ struct PhotoView: View {
     @State private var displayedRecipe: Recipe?
     @State private var fullSize: CGSize?
     @State private var focal35: Int?
+    @State private var focusDistanceM: Float?
     @State private var loaded = false
     @State private var tool = Tool.film
     @State private var exporting = false
@@ -665,25 +696,33 @@ struct PhotoView: View {
     @State private var missing = false
     @State private var shareURL: URL?
 
-    enum Tool: String, CaseIterable { case film = "Look", tone = "Tone", color = "Color" }
+    enum Tool: String, CaseIterable { case film = "Look", optics = "Focus", tone = "Tone", color = "Color" }
     @State private var previews: [String: UIImage] = [:]
+    @State private var displayImage: UIImage?
     @State private var thumbnail: UIImage?
 
     private let selectHaptic = UISelectionFeedbackGenerator()
     private var shotVersion: Date? { library.shots.first { $0.id == id }?.version }
     private var quickImage: UIImage? {
-        thumbnail ?? Thumb.cachedImage(for: library.thumb(id), version: shotVersion)
+        displayImage
+            ?? library.cachedDisplayImage(for: id)
+            ?? thumbnail
+            ?? Thumb.cachedImage(for: library.thumb(id), version: shotVersion)
     }
     private var regradeExposure: Double {
         recipe.engine == 3 && library.raw(id).pathExtension == "dng" ? recipe.baseExposure + Look.rawCompensation : 0
     }
     private var canExport: Bool {
-        recipe.profile != nil && !exporting && !deleted && image != nil && displayedRecipe == recipe
+        recipe.profile != nil && !exporting && !deleted && (image != nil || quickImage != nil)
     }
 
     private var specSubtitle: String {
         var parts: [String] = []
         if let f = focal35 { parts.append("\(f)MM") }
+        let ap = recipe.effectiveOpticsAperture
+        if ap > 0.5 {
+            parts.append(String(format: "f/%.1f", ap))
+        }
         if let s = fullSize {
             let mp = Int((s.width * s.height / 1_000_000).rounded())
             parts.append("\(mp)MP")
@@ -710,8 +749,21 @@ struct PhotoView: View {
                 // 2. TRUE 0px EDGE-TO-EDGE FULL-BLEED PHOTO (zero horizontal padding!)
                 Group {
                     if let photo = image ?? quickImage {
-                        ZoomableImage(image: photo, fullSize: displayedRecipe == nil ? nil : fullSize,
-                                      token: displayedRecipe, detail: detail, swipe: swipe)
+                        let showReticle = tool == .optics && recipe.effectiveOpticsAperture > 0.5 && recipe.isSport != true
+                        let fp = recipe.focusPoint ?? [0.5, 0.46]
+                        let reticlePt: CGPoint? = showReticle ? CGPoint(x: fp.first ?? 0.5, y: fp.count >= 2 ? fp[1] : 0.46) : nil
+                        ZoomableImage(
+                            image: photo,
+                            fullSize: displayedRecipe == nil ? nil : fullSize,
+                            token: displayedRecipe,
+                            focusReticle: reticlePt,
+                            onFocusTap: showReticle ? { normPt in
+                                selectHaptic.selectionChanged()
+                                recipe.focusPoint = [Double(normPt.x), Double(normPt.y)]
+                            } : nil,
+                            detail: detail,
+                            swipe: swipe
+                        )
                     } else {
                         Group {
                             if loaded, recipe.profile == nil {
@@ -741,6 +793,8 @@ struct PhotoView: View {
                         switch tool {
                         case .film:
                             filterStrip
+                        case .optics:
+                            opticsControls
                         case .tone:
                             VStack(spacing: 14) {
                                 DarkroomSlider(title: "EXPOSURE", value: $recipe.exposure, range: Recipe.exposureRange, defaultValue: 0)
@@ -797,25 +851,61 @@ struct PhotoView: View {
         }
         .task {
             let start = ProcessInfo.processInfo.systemUptime
+            // Instant frame-0 display from RAM/export cache + <0.5ms EXIF header read (ZERO RAW decode on swipe!)
+            let initialURL = library.raw(id)
+            let initialRecipe = library.recipe(id)
+            recipe = initialRecipe
+            fullSize = Look.outputSize(initialURL, crop: initialRecipe.crop)
+            focal35 = Look.focalLength35mm(initialURL, crop: initialRecipe.crop)
+            if let ramHit = library.cachedDisplayImage(for: id) {
+                displayImage = ramHit
+                displayedRecipe = initialRecipe
+            }
+
             recipe = await library.load(id)
             guard !Task.isCancelled else { return }
             loaded = true
             let url = library.raw(id), crop = recipe.crop
-            // Instant (<0.5ms) header-only size & focal read — zero duplicate CIRAWFilter decode!
             fullSize = Look.outputSize(url, crop: crop)
             focal35 = Look.focalLength35mm(url, crop: crop)
-            await render()
-            if image != nil { diag.info("gallery open to image \((ProcessInfo.processInfo.systemUptime - start) * 1000) ms") }
-            await renderPreviewsParallel()
+
+            if displayImage == nil, let cached1600 = await library.loadDisplayImage(for: id) {
+                guard !Task.isCancelled else { return }
+                displayImage = cached1600
+                displayedRecipe = recipe
+            }
+
+            if displayImage != nil {
+                // Fast Apple-Photos path: crisp 1600px P3 image is already visible!
+                // Skip 1200px ProRAW decode completely unless user edits; populate tiny 140px look tiles only if settled.
+                refreshFocusDistance()
+                diag.info("gallery instant open \((ProcessInfo.processInfo.systemUptime - start) * 1000) ms")
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, !deleted else { return }
+                await renderPreviewsFast()
+            } else {
+                // Uncached legacy shot: render smoothly in background without any toast, then persist export master.
+                await render()
+                refreshFocusDistance()
+                library.scheduleExportCache(id)
+                if image != nil { diag.info("gallery open to image \((ProcessInfo.processInfo.systemUptime - start) * 1000) ms") }
+                await renderPreviewsParallel()
+            }
         }
         .onChange(of: recipe) { old, new in
             guard loaded, !deleted else { return }
             guard new.profile != nil else { return }
-            if old.profile == nil || old.developmentFamily != new.developmentFamily { base = nil }
+            if old.profile == nil
+                || old.developmentFamily != new.developmentFamily
+                || old.effectiveOpticsAperture != new.effectiveOpticsAperture
+                || old.focusPoint != new.focusPoint {
+                base = nil
+            }
             guard library.store(new, for: id) else {
                 recipe = library.recipe(id)
                 return
             }
+            refreshFocusDistance()
             let start = ProcessInfo.processInfo.systemUptime
             let changed = recipe
             Task {
@@ -948,6 +1038,68 @@ struct PhotoView: View {
         .padding(.horizontal, 14)
     }
 
+    /// Matched-focal-length optical aperture & tap-to-focus control tray.
+    private var opticsControls: some View {
+        Group {
+            if recipe.v2 == nil || recipe.isSport == true {
+                Text(recipe.isSport == true ? "Sport Mode uses real two-phase motion optics." : "Choose a V2 look to adjust optics.")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.muted)
+            } else {
+                let currentAp = recipe.effectiveOpticsAperture
+                let matchedMM = Int(LensOptics.matchedOpticalFocalMM(Double(focal35 ?? 35)).rounded())
+                VStack(spacing: 12) {
+                    HStack(spacing: 8) {
+                        ForEach(LensOptics.apertureStops, id: \.self) { stop in
+                            let selected = abs(currentAp - stop) < 0.05
+                            Button {
+                                guard !selected else { return }
+                                selectHaptic.selectionChanged()
+                                recipe.opticsAperture = stop
+                            } label: {
+                                Text(stop < 0.5 ? "OFF" : String(format: "f/%.1f", stop))
+                                    .font(.system(size: 12, weight: selected ? .bold : .medium, design: .monospaced))
+                                    .foregroundStyle(selected ? StudioTheme.bg : StudioTheme.ivory)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 36)
+                                    .background(selected ? StudioTheme.amber : StudioTheme.glass, in: Capsule())
+                                    .overlay(Capsule().stroke(selected ? StudioTheme.amber : StudioTheme.hairline, lineWidth: 0.7))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        if currentAp > 0.5 {
+                            Text("\(matchedMM)MM OPTICS")
+                            if let zm = focusDistanceM {
+                                Text("·")
+                                Text(String(format: "%.2f M", zm))
+                            }
+                            Text("·")
+                            Text("TAP PHOTO TO REFOCUS")
+                        } else {
+                            Text("PURE GLASS FIELD · TAP f-STOP FOR DEPTH BOKEH")
+                        }
+                    }
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .tracking(0.6)
+                    .foregroundStyle(StudioTheme.muted)
+                }
+                .padding(.horizontal, 20)
+            }
+        }
+    }
+
+    private func refreshFocusDistance() {
+        let url = library.raw(id)
+        let fp = recipe.focusPoint ?? [0.5, 0.46]
+        Task.detached(priority: .utility) {
+            let z = DepthEngine.loadCached(for: url)?.sampleFocusDistance(at: fp)
+            await MainActor.run { self.focusDistanceM = z }
+        }
+    }
+
     private var darkroomToolPill: some View {
         HStack(spacing: 4) {
             ForEach(Tool.allCases, id: \.self) { t in
@@ -962,7 +1114,7 @@ struct PhotoView: View {
                     Text(t.rawValue)
                         .font(.system(size: 13, weight: active ? .semibold : .medium))
                         .foregroundStyle(active ? StudioTheme.ivory : StudioTheme.muted)
-                        .frame(width: 82, height: 32)
+                        .frame(width: 72, height: 32)
                         .background {
                             if active {
                                 Capsule()
@@ -994,6 +1146,26 @@ struct PhotoView: View {
     private static let editorContext = CIContext(options: [.workingColorSpace: Look.workingSpace])
     private static let tileContext = CIContext(options: [.workingColorSpace: Look.workingSpace, .cacheIntermediates: false])
 
+    /// Lightweight look-strip tile generator for instant-open photos: decodes RAW strictly at 180px (~8ms, <200KB)
+    /// so pausing on a photo populates the 6 look tiles without ever triggering a full 1200px editor decode!
+    private func renderPreviewsFast() async {
+        let url = library.raw(id)
+        var template = recipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: recipe.crop) : recipe
+        if recipe.profile == nil { template.baseExposure = regradeExposure }
+        template.resetSliders()
+        template.filter = Filter.all[0].id
+        let rTemplate = template
+        let small: CIImage? = await withCheckedContinuation { cont in
+            Self.previewTileQueue.async {
+                cont.resume(returning: autoreleasepool {
+                    Look.rawLinearBase(url, rTemplate, maxSide: 180).flatMap(Look.materialize)
+                })
+            }
+        }
+        guard let small, !Task.isCancelled, !deleted else { return }
+        await renderTileBatch(from: small, template: template)
+    }
+
     /// Renders all look preview tiles off the Swift cooperative pool using the fast 33³ path (<15ms total!).
     private func renderPreviewsParallel() async {
         let url = library.raw(id)
@@ -1005,8 +1177,11 @@ struct PhotoView: View {
         if rawBase == nil { rawBase = await library.developed(url, recipe: template) }
         guard let rawBase else { return }
         let small = Look.fit(rawBase, 140)
-        let filters = Filter.all
-        for filter in filters {
+        await renderTileBatch(from: small, template: template)
+    }
+
+    private func renderTileBatch(from small: CIImage, template: Recipe) async {
+        for filter in Filter.all {
             guard !Task.isCancelled, !deleted else { return }
             var tileRecipe = template
             tileRecipe.filter = filter.id
@@ -1075,15 +1250,23 @@ struct PhotoView: View {
         guard canExport else { return }
         exporting = true
         defer { exporting = false }
-        let r = recipe, url = library.raw(id)
+        let r = recipe
         do {
             if !share { try await PhotoExport.authorize() }
-            let file = try await PhotoExport.render(url, recipe: r)
+            guard let res = await library.ensureExportFile(for: id, recipe: r) else {
+                throw r.profile == nil ? PhotoExport.Failure.legacy : PhotoExport.Failure.render
+            }
             if share {
-                shareURL = file
+                let shareCopy = Library.exportDir.appending(path: "bettercam-\(id).jpg")
+                try await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    try fm.createDirectory(at: shareCopy.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: shareCopy.path) { try fm.removeItem(at: shareCopy) }
+                    try fm.copyItem(at: res.url, to: shareCopy)
+                }.value
+                shareURL = shareCopy
             } else {
-                defer { try? FileManager.default.removeItem(at: file) }
-                try await PhotoExport.save(photos: [file], videos: [])
+                try await PhotoExport.save(photos: [res.url], videos: [])
                 savedRecipe = r
             }
         } catch {
@@ -1174,6 +1357,8 @@ private struct ZoomableImage: UIViewRepresentable {
     let image: UIImage
     let fullSize: CGSize?
     let token: Recipe?
+    var focusReticle: CGPoint? = nil
+    var onFocusTap: ((CGPoint) -> Void)? = nil
     let detail: (CGRect, CGFloat) async -> UIImage?
     let swipe: (PhotoSwipe) -> Void
 
@@ -1182,14 +1367,21 @@ private struct ZoomableImage: UIViewRepresentable {
         v.fullSize = fullSize
         v.detail = detail
         v.swipe = swipe
+        v.onFocusTap = onFocusTap
+        v.focusReticle = focusReticle
         v.show(image, token: token)
     }
 
     final class ZoomView: UIScrollView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         let content = UIView(), base = UIImageView(), tile = UIImageView()
+        private let reticleView = UIView()
         var fullSize: CGSize?
         var detail: ((CGRect, CGFloat) async -> UIImage?)?
         var swipe: ((PhotoSwipe) -> Void)?
+        var onFocusTap: ((CGPoint) -> Void)?
+        var focusReticle: CGPoint? {
+            didSet { updateReticleFrame() }
+        }
         private var token: Recipe?
         private var request: Task<Void, Never>?
         private var laidOut = CGSize.zero
@@ -1203,10 +1395,20 @@ private struct ZoomableImage: UIViewRepresentable {
             base.contentMode = .scaleAspectFit
             tile.contentMode = .scaleToFill
             tile.isHidden = true
-            content.addSubview(base); content.addSubview(tile); addSubview(content)
-            let tap = UITapGestureRecognizer(target: self, action: #selector(doubleTap))
-            tap.numberOfTapsRequired = 2
-            addGestureRecognizer(tap)
+            reticleView.isUserInteractionEnabled = false
+            reticleView.backgroundColor = .clear
+            reticleView.layer.borderColor = UIColor(StudioTheme.amber).cgColor
+            reticleView.layer.borderWidth = 1.4
+            reticleView.layer.cornerRadius = 5
+            reticleView.isHidden = true
+            content.addSubview(base); content.addSubview(tile); content.addSubview(reticleView); addSubview(content)
+            let doubleTapGR = UITapGestureRecognizer(target: self, action: #selector(doubleTap))
+            doubleTapGR.numberOfTapsRequired = 2
+            addGestureRecognizer(doubleTapGR)
+            let singleTapGR = UITapGestureRecognizer(target: self, action: #selector(singleTap))
+            singleTapGR.numberOfTapsRequired = 1
+            singleTapGR.require(toFail: doubleTapGR)
+            addGestureRecognizer(singleTapGR)
             let browse = UIPanGestureRecognizer(target: self, action: #selector(navigate))
             browse.maximumNumberOfTouches = 1
             browse.delegate = self
@@ -1216,7 +1418,7 @@ private struct ZoomableImage: UIViewRepresentable {
         required init?(coder: NSCoder) { fatalError() }
 
         func show(_ image: UIImage, token: Recipe?) {
-            if base.image !== image { base.image = image }
+            if base.image !== image { base.image = image; updateReticleFrame() }
             if token != self.token { self.token = token; clearTile(); refreshDetail() }
         }
 
@@ -1227,7 +1429,32 @@ private struct ZoomableImage: UIViewRepresentable {
             content.frame = CGRect(origin: .zero, size: bounds.size)
             base.frame = content.bounds
             contentSize = bounds.size
+            updateReticleFrame()
             clearTile()
+        }
+
+        private func updateReticleFrame() {
+            guard let pt = focusReticle else {
+                reticleView.isHidden = true
+                return
+            }
+            let r = imageRect
+            guard r.width > 1, r.height > 1 else { reticleView.isHidden = true; return }
+            let cx = r.minX + min(max(pt.x, 0), 1) * r.width
+            let cy = r.minY + min(max(pt.y, 0), 1) * r.height
+            let s: CGFloat = 46
+            reticleView.frame = CGRect(x: cx - s / 2, y: cy - s / 2, width: s, height: s)
+            reticleView.isHidden = false
+        }
+
+        @objc private func singleTap(_ g: UITapGestureRecognizer) {
+            guard let onFocusTap else { return }
+            let p = g.location(in: content)
+            let r = imageRect
+            guard r.width > 1, r.height > 1, r.contains(p) else { return }
+            let nx = min(max((p.x - r.minX) / r.width, 0.02), 0.98)
+            let ny = min(max((p.y - r.minY) / r.height, 0.02), 0.98)
+            onFocusTap(CGPoint(x: nx, y: ny))
         }
 
         private var imageRect: CGRect {
