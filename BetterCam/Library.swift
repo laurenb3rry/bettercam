@@ -50,10 +50,12 @@ final class Library: ObservableObject {
     private var recipeCache: [String: Recipe] = [:]
     private var recipeUpdatedAt: [String: Date] = [:]
     private var recipeTokens: [String: Int] = [:]
+    private var thumbTokens: [String: Int] = [:]
+    private var exportTokens: [String: Int] = [:]
     private var videoMetaCache: [String: VideoMeta] = [:]
 
-    /// Apple-Photos-grade 1600px Display P3 RAM cache (~14 shots) fed by <4ms hardware ImageIO decodes
-    /// from persistent `<id>.export.v<N>.jpg` masters — makes gallery swiping 0ms instant with zero RAW decode!
+    /// Crisp 1280-1600px Display P3 RAM cache (~14 shots) fed by <3ms hardware ImageIO decodes
+    /// from `<id>.v<N>.jpg` (1280px) or `<id>.export.v<N>.jpg` — makes gallery opens & swipes 0ms razor-sharp!
     private static let displayCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 14
@@ -67,15 +69,7 @@ final class Library: ObservableObject {
         q.qualityOfService = .userInitiated
         return q
     }()
-    private static let exportCacheQueue: OperationQueue = {
-        let q = OperationQueue()
-        q.name = "bettercam.library.exportcache"
-        q.maxConcurrentOperationCount = 1
-        q.qualityOfService = .background
-        return q
-    }()
     private var displayInFlight: Set<String> = []
-    private var exportCacheInFlight: Set<String> = []
 
     /// 3-shot LRU decoded guide cache so swiping between photos in the editor is 0 ms instant.
     private var recentBases: [(key: DevelopmentKey, image: CIImage)] = []
@@ -112,7 +106,7 @@ final class Library: ObservableObject {
     private var thumbnailsInFlight: Set<String> = []
     private var savingIDs: Set<String> = []
 
-    private static let legacyThumbVersions = [64, 63, 62, 52, 51, 50, 33, 32, 31, 29, 28, 27, 25, 24]
+    private static let legacyThumbVersions = [69, 68, 67, 66, 65, 64, 63, 62, 52, 51, 50, 33, 32, 31, 29, 28, 27, 25, 24]
 
     init() {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -176,19 +170,53 @@ final class Library: ObservableObject {
         displayCacheKeyString(for: id) as NSString
     }
 
-    /// Returns the persistent full-res Display P3 master JPEG if it exists and is newer than the current recipe.
+    /// True when an on-disk V2/V1 shot only has an older-version preview (e.g. right after an app update)
+    /// and should lazily upgrade to a crisp 1280px `.v<Look.version>.jpg`.
+    func needsVersionUpgrade(_ id: String) -> Bool {
+        guard !isVideo(id), !savingIDs.contains(id) else { return false }
+        guard thumb(id) != currentThumb(id) else { return false }
+        return recipe(id).profile != nil
+    }
+
+    /// Returns the persistent full-res Display P3 master JPEG if it exists and matches the current recipe.
     func freshExportURL(for id: String) -> URL? {
         guard !isVideo(id), !savingIDs.contains(id) else { return nil }
         let url = exportCacheURL(id)
         guard let expDate = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else {
             return nil
         }
-        if let memDate = recipeUpdatedAt[id], expDate < memDate { return nil }
+        if let token = exportTokens[id], token == (recipeTokens[id] ?? 0) {
+            return url
+        }
+        if let memDate = recipeUpdatedAt[id], expDate.addingTimeInterval(0.5) < memDate { return nil }
         if let diskDate = (try? fm.attributesOfItem(atPath: recipeURL(id).path))?[.modificationDate] as? Date,
-           expDate < diskDate {
+           expDate.addingTimeInterval(2.0) < diskDate {
             return nil
         }
         return url
+    }
+
+    /// Returns the current-version crisp 1280px preview JPEG (`<id>.v<N>.jpg`) if present and up to date.
+    func freshThumbURL(for id: String) -> URL? {
+        guard !isVideo(id), !savingIDs.contains(id) else { return nil }
+        let url = currentThumb(id)
+        guard let thumbDate = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else {
+            return nil
+        }
+        if let token = thumbTokens[id], token == (recipeTokens[id] ?? 0) {
+            return url
+        }
+        if let memDate = recipeUpdatedAt[id], thumbDate.addingTimeInterval(0.5) < memDate { return nil }
+        if let diskDate = (try? fm.attributesOfItem(atPath: recipeURL(id).path))?[.modificationDate] as? Date,
+           thumbDate.addingTimeInterval(2.0) < diskDate {
+            return nil
+        }
+        return url
+    }
+
+    /// Best fresh Display P3 JPEG for instant <3ms full-screen display: full-res export master if saved, else 1280px preview.
+    func freshDisplayURL(for id: String) -> URL? {
+        freshExportURL(for: id) ?? freshThumbURL(for: id)
     }
 
     /// O(1) synchronous RAM hit for instant frame-0 PhotoView presentation (0ms, zero disk/RAW I/O).
@@ -196,8 +224,14 @@ final class Library: ObservableObject {
         Self.displayCache.object(forKey: displayCacheKey(for: id))
     }
 
-    /// Hardware-accelerated ImageIO 1600px Display P3 decode (<4ms) from persistent export master.
-    nonisolated private static func decodeDisplayJPEG(at url: URL, maxPixelSize: Int = 1600) -> UIImage? {
+    /// Stores a rendered crisp Display P3 image into the RAM display cache for instant reopen/swipe.
+    func cacheDisplayImage(_ image: UIImage, for id: String) {
+        let cost = Int(image.size.width * image.size.height * 4)
+        Self.displayCache.setObject(image, forKey: displayCacheKey(for: id), cost: cost)
+    }
+
+    /// Hardware-accelerated ImageIO 1280-1600px Display P3 decode (<3ms) from disk JPEG.
+    nonisolated static func decodeDisplayJPEG(at url: URL, maxPixelSize: Int = 1600) -> UIImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -210,19 +244,35 @@ final class Library: ObservableObject {
         return img.preparingForDisplay() ?? img
     }
 
-    /// Preheats a shot's 1600px Display P3 image into RAM for zero-lag swiping (no RAW decode!).
+    /// Hardware-accelerated ImageIO Display P3 decode (<3ms) directly from in-memory JPEG data.
+    nonisolated private static func decodeDisplayJPEG(data: Data, maxPixelSize: Int = 1600) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let img = UIImage(cgImage: cg)
+        return img.preparingForDisplay() ?? img
+    }
+
+    /// Preheats a shot's crisp 1280-1600px Display P3 image into RAM for zero-lag swiping (ZERO 12MP/48MP background floods!).
     func preheatDisplay(_ id: String) {
         guard !isVideo(id), !savingIDs.contains(id) else { return }
         let keyStr = displayCacheKeyString(for: id)
         if Self.displayCache.object(forKey: keyStr as NSString) != nil { return }
         guard displayInFlight.insert(id).inserted else { return }
-        guard let masterURL = freshExportURL(for: id) else {
+        guard let displayURL = freshDisplayURL(for: id) else {
             displayInFlight.remove(id)
-            scheduleExportCache(id)
+            if needsVersionUpgrade(id) {
+                Task { await self.ensureThumbnail(id) }
+            }
             return
         }
         Self.displayDecodeQueue.addOperation { [weak self] in
-            let decoded = autoreleasepool { Self.decodeDisplayJPEG(at: masterURL) }
+            let decoded = autoreleasepool { Self.decodeDisplayJPEG(at: displayURL) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.displayInFlight.remove(id)
@@ -234,15 +284,15 @@ final class Library: ObservableObject {
         }
     }
 
-    /// Loads the crisp 1600px Display P3 image from RAM or `<id>.export.v<N>.jpg` (<4ms). Returns nil if uncached.
+    /// Loads the crisp 1280-1600px Display P3 image from RAM or fresh disk JPEG (<3ms). Returns nil if uncached/stale.
     func loadDisplayImage(for id: String) async -> UIImage? {
         guard !isVideo(id) else { return nil }
         let key = displayCacheKey(for: id)
         if let hit = Self.displayCache.object(forKey: key) { return hit }
-        guard let masterURL = freshExportURL(for: id) else { return nil }
+        guard let displayURL = freshDisplayURL(for: id) else { return nil }
         let decoded: UIImage? = await withCheckedContinuation { cont in
             Self.displayDecodeQueue.addOperation {
-                cont.resume(returning: autoreleasepool { Self.decodeDisplayJPEG(at: masterURL) })
+                cont.resume(returning: autoreleasepool { Self.decodeDisplayJPEG(at: displayURL) })
             }
         }
         if let decoded, displayCacheKey(for: id) == key {
@@ -252,35 +302,8 @@ final class Library: ObservableObject {
         return decoded
     }
 
-    /// Quietly pre-renders `<id>.export.v<N>.jpg` in the background (qos: .background) after capture or edit
-    /// so gallery swiping is <4ms and bulk saving 60+ photos finishes in ~1-2 seconds!
-    func scheduleExportCache(_ id: String) {
-        guard !isVideo(id), !savingIDs.contains(id) else { return }
-        if freshExportURL(for: id) != nil { return }
-        guard exportCacheInFlight.insert(id).inserted else { return }
-        let src = raw(id)
-        let dst = exportCacheURL(id)
-        let r = recipe(id)
-        guard r.profile != nil, fm.fileExists(atPath: src.path) else {
-            exportCacheInFlight.remove(id)
-            return
-        }
-        let expectedToken = recipeTokens[id] ?? 0
-        Self.exportCacheQueue.addOperation { [weak self] in
-            let ok = autoreleasepool { Self.writeExportCacheOffMain(source: src, recipe: r, to: dst) }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.exportCacheInFlight.remove(id)
-                if ok, (self.recipeTokens[id] ?? 0) != expectedToken {
-                    // Recipe changed while background render ran; schedule a fresh pass.
-                    self.scheduleExportCache(id)
-                }
-            }
-        }
-    }
-
-    /// Returns a guaranteed fresh full-res Display P3 JPEG at `<id>.export.v<N>.jpg` (0.1ms if cached,
-    /// or renders once off-main inside autoreleasepool and persists it for future instant saves).
+    /// Returns a guaranteed fresh full-res Display P3 JPEG at `<id>.export.v<N>.jpg` on-demand when saving or sharing
+    /// (0.1ms if already exported; never runs speculative 12MP/48MP background GPU renders during shooting or browsing).
     func ensureExportFile(for id: String, recipe: Recipe? = nil) async -> (url: URL, rendered: Bool)? {
         guard !isVideo(id) else { return nil }
         let resolvedRecipe: Recipe
@@ -296,10 +319,14 @@ final class Library: ObservableObject {
         let src = raw(id)
         guard fm.fileExists(atPath: src.path) else { return nil }
         let dst = exportCacheURL(id)
+        let expectedToken = recipeTokens[id] ?? 0
         let ok: Bool = await Task.detached(priority: .userInitiated) {
             autoreleasepool { Self.writeExportCacheOffMain(source: src, recipe: resolvedRecipe, to: dst) }
         }.value
         guard ok else { return nil }
+        if (recipeTokens[id] ?? 0) == expectedToken {
+            exportTokens[id] = expectedToken
+        }
         return (dst, true)
     }
 
@@ -403,26 +430,29 @@ final class Library: ObservableObject {
                         finalSource = fallbackURL
                     }
                 }
-                // Single-pass 600px decode + automatic Hasselblad optics (.depth + Vision focus) + V2 optical print pass!
+                // Single-pass native 1600px (1:1 3x Retina) decode + Pure Optical Acutance Field (<4ms GPU) + V2 optical print!
+                // One 1600px JPEG serves BOTH 380px grid tiles and razor-sharp frame-0 full-screen gallery display.
                 let baseOpt: CIImage?
                 if sportMotion == nil {
-                    let (updatedRecipe, preparedBase) = Look.prepareCaptureBase(recipe, source: finalSource, maxSide: 600)
+                    let (updatedRecipe, preparedBase) = Look.prepareCaptureBase(recipe, source: finalSource, maxSide: 1600)
                     recipe = updatedRecipe
                     baseOpt = preparedBase
                 } else {
-                    baseOpt = Look.base(finalSource, recipe, maxSide: 600)
+                    baseOpt = Look.base(finalSource, recipe, maxSide: 1600)
                 }
                 guard let base = baseOpt,
                       let image = Look.apply(recipe, to: base),
-                      let jpeg = Look.jpeg(image, quality: 0.85, renderer: Self.thumbnailContext) else {
-                    return nil as (Recipe, URL, CIImage?, Data, Date?, UIImage?)?
+                      let jpeg = Look.jpeg(image, quality: 0.90, renderer: Self.thumbnailContext) else {
+                    return nil as (Recipe, URL, CIImage?, Data, Date?, UIImage?, UIImage?)?
                 }
-                // Write thumbnail atomically on the background worker — zero main-thread disk I/O!
+                // Write native 1600px preview atomically off-main and decode both grid (380px) & display (1600px) images.
                 let writtenDate = Self.writeThumbnailOffMain(jpeg, to: thumbDst)
                 let diagGuide: CIImage? = needsDiag ? Look.photo(finalSource, recipe: recipe) : nil
-                return (recipe, finalSource, diagGuide, jpeg, writtenDate, Thumb.decodeData(jpeg))
+                let gridThumb = Thumb.decodeData(jpeg, maxPixelSize: 380)
+                let displayImg = Self.decodeDisplayJPEG(data: jpeg, maxPixelSize: 1600)
+                return (recipe, finalSource, diagGuide, jpeg, writtenDate, gridThumb, displayImg)
             }
-            guard let (recipe, finalSource, diagGuide, jpeg, writtenDate, prepared) = result else {
+            guard let (recipe, finalSource, diagGuide, jpeg, writtenDate, prepared, displayImg) = result else {
                 if fm.fileExists(atPath: dst.path) || fm.fileExists(atPath: fallbackURL.path) {
                     message = "The original was saved, but its thumbnail couldn't be rendered."
                 }
@@ -434,10 +464,9 @@ final class Library: ObservableObject {
                 Diagnostics.save(diagnostic, source: finalSource, libraryID: id, recipe: recipe, guide: diagGuide, thumbnail: jpeg)
             }
             if let writtenDate {
-                commitThumbnail(at: thumbDst, date: writtenDate, for: id, prepared: prepared)
-                Self.log.info("capture \(captureID) disk to thumbnail published \((ProcessInfo.processInfo.systemUptime - persisted) * 1000) ms")
+                commitThumbnail(at: thumbDst, date: writtenDate, for: id, prepared: prepared, displayImage: displayImg)
+                Self.log.info("capture \(captureID) disk to 1600px preview published \((ProcessInfo.processInfo.systemUptime - persisted) * 1000) ms")
                 savingIDs.remove(id)
-                scheduleExportCache(id)
             } else {
                 message = "The original was saved, but its thumbnail couldn't be saved."
             }
@@ -448,7 +477,9 @@ final class Library: ObservableObject {
         let tURL = currentThumb(id)
         thumbMap[id] = tURL
         if let preview = shot.preview {
-            Thumb.cacheImage(UIImage(cgImage: preview), for: tURL, version: version)
+            let ui = UIImage(cgImage: preview)
+            Thumb.cacheImage(ui, for: tURL, version: version)
+            cacheDisplayImage(ui, for: id)
         }
         updateShot(Shot(id: id, version: version))
     }
@@ -511,9 +542,7 @@ final class Library: ObservableObject {
         thumbMap[id] = currentThumb(id)
         let rendered = await renderThumb(id, r)
         savingIDs.remove(id)
-        if rendered {
-            scheduleExportCache(id)
-        } else {
+        if !rendered {
             reloadAsync()
             message = "The original was imported, but it couldn't be developed."
         }
@@ -614,17 +643,14 @@ final class Library: ObservableObject {
         return writeRecipe(r, id)
     }
 
-    /// Regenerate a thumbnail and persistent full-res Display P3 master after user edits in PhotoView.
+    /// Regenerate the crisp 1280px preview JPEG after user edits in PhotoView (zero 12MP/48MP background flood!).
     func refreshThumbnail(_ id: String) async {
         guard !Task.isCancelled, !isVideo(id), !savingIDs.contains(id) else { return }
-        let needsThumb = thumbnailNeedsRefresh(id)
-        if needsThumb, thumbnailsInFlight.insert(id).inserted {
-            defer { thumbnailsInFlight.remove(id) }
-            if fm.fileExists(atPath: raw(id).path), recipe(id).profile != nil {
-                _ = await renderThumb(id, await load(id))
-            }
+        guard thumbnailNeedsRefresh(id), thumbnailsInFlight.insert(id).inserted else { return }
+        defer { thumbnailsInFlight.remove(id) }
+        if fm.fileExists(atPath: raw(id).path), recipe(id).profile != nil {
+            _ = await renderThumb(id, await load(id))
         }
-        scheduleExportCache(id)
     }
 
     /// Lazily generates a missing thumbnail for a visible gallery cell (never re-decodes shots that already have one!).
@@ -661,12 +687,8 @@ final class Library: ObservableObject {
     }
 
     private func thumbnailNeedsRefresh(_ id: String) -> Bool {
-        let tURL = thumb(id)
-        guard let thumbnailDate = (try? fm.attributesOfItem(atPath: tURL.path))?[.modificationDate] as? Date else {
-            return true
-        }
-        let recipeDate = (try? fm.attributesOfItem(atPath: recipeURL(id).path))?[.modificationDate] as? Date
-        return (recipeDate ?? .distantPast) > thumbnailDate
+        if thumb(id) != currentThumb(id), recipe(id).profile != nil { return true }
+        return freshThumbURL(for: id) == nil
     }
 
     func delete(_ ids: Set<String>) -> Set<String> {
@@ -685,6 +707,8 @@ final class Library: ObservableObject {
             recipeCache.removeValue(forKey: id)
             recipeUpdatedAt.removeValue(forKey: id)
             recipeTokens.removeValue(forKey: id)
+            thumbTokens.removeValue(forKey: id)
+            exportTokens.removeValue(forKey: id)
             videoMetaCache.removeValue(forKey: id)
             if let existingThumb = thumbMap.removeValue(forKey: id) {
                 try? fm.removeItem(at: existingThumb)
@@ -852,16 +876,18 @@ final class Library: ObservableObject {
         let src = raw(id)
         guard fm.fileExists(atPath: src.path), !Task.isCancelled else { return false }
         let thumbDst = currentThumb(id)
-        // Fast 600px decode + atomic disk write completely off the main thread (matches Editor & Export 1:1).
-        let result: (Date, UIImage?)? = await Self.develop(priority: .low) {
-            guard let base = Look.base(src, recipe, maxSide: 600),
+        // Fast native 1600px (1:1 3x Retina) decode + atomic disk write off-main (serves BOTH 380px grid & 0ms razor-sharp PhotoView!).
+        let result: (Date, UIImage?, UIImage?)? = await Self.develop(priority: .low) {
+            guard let base = Look.base(src, recipe, maxSide: 1600),
                   let graded = Look.apply(recipe, to: base),
-                  let data = Look.jpeg(graded, quality: 0.85, renderer: Self.thumbnailContext),
+                  let data = Look.jpeg(graded, quality: 0.90, renderer: Self.thumbnailContext),
                   let date = Self.writeThumbnailOffMain(data, to: thumbDst) else { return nil }
-            return (date, Thumb.decodeData(data))
+            let gridThumb = Thumb.decodeData(data, maxPixelSize: 380)
+            let displayImg = Self.decodeDisplayJPEG(data: data, maxPixelSize: 1600)
+            return (date, gridThumb, displayImg)
         }
-        guard let (date, prepared) = result, fm.fileExists(atPath: src.path), recipe == self.recipe(id) else { return false }
-        commitThumbnail(at: thumbDst, date: date, for: id, prepared: prepared)
+        guard let (date, prepared, displayImg) = result, fm.fileExists(atPath: src.path), recipe == self.recipe(id) else { return false }
+        commitThumbnail(at: thumbDst, date: date, for: id, prepared: prepared, displayImage: displayImg)
         return true
     }
 
@@ -870,9 +896,13 @@ final class Library: ObservableObject {
         return (try? dst.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .now
     }
 
-    private func commitThumbnail(at dst: URL, date: Date, for id: String, prepared: UIImage? = nil) {
+    private func commitThumbnail(at dst: URL, date: Date, for id: String, prepared: UIImage? = nil, displayImage: UIImage? = nil) {
         thumbMap[id] = dst
+        if dst == currentThumb(id) {
+            thumbTokens[id] = recipeTokens[id] ?? 0
+        }
         if let prepared { Thumb.cacheImage(prepared, for: dst, version: date) }
+        if let displayImage { cacheDisplayImage(displayImage, for: id) }
         updateShot(Shot(id: id, version: date))
     }
 

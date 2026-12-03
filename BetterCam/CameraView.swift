@@ -24,7 +24,7 @@ struct CameraView: View {
     @State private var galleryDragX: CGFloat = 0
     @State private var flash = false
     @AppStorage("grid") private var grid = false
-    @AppStorage("rawModeV2") private var rawMode = Camera.Mode.standard.rawValue
+    @AppStorage("rawModeV3") private var rawMode = Camera.Mode.standard.rawValue
     @State private var ev = 0.0
     @State private var evStart = 0.0
     @State private var blink = false
@@ -38,7 +38,7 @@ struct CameraView: View {
     private let selectHaptic = UISelectionFeedbackGenerator()
     private let heavyHaptic = UIImpactFeedbackGenerator(style: .heavy)
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
-    private static let landmarks: [Double] = [14, 24, 28, 35, 50, 70, 85, 100, 135, 200]
+    private static let landmarks: [Double] = [12, 18, 24, 28, 35, 48, 70, 85, 100, 135, 200]
 
     var body: some View {
         let uiAngle = orientation.current.uiAngle
@@ -128,7 +128,10 @@ struct CameraView: View {
                                         updateFocal(base * Double(scale))
                                     }
                                 }
-                                .onEnded { _ in pinchStartFocal = nil }
+                                .onEnded { _ in
+                                    pinchStartFocal = nil
+                                    camera.finishFocalDrag()
+                                }
                         )
                     }
                     .aspectRatio(3 / 4, contentMode: .fit)
@@ -153,10 +156,11 @@ struct CameraView: View {
                                 if let stop = camera.stops.first(where: { abs($0.focalMM - mm) < 1.0 }) {
                                     camera.select(stop)
                                 } else {
-                                    camera.setFocal(mm)
+                                    camera.setFocal(mm, immediate: true)
                                 }
                             },
-                            onDialFocal: { mm in updateFocal(mm) }
+                            onDialFocal: { mm in updateFocal(mm) },
+                            onDialEnd: { camera.finishFocalDrag() }
                         )
                         .padding(.horizontal, 8)
                         .padding(.top, 10)
@@ -484,17 +488,16 @@ struct CameraView: View {
 
     private func updateFocal(_ rawMM: Double) {
         let clamped = min(max(rawMM, camera.minFocalMM), camera.maxFocalMM)
-        var snapped = clamped
-        for mark in Self.landmarks where abs(clamped - mark) < 0.75 {
-            snapped = mark
-            break
+        // Smooth, non-sticky continuous focal tracking: subtle haptic tick when passing a landmark
+        // without magnetically freezing or lurching the lens barrel!
+        if let mark = Self.landmarks.first(where: { abs(clamped - $0) < 0.45 }) {
+            let rounded = Int(mark.rounded())
+            if rounded != lastDetentMM {
+                selectHaptic.selectionChanged()
+                lastDetentMM = rounded
+            }
         }
-        let rounded = Int(snapped.rounded())
-        if rounded != lastDetentMM, Self.landmarks.contains(Double(rounded)) {
-            selectHaptic.selectionChanged()
-            lastDetentMM = rounded
-        }
-        camera.setFocal(snapped)
+        camera.setFocal(clamped)
     }
 
     private func showFocusReticle(at pt: CGPoint) {
@@ -524,6 +527,7 @@ private struct HasselbladBarrelRuler: View {
     let isLandscape: Bool
     let onSelectPreset: (Double) -> Void
     let onDialFocal: (Double) -> Void
+    let onDialEnd: () -> Void
 
     @State private var dragStartFocal: Double?
     private let pxPerOctave: CGFloat = 185
@@ -675,7 +679,10 @@ private struct HasselbladBarrelRuler: View {
                             onDialFocal(target)
                         }
                     }
-                    .onEnded { _ in dragStartFocal = nil }
+                    .onEnded { _ in
+                        dragStartFocal = nil
+                        onDialEnd()
+                    }
             )
         }
         .frame(height: 56)

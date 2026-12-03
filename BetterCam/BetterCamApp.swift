@@ -4,7 +4,6 @@ import SwiftUI
 struct BetterCamApp: App {
     init() {
         V2.warm()
-        DepthEngine.warm()
     }
 
     var body: some Scene {

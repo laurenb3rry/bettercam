@@ -84,7 +84,7 @@ struct GalleryView: View {
                             .accessibilityLabel(shot.isVideo ? "Video" : "Photo")
                             .accessibilityAddTraits(selected.contains(shot.id) ? .isSelected : [])
                             .task(id: shot.version) {
-                                if !shot.isVideo, shot.version == .distantPast {
+                                if !shot.isVideo, (shot.version == .distantPast || library.needsVersionUpgrade(shot.id)) {
                                     await library.ensureThumbnail(shot.id)
                                 }
                             }
@@ -846,12 +846,17 @@ struct PhotoView: View {
             Button("OK") {}
         }
         .task(id: shotVersion) {
-            let image = await Thumb.loadImage(for: library.thumb(id), version: shotVersion)
-            if !Task.isCancelled { thumbnail = image }
+            // Only decode a disk fallback if we don't already have a crisp 1280px+ rendered/cached image!
+            guard image == nil, displayImage == nil, library.cachedDisplayImage(for: id) == nil else { return }
+            let tURL = library.thumb(id)
+            let fallback: UIImage? = await Task.detached(priority: .userInitiated) {
+                Library.decodeDisplayJPEG(at: tURL, maxPixelSize: 1600)
+            }.value
+            if !Task.isCancelled, let fallback { thumbnail = fallback }
         }
         .task {
             let start = ProcessInfo.processInfo.systemUptime
-            // Instant frame-0 display from RAM/export cache + <0.5ms EXIF header read (ZERO RAW decode on swipe!)
+            // Instant frame-0 display from RAM/1280px preview cache + <0.5ms EXIF header read (ZERO RAW decode on swipe!)
             let initialURL = library.raw(id)
             let initialRecipe = library.recipe(id)
             recipe = initialRecipe
@@ -869,25 +874,29 @@ struct PhotoView: View {
             fullSize = Look.outputSize(url, crop: crop)
             focal35 = Look.focalLength35mm(url, crop: crop)
 
-            if displayImage == nil, let cached1600 = await library.loadDisplayImage(for: id) {
+            if let freshDisplay = await library.loadDisplayImage(for: id) {
                 guard !Task.isCancelled else { return }
-                displayImage = cached1600
+                displayImage = freshDisplay
                 displayedRecipe = recipe
             }
 
-            if displayImage != nil {
-                // Fast Apple-Photos path: crisp 1600px P3 image is already visible!
-                // Skip 1200px ProRAW decode completely unless user edits; populate tiny 140px look tiles only if settled.
+            if displayImage != nil, library.freshDisplayURL(for: id) != nil {
+                // Fast Apple-Photos path: crisp 1280-1600px P3 image is already visible!
+                // Skip 1280px ProRAW decode completely unless user edits; populate tiny 140px look tiles only if settled.
                 refreshFocusDistance()
                 diag.info("gallery instant open \((ProcessInfo.processInfo.systemUptime - start) * 1000) ms")
                 try? await Task.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled, !deleted else { return }
                 await renderPreviewsFast()
             } else {
-                // Uncached legacy shot: render smoothly in background without any toast, then persist export master.
+                // Uncached or older-version shot (e.g. right after app update): render crisp 1280px immediately on
+                // interactiveQueue (~60ms) and persist the 1280px preview JPEG so future opens are 0ms sharp!
                 await render()
                 refreshFocusDistance()
-                library.scheduleExportCache(id)
+                if let rendered = image {
+                    library.cacheDisplayImage(rendered, for: id)
+                }
+                Task { await library.refreshThumbnail(id) }
                 if image != nil { diag.info("gallery open to image \((ProcessInfo.processInfo.systemUptime - start) * 1000) ms") }
                 await renderPreviewsParallel()
             }
@@ -1079,7 +1088,7 @@ struct PhotoView: View {
                             Text("·")
                             Text("TAP PHOTO TO REFOCUS")
                         } else {
-                            Text("PURE GLASS FIELD · TAP f-STOP FOR DEPTH BOKEH")
+                            Text("OPTICAL ACUTANCE FIELD · TAP f-STOP FOR DEPTH BOKEH")
                         }
                     }
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -1222,12 +1231,35 @@ struct PhotoView: View {
             image = rendered
             missing = rendered == nil
             displayedRecipe = rendered == nil ? nil : r
+            if let rendered { library.cacheDisplayImage(rendered, for: id) }
             return
         }
     }
 
     private func detail(_ rect: CGRect, _ scale: CGFloat) async -> UIImage? {
         guard let r = displayedRecipe, let full = fullSize else { return nil }
+        // Fast path (<8ms): if a fresh full-res export JPEG already exists for this recipe, crop directly without RAW re-decode!
+        if r == library.recipe(id), let freshExport = library.freshExportURL(for: id) {
+            let cropped: UIImage? = await withCheckedContinuation { cont in
+                Self.renderQueue.async {
+                    autoreleasepool {
+                        guard let ciImg = CIImage(contentsOf: freshExport, options: [.applyOrientationProperty: true]) else {
+                            cont.resume(returning: nil)
+                            return
+                        }
+                        let ciRect = CGRect(x: rect.minX, y: ciImg.extent.height - rect.maxY, width: rect.width, height: rect.height)
+                            .intersection(ciImg.extent).integral
+                        guard !ciRect.isEmpty else { cont.resume(returning: nil); return }
+                        let tile = ciImg.cropped(to: ciRect)
+                            .transformed(by: CGAffineTransform(translationX: -ciRect.minX, y: -ciRect.minY))
+                            .applyingFilter("CILanczosScaleTransform", parameters: ["inputScale": min(1, scale)])
+                        let cg = Self.editorContext.createCGImage(tile, from: tile.extent.integral, format: .RGBA8, colorSpace: Look.outputSpace)
+                        cont.resume(returning: cg.map(UIImage.init))
+                    }
+                }
+            }
+            if let cropped { return cropped }
+        }
         let url = library.raw(id)
         let ci = CGRect(x: rect.minX, y: full.height - rect.maxY, width: rect.width, height: rect.height)
         return await withCheckedContinuation { cont in

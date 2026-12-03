@@ -34,7 +34,7 @@ struct Recipe: Codable, Equatable {
     var vfAnchor: [Double]?
     /// True when captured in Sport Mode (displays `SPORT` badge instead of `HEIC` in the gallery header).
     var isSport: Bool?
-    /// Automatic Hasselblad-calibrated matched-focal-length optical aperture (`4.0` default; `0` = off/bypass).
+    /// Opt-in matched-focal-length optical depth aperture (`0` / `nil` = Pure Optical Glass Field only; `2.0..5.6` = depth bokeh).
     var opticsAperture: Double?
     /// Normalized top-left `[x, y]` focus point (recorded from viewfinder tap-to-focus or Vision subject detection).
     var focusPoint: [Double]?
@@ -92,10 +92,13 @@ struct Recipe: Codable, Equatable {
 
     var isSilver: Bool { v2?.isMono == true || look?.isMono == true }
 
-    /// Effective optical aperture (`4.0` automatic Hasselblad default on all standard V2 photos; `0` on Sport/V1/Off).
+    /// Effective optical depth aperture (`0` = Pure $10k Glass Field only; opt-in `f/2.0..f/5.6` enables depth bokeh).
+    /// Also migrates photos captured under the retired automatic `f/4.5` default back to `0` (sharp pure glass field).
     var effectiveOpticsAperture: Double {
         guard v2 != nil, isSport != true else { return 0 }
-        return opticsAperture ?? LensOptics.defaultAperture
+        guard let ap = opticsAperture else { return LensOptics.defaultAperture }
+        if abs(ap - 4.5) < 0.05 { return 0 }
+        return ap
     }
 }
 
@@ -116,8 +119,8 @@ enum Look {
     /// Bayer RAW is shot this much under (see Camera) to protect highlights; Recipe.baseExposure restores it.
     static let rawCompensation = 1.0
     /// Thumbnail file version: bump when rendering changes without recipe units changing.
-    static let version = 67
-    static let guideSide: CGFloat = 1200
+    static let version = 70
+    static let guideSide: CGFloat = 1600
     /// Logged at launch so the running build is identifiable (never bakes retired V1 cubes at launch).
     static var rendererDescription: String {
         "renderer=v2-spectral v2.version=\(V2.version) grade.revision=\(Grade.revision) engine=\(Recipe.engine) thumbs=v\(version)"
@@ -191,16 +194,18 @@ enum Look {
         return developBase(url, crop: recipe.crop, exposure: recipe.baseExposure, maxSide: maxSide)
     }
 
-    /// Stage 2.5: Color-invariant optical image formation in Extended Linear space (BEFORE Stage 3–5 Kodak 2383 LUT):
-    ///   - ProRAW receives ARRI-style edge-preserving OLPF anti-crunch (0.0 on pure Bayer RAW!)
-    ///   - Restrained medium-format depth falloff (f/4.5 default: ±28% sharp subject zone, <=3.0px@1080p, auto-bypassed
-    ///     on landscapes/mirrors/flat walls) + scene-linear Kodak halation + outer anisotropic corner MTF.
+    /// Stage 2.5: Color-invariant Hasselblad/Leica/Fujifilm optical image formation in Extended Linear space (BEFORE Stage 3–5 Kodak 2383 LUT):
+    ///   - Always-on Pure Optical Acutance Field (<4ms GPU, ZERO CoreML, ZERO focus-miss risk): zero-halo deringed
+    ///     optical PSF deconvolution (strict 3x3 envelope clamp) + scale-invariant edge-aware bilateral 3D micro-contrast.
+    ///   - Opt-in Darkroom Focus depth bokeh (`f/2.0..f/5.6`): hybrid 49-tap Golden-Angle Cat's-Eye + SA/LoCA
+    ///     Metal Gather with ±22% cohesive sharp subject shelf and automatic flat-scene safety guard.
     static func applyOptics(to linearBase: CIImage, url: URL, recipe: Recipe) -> CIImage {
         guard recipe.v2 != nil, recipe.isSport != true else { return linearBase }
         let proRAW = isProRAW(url)
+        let exif = opticalExif(url, crop: recipe.crop)
         let aperture = recipe.effectiveOpticsAperture
         guard aperture > 0.5 else {
-            return LensOptics.applyOpticalField(to: linearBase, isProRAW: proRAW)
+            return LensOptics.applyOpticalField(to: linearBase, focal35mm: exif.focal35mm, crop: recipe.crop, isProRAW: proRAW)
         }
 
         let depth: DepthEngine.DepthMap
@@ -210,12 +215,11 @@ enum Look {
             // Render a fast display-referred guide for MoGe-2 once and cache `<id>.depth` on disk.
             let guide = V2.render(.editorial, linearBase, exposure: 0, warmth: 0, saturation: 1, contrast: 0, fast: true) ?? linearBase
             guard let computed = DepthEngine.ensureDepth(for: url, rgbImage: guide) else {
-                return LensOptics.applyOpticalField(to: linearBase, isProRAW: proRAW)
+                return LensOptics.applyOpticalField(to: linearBase, focal35mm: exif.focal35mm, crop: recipe.crop, isProRAW: proRAW)
             }
             depth = computed
         }
 
-        let exif = opticalExif(url, crop: recipe.crop)
         let focus = recipe.focusPoint ?? [0.5, 0.46]
         let params = LensOptics.Params(
             focal35mm: exif.focal35mm,
@@ -223,22 +227,23 @@ enum Look {
             fNumberNative: exif.fNumber,
             aperture: aperture,
             focusPoint: focus,
+            crop: recipe.crop,
             isProRAW: proRAW
         )
         return LensOptics.apply(to: linearBase, depth: depth, params: params)
     }
 
-    /// The development a recipe's look expects: V2 Spectral scene-linear base (+ Stage 2.5 automatic Hasselblad optics),
+    /// The development a recipe's look expects: V2 Spectral scene-linear base (+ Stage 2.5 $10k optical glass field),
     /// or V1 Apple-developed base.
     static func base(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
         guard let rawBase = rawLinearBase(url, recipe, maxSide: maxSide) else { return nil }
         return applyOptics(to: rawBase, url: url, recipe: recipe)
     }
 
-    /// Single-pass capture optics preparation + thumbnail base:
-    /// decodes ProRAW ONCE at `maxSide`, applies the fast (<5ms) Pure Optical Glass Field by default (zero CoreML),
-    /// or computes & caches `<id>.depth` + Vision auto-focus only when opt-in depth defocus is enabled.
-    static func prepareCaptureBase(_ recipe: Recipe, source: URL, maxSide: CGFloat = 600) -> (Recipe, CIImage?) {
+    /// Single-pass capture optics preparation + native 1600px (1:1 3x Retina) gallery preview base:
+    /// decodes ProRAW ONCE at `maxSide`, applies the fast (<4ms) Pure Optical Acutance Field by default (zero CoreML),
+    /// or computes & caches `<id>.depth` + Vision auto-focus only when opt-in depth bokeh is enabled.
+    static func prepareCaptureBase(_ recipe: Recipe, source: URL, maxSide: CGFloat = 1600) -> (Recipe, CIImage?) {
         guard let linearBase = rawLinearBase(source, recipe, maxSide: maxSide) else {
             return (recipe, nil)
         }
@@ -246,8 +251,9 @@ enum Look {
             return (recipe, linearBase)
         }
         let proRAW = isProRAW(source)
+        let exif = opticalExif(source, crop: recipe.crop)
         guard recipe.effectiveOpticsAperture > 0.5 else {
-            return (recipe, LensOptics.applyOpticalField(to: linearBase, isProRAW: proRAW))
+            return (recipe, LensOptics.applyOpticalField(to: linearBase, focal35mm: exif.focal35mm, crop: recipe.crop, isProRAW: proRAW))
         }
         var updated = recipe
         let cachedDepth = DepthEngine.loadCached(for: source)
@@ -263,14 +269,16 @@ enum Look {
         } else {
             depth = cachedDepth
         }
-        guard let depth else { return (updated, LensOptics.applyOpticalField(to: linearBase, isProRAW: proRAW)) }
-        let exif = opticalExif(source, crop: updated.crop)
+        guard let depth else {
+            return (updated, LensOptics.applyOpticalField(to: linearBase, focal35mm: exif.focal35mm, crop: recipe.crop, isProRAW: proRAW))
+        }
         let params = LensOptics.Params(
             focal35mm: exif.focal35mm,
             focalActualMM: exif.focalActualMM,
             fNumberNative: exif.fNumber,
             aperture: updated.effectiveOpticsAperture,
             focusPoint: updated.focusPoint ?? [0.5, 0.46],
+            crop: updated.crop,
             isProRAW: proRAW
         )
         let opted = LensOptics.apply(to: linearBase, depth: depth, params: params)

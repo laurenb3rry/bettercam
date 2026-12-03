@@ -21,7 +21,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     /// `exposure`: the viewfinder's exposure offset at the press (render-only, becomes the recipe's Exposure slider).
-    /// `preview`: tiny 256px snapshot captured once at shutter press for the instant gallery-corner thumbnail.
+    /// `preview`: crisp 720px snapshot captured once at shutter press for instant corner pill & frame-0 gallery preview.
     struct Shot {
         let ext: String; let crop: Double; let filter: String; let exposure: Double
         let captureID: Int64
@@ -40,11 +40,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     enum Mode: String, CaseIterable, Identifiable {
-        case pureRAW = "Pure RAW (Burst)", proRAW12 = "ProRAW 12MP", proRAW48 = "ProRAW 48MP"
+        case proRAW12 = "ProRAW 12MP", proRAW48 = "ProRAW 48MP", pureRAW = "Pure RAW (Burst)"
         var id: String { rawValue }
         var proRAW: Bool { self == .proRAW12 || self == .proRAW48 }
         var bayerBurst: Bool { self == .pureRAW }
-        static let standard = Mode.pureRAW
+        static let standard = Mode.proRAW12
     }
 
     /// Default 35mm-equivalent focal length: 35mm eliminates iPhone's 24mm wide-angle distortion.
@@ -168,6 +168,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var _exposure = 0.0
     private var _paused = false
     private var _crop = 1.0
+    private var _activeLensNativeMM = Camera.wideNativeFocalMM
+    private var lockedFrontActive = false
+    private var _lastZoomActivity: TimeInterval = 0
+    private var _usesVirtualRear = false
     private var _mode = Mode.standard
     private var _bias: Float = 0
     private var _analyzeExposure = false
@@ -191,12 +195,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var recordingActive = false
     private var lockedFocalMM = Camera.defaultFocalMM
     private var pendingFocalMM: Double?
+    private var pendingFocalImmediate = false
     private var focalDrainScheduled = false
     private var generation = 0
     private var pending: [Int64: Pending] = [:]
     // camera queue
     private var input: AVCaptureDeviceInput?
     private var active: Stop?
+    private var lensSwitchWorkItem: DispatchWorkItem?
     private var dims12: CMVideoDimensions?
     private var dims48: CMVideoDimensions?
     private var proRAWActive = false
@@ -282,19 +288,33 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    /// Continuous smooth radial dial / pinch focal length control (e.g. 14mm -> 200mm).
-    /// Coalesces rapid drag events so camera.queue never backs up during fast ruler/pinch gestures!
-    func setFocal(_ requestedMM: Double) {
+    /// Commits any debounced hardware lens handoff immediately when the user lifts their finger from the ruler or pinch.
+    func finishFocalDrag() {
+        queue.async {
+            self.commitPendingLensSwitchIfNeeded()
+        }
+    }
+
+    /// Continuous smooth radial dial / pinch focal length control (e.g. 12mm -> 200mm).
+    /// Zero-latency 120Hz hardware virtual-camera zoom (smooth optical ramp on preset taps; direct finger tracking on drags).
+    func setFocal(_ requestedMM: Double, immediate: Bool = false) {
         guard !isFrontActive else { return }
         let clamped = min(max(requestedMM, minFocalMM), maxFocalMM)
-        if abs(focalMM - clamped) < 0.02 { return }
+        if !immediate && abs(focalMM - clamped) < 0.02 { return }
         focalMM = clamped
         let matchedPreset = stops.first { abs($0.focalMM - clamped) < 0.6 }
         if selected != matchedPreset { selected = matchedPreset }
 
+        let now = ProcessInfo.processInfo.systemUptime
         let shouldSchedule: Bool = lock.withLock {
             lockedFocalMM = clamped
             pendingFocalMM = clamped
+            pendingFocalImmediate = immediate
+            _lastZoomActivity = now
+            if !_usesVirtualRear {
+                // Instant 0ms GPU preview zoom update on the active physical lens — zero stutter while scrubbing!
+                _crop = max(1.0, clamped / max(_activeLensNativeMM, 1.0))
+            }
             if focalDrainScheduled { return false }
             focalDrainScheduled = true
             return true
@@ -303,36 +323,88 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
         queue.async {
             while true {
-                let nextMM: Double? = self.lock.withLock {
+                let next: (mm: Double, immediate: Bool)? = self.lock.withLock {
                     if let mm = self.pendingFocalMM {
+                        let imm = self.pendingFocalImmediate
                         self.pendingFocalMM = nil
-                        return mm
+                        self.pendingFocalImmediate = false
+                        return (mm, imm)
                     }
                     self.focalDrainScheduled = false
                     return nil
                 }
-                guard let mm = nextMM else { break }
+                guard let (mm, isImmediate) = next else { break }
                 guard let active = self.active, !active.isFront else { continue }
                 if self.usesVirtualRear, let device = self.virtualRear {
                     let targetFactor = self.virtualZoomFactor(forFocalMM: mm)
                     if (try? device.lockForConfiguration()) != nil {
-                        device.videoZoomFactor = targetFactor
+                        if isImmediate && abs(device.videoZoomFactor - targetFactor) > 0.02 {
+                            device.ramp(toVideoZoomFactor: targetFactor, withRate: 12.0)
+                        } else {
+                            if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+                            device.videoZoomFactor = targetFactor
+                        }
                         device.unlockForConfiguration()
                     }
                     let updated = self.makeVirtualStop(focalMM: mm, device: active.device)
                     self.active = updated
                     self.lock.withLock { self._crop = 1.0 }
-                    let label = self.formatLabel(updated)
                     let preset = self.stops.first { abs($0.focalMM - mm) < 0.6 }
                     DispatchQueue.main.async {
-                        if self.format != label { self.format = label }
                         if self.current != preset { self.current = preset }
                     }
                 } else {
-                    let stop = self.makePhysicalStop(forFocalMM: mm)
-                    self.use(stop)
+                    let target = self.makePhysicalStop(forFocalMM: mm)
+                    if target.device == active.device {
+                        // Staying on the same physical camera: cancel any pending switch, zero session teardown!
+                        self.lensSwitchWorkItem?.cancel()
+                        self.lensSwitchWorkItem = nil
+                        self.active = target
+                        self.lock.withLock { self._crop = target.crop }
+                        let preset = self.stops.first { abs($0.focalMM - mm) < 0.6 }
+                        DispatchQueue.main.async {
+                            if self.current != preset { self.current = preset }
+                        }
+                    } else {
+                        let curNative = self.nativeFocalMM(for: active.device)
+                        let dstNative = self.nativeFocalMM(for: target.device)
+                        // Zooming WIDER (current lens cannot go < 1.0x) or explicit preset tap: switch IMMEDIATELY.
+                        // Zooming TIGHTER mid-scrub: keep 60fps visual glide and switch cleanly once drag settles (~130ms).
+                        if isImmediate || dstNative < curNative {
+                            self.lensSwitchWorkItem?.cancel()
+                            self.lensSwitchWorkItem = nil
+                            self.use(target)
+                        } else {
+                            self.lensSwitchWorkItem?.cancel()
+                            let work = DispatchWorkItem { [weak self] in
+                                self?.commitPendingLensSwitchIfNeeded()
+                            }
+                            self.lensSwitchWorkItem = work
+                            self.queue.asyncAfter(deadline: .now() + 0.13, execute: work)
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    private func nativeFocalMM(for device: AVCaptureDevice) -> Double {
+        if device == ultraWideDevice { return ultraWideFocalMM }
+        if device == teleDevice { return teleActualFocalMM }
+        return Self.wideNativeFocalMM
+    }
+
+    private func commitPendingLensSwitchIfNeeded() {
+        lensSwitchWorkItem?.cancel()
+        lensSwitchWorkItem = nil
+        guard !usesVirtualRear, let active, !active.isFront else { return }
+        let mm = lock.withLock { lockedFocalMM }
+        let target = makePhysicalStop(forFocalMM: mm)
+        if target.device != active.device {
+            use(target)
+        } else {
+            self.active = target
+            lock.withLock { _crop = target.crop }
         }
     }
 
@@ -505,6 +577,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let pressed = ProcessInfo.processInfo.systemUptime
         let (filter, exposure, isSport) = lock.withLock { (_filter, _exposure, sportActive) }
         queue.async {
+            self.commitPendingLensSwitchIfNeeded()
             guard let stop = self.active, self.session.isRunning else { return }
             guard !self.lock.withLock({ self.captureBusy() || self.sportExposureOpen || self.sportFreezePending }),
                   !self.wants48(stop) || self.lock.withLock({ self.pending.isEmpty && self.writing.isEmpty }) else { return }
@@ -720,14 +793,33 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
     // MARK: - Private (camera queue)
 
+    /// Strictly smooth, monotonic focal-to-zoom mapping across UltraWide -> Wide (24/28/35/48mm) -> Telephoto.
+    /// Hits EXACT hardware optical/Quad-Bayer switchover factors at `ultraWideFocalMM`, `24mm` (1x), `48mm` (2x),
+    /// and `teleActualFocalMM` (e.g. 100mm 4x) so 28/35/48mm engage native oversampled sensor readout!
     private func virtualZoomFactor(forFocalMM mm: Double) -> CGFloat {
         guard let virtualRear else { return 1.0 }
+        let wideF = max(virtualWideFactor, 1.0)
         let rawFactor: CGFloat
-        if let teleFactor = virtualTeleFactor, abs(mm - teleActualFocalMM) < 0.8 {
-            // Snap cleanly onto the exact native telephoto optical switchover factor!
-            rawFactor = teleFactor
+        if mm <= Self.wideNativeFocalMM, ultraWideFocalMM < Self.wideNativeFocalMM - 0.5, wideF > 1.01 {
+            let denom = max(log2(Self.wideNativeFocalMM / max(ultraWideFocalMM, 1.0)), 1e-4)
+            let t = max(0.0, min(1.0, log2(max(mm, ultraWideFocalMM) / max(ultraWideFocalMM, 1.0)) / denom))
+            rawFactor = CGFloat(pow(Double(wideF), t))
+        } else if let teleF = virtualTeleFactor, teleActualFocalMM > Self.wideNativeFocalMM + 1.0, teleF > wideF {
+            let twoXMM = Self.wideNativeFocalMM * 2.0 // 48mm = exact 2.0x hardware Quad-Bayer 12MP optical readout
+            let twoXF = wideF * 2.0
+            if mm <= twoXMM, teleActualFocalMM > twoXMM + 1.0, teleF > twoXF {
+                rawFactor = wideF * CGFloat(mm / Self.wideNativeFocalMM)
+            } else if mm <= teleActualFocalMM {
+                let startMM = (teleActualFocalMM > twoXMM + 1.0 && teleF > twoXF) ? twoXMM : Self.wideNativeFocalMM
+                let startF  = (teleActualFocalMM > twoXMM + 1.0 && teleF > twoXF) ? twoXF  : wideF
+                let denom = max(log2(teleActualFocalMM / startMM), 1e-4)
+                let t = max(0.0, min(1.0, log2(max(mm, startMM) / startMM) / denom))
+                rawFactor = startF * CGFloat(pow(Double(teleF / startF), t))
+            } else {
+                rawFactor = teleF * CGFloat(mm / teleActualFocalMM)
+            }
         } else {
-            rawFactor = virtualWideFactor * CGFloat(mm / Self.wideNativeFocalMM)
+            rawFactor = wideF * CGFloat(mm / Self.wideNativeFocalMM)
         }
         return min(max(rawFactor, virtualRear.minAvailableVideoZoomFactor), virtualRear.maxAvailableVideoZoomFactor)
     }
@@ -753,6 +845,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private func shoot(_ stop: Stop, flash: Bool, orientation: OrientationMonitor.DeviceOrientation,
                        pressed: TimeInterval, filter: String, exposure: Double,
                        sportGroupID: Int64? = nil, isSportPrimary: Bool = true) {
+        if usesVirtualRear, let v = virtualRear, v.isRampingVideoZoom, (try? v.lockForConfiguration()) != nil {
+            v.cancelVideoZoomRamp()
+            v.videoZoomFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
+            v.unlockForConfiguration()
+        }
         let isSport = sportGroupID != nil
         let size48 = isSport ? false : wants48(stop)
         let settings = isSport ? makeSportSettings(stop) : makeSettings(stop, size48: size48, flash: flash)
@@ -878,7 +975,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         let settings = AVCapturePhotoSettings(rawPixelFormatType: raw)
         if AVCapturePhotoOutput.isAppleProRAWPixelFormat(raw) {
-            settings.photoQualityPrioritization = size48 ? output.maxPhotoQualityPrioritization : .balanced
+            settings.photoQualityPrioritization = output.maxPhotoQualityPrioritization
         } else {
             settings.photoQualityPrioritization = .speed
         }
@@ -934,9 +1031,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         self.ultraWideFocalMM = uwMM
         self.teleActualFocalMM = teleMM
 
-        // 4 Classic Professional 35mm-Equivalent Focal Presets (zero 24mm iPhone wide-angle distortion!)
-        // 28mm (Leica Q street) · 35mm (Leica M6 default!) · 50mm (Editorial normal) · 100mm (Telephoto portrait)
-        let presets: [Double] = [28, 35, 50, teleMM]
+        // 4 Classic Professional 35mm-Equivalent Optical Presets (zero 24mm distortion, native sensor readouts!):
+        // 28mm (Leica Q street) · 35mm (Leica M6 default) · 48mm (Exact 2x Quad-Bayer 12MP optical!) · 100mm (Tele)
+        let presets: [Double] = [28, 35, 48, teleMM]
         let stops: [Stop] = presets.map { mm in
             if let tele = teleDevice, abs(mm - teleMM) < 1.0 {
                 return Stop(id: "focal@\(Int(mm))mm", label: "\(Int(mm))", focalMM: mm, device: tele, crop: 1)
@@ -980,7 +1077,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let sameStop = active == stop && !formatChanged && !switchingDevice
         if sameStop {
             if wantsVirtual, (try? device.lockForConfiguration()) != nil {
-                device.videoZoomFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
+                let targetFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
+                if abs(device.videoZoomFactor - targetFactor) > 0.02 {
+                    device.ramp(toVideoZoomFactor: targetFactor, withRate: 12.0)
+                }
                 device.unlockForConfiguration()
             }
             return
@@ -1029,20 +1129,45 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let d = device
             if (try? d.lockForConfiguration()) != nil {
                 if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+                if d.isGeometricDistortionCorrectionSupported { d.isGeometricDistortionCorrectionEnabled = true }
+                if wantsVirtual {
+                    d.setPrimaryConstituentDeviceSwitchingBehavior(.auto, restrictedSwitchingBehaviorConditions: [])
+                }
                 d.unlockForConfiguration()
             }
         }
 
         if wantsVirtual, (try? device.lockForConfiguration()) != nil {
-            device.videoZoomFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
+            let targetFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
+            if !switchingDevice && !formatChanged && abs(device.videoZoomFactor - targetFactor) > 0.02 {
+                device.ramp(toVideoZoomFactor: targetFactor, withRate: 12.0)
+            } else {
+                if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+                device.videoZoomFactor = targetFactor
+            }
             device.unlockForConfiguration()
         }
 
-        active = stop
+        let nativeMM = stop.isFront ? 24.0 : nativeFocalMM(for: stop.device)
+        let currentMM: Double = lock.withLock {
+            if !stop.isFront, request == nil, !formatChanged, switchingDevice {
+                return lockedFocalMM
+            }
+            return stop.focalMM
+        }
+        let resolvedCrop = wantsVirtual ? 1.0 : max(1.0, currentMM / max(nativeMM, 1.0))
+        let resolvedStop = stop.isFront ? stop : Stop(
+            id: stop.id, label: "\(Int(currentMM.rounded()))", focalMM: currentMM, device: stop.device, crop: resolvedCrop
+        )
+
+        active = resolvedStop
         usesVirtualRear = wantsVirtual
         lock.withLock {
-            _crop = usesVirtualRear ? 1 : stop.crop
-            lockedFocalMM = stop.focalMM
+            _crop = resolvedCrop
+            _activeLensNativeMM = nativeMM
+            lockedFrontActive = stop.isFront
+            _usesVirtualRear = wantsVirtual
+            if !stop.isFront { lockedFocalMM = currentMM }
             zoomStarted = tap
             if switchingDevice || formatChanged {
                 generation += 1
@@ -1054,15 +1179,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         if switchingDevice || formatChanged {
             setBias(device, initialBias())
-            prepareSettings(stop)
+            prepareSettings(resolvedStop)
         }
-        publishFormat(stop)
+        publishFormat(resolvedStop)
         let flash = output.supportedFlashModes.contains(.on)
-        let matchedPreset = stops.first { abs($0.focalMM - stop.focalMM) < 0.6 }
+        let matchedPreset = stops.first { abs($0.focalMM - resolvedStop.focalMM) < 0.6 }
+        let shouldSyncFocal = request != nil || formatChanged
         DispatchQueue.main.async {
             self.current = stop.isFront ? stop : matchedPreset
             self.isFrontActive = stop.isFront
-            if !stop.isFront { self.focalMM = stop.focalMM }
+            if !stop.isFront, shouldSyncFocal { self.focalMM = resolvedStop.focalMM }
             self.flashAvailable = flash
         }
     }
@@ -1083,11 +1209,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
     private func formatLabel(_ stop: Stop) -> String {
         let hasBayer = output.availableRawPhotoPixelFormatTypes.contains(where: AVCapturePhotoOutput.isBayerRAWPixelFormat)
-        let size = proRAWActive ? (wants48(stop) ? dims48 : dims12) : dims12
-        let crop = usesVirtualRear ? 1 : stop.crop
-        let mp = size.map { Int(Double($0.width) * Double($0.height) / (crop * crop) / 1_000_000) }
-        let name = proRAWActive ? "ProRAW" : (hasBayer ? (mode.bayerBurst ? "PURE RAW" : "RAW") : "HEIC")
-        var label = mp.map { "\(name) \($0)" } ?? name
+        let name: String
+        if proRAWActive {
+            name = (mode == .proRAW48 && dims48 != nil) ? "ProRAW 48" : "ProRAW"
+        } else if hasBayer {
+            name = mode.bayerBurst ? "PURE RAW" : "RAW"
+        } else {
+            name = "HEIC"
+        }
+        var label = name
         if mode == .proRAW48, proRAWActive, dims48 == nil { label += " · no 48" }
         if mode.proRAW, !proRAWActive { label += " · no ProRAW" }
         return label
@@ -1109,16 +1239,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if let maximum = dims48 ?? dims12, (output.maxPhotoDimensions.width != maximum.width || output.maxPhotoDimensions.height != maximum.height) {
             output.maxPhotoDimensions = maximum
         }
-        let priority: AVCapturePhotoOutput.QualityPrioritization = isBayerBurstMode ? .speed : (dims48 != nil ? .quality : .balanced)
+        let priority: AVCapturePhotoOutput.QualityPrioritization = isBayerBurstMode ? .speed : .quality
         if output.maxPhotoQualityPrioritization != priority { output.maxPhotoQualityPrioritization = priority }
         // CRITICAL iOS rule: AVCapturePhotoBracketSettings requires ZSL & Responsive Capture disabled!
         if output.isZeroShutterLagSupported { output.isZeroShutterLagEnabled = !isBayerBurstMode }
         if output.isResponsiveCaptureSupported { output.isResponsiveCaptureEnabled = !isBayerBurstMode }
-        if output.isFastCapturePrioritizationSupported {
-            let wantFast = virtual && !isBayerBurstMode
-            if output.isFastCapturePrioritizationEnabled != wantFast {
-                output.isFastCapturePrioritizationEnabled = wantFast
-            }
+        // Never allow Fast Capture Prioritization to degrade Deep Fusion / Photonic Engine optical texture!
+        if output.isFastCapturePrioritizationSupported, output.isFastCapturePrioritizationEnabled {
+            output.isFastCapturePrioritizationEnabled = false
         }
         if mode.proRAW, !proRAWActive {
             Self.log.error("fallback: no ProRAW on \(d.localizedName, privacy: .public), shooting \(hasBayer ? "Bayer RAW" : "HEIC", privacy: .public)")
@@ -1475,8 +1603,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             img = img.oriented(.right)
             img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
         }
-        let (k, bias, ev, filter, generation, analyzeExposure) = lock.withLock {
-            (_crop, Double(_bias), _exposure, _filter, self.generation, _analyzeExposure)
+        let (k, bias, ev, filter, generation, analyzeExposure, lastZoom) = lock.withLock {
+            (_crop, Double(_bias), _exposure, _filter, self.generation, _analyzeExposure, _lastZoomActivity)
         }
         if k > 1.001 {
             let e = img.extent, w = e.width / k, h = e.height / k
@@ -1495,7 +1623,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         } else if frameCount % 6 == 0 {
             sampleVFAnchorAsync(img, bias: bias, generation: generation, uptime: now)
         }
-        if analyzeExposure, !analyzing, frameCount % 12 == 0 {
+        // Pause Bayer adaptiveBias while actively zooming so exposure never jumps mid-zoom.
+        if analyzeExposure, !analyzing, frameCount % 12 == 0, now - lastZoom > 0.45 {
             analyzeAsync(img, generation: generation)
         }
         var recipe = Recipe(filter: filter)
@@ -1507,7 +1636,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             recorder.appendVideo(image: out, pts: CMSampleBufferGetPresentationTimeStamp(sb))
         }
 
-        // On-demand tiny 256px corner shutter snapshot — runs ONLY on the single frame after shutter tap,
+        // On-demand crisp 720px shutter snapshot — runs ONLY on the single frame after shutter tap,
         // NEVER pinning a CVPixelBuffer during normal 60fps preview!
         if let snap = lock.withLock({ () -> (id: Int64, orientation: OrientationMonitor.DeviceOrientation)? in
             guard let req = pendingSnapRequest else { return nil }
@@ -1524,7 +1653,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 case .portrait:           break
                 }
                 oriented = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.minX, y: -oriented.extent.minY))
-                let small = Look.fit(oriented, 256)
+                let small = Look.fit(oriented, 720)
                 if let cg = Self.snapContext.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: Look.outputSpace) {
                     self.lock.withLock {
                         if self.pending[snap.id] != nil { self.shutterPreviews[snap.id] = cg }
@@ -1701,6 +1830,7 @@ struct PreviewView: UIViewRepresentable {
     final class LayerView: UIView {
         override class var layerClass: AnyClass { CAMetalLayer.self }
         private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+        private var cachedMetalLayer: CAMetalLayer!
         private let renderQueue = DispatchQueue(label: "bettercam.metal.render", qos: .userInteractive)
         private let commandQueue: MTLCommandQueue?
         private let ciContext: CIContext?
@@ -1722,14 +1852,15 @@ struct PreviewView: UIViewRepresentable {
                 ciContext = nil
             }
             super.init(frame: frame)
+            cachedMetalLayer = metalLayer
             isOpaque = true
             backgroundColor = .black
-            metalLayer.device = device
-            metalLayer.pixelFormat = .bgra8Unorm
-            metalLayer.framebufferOnly = false
-            metalLayer.colorspace = Look.outputSpace
-            metalLayer.presentsWithTransaction = false
-            metalLayer.contentsGravity = .resizeAspectFill
+            cachedMetalLayer.device = device
+            cachedMetalLayer.pixelFormat = .bgra8Unorm
+            cachedMetalLayer.framebufferOnly = false
+            cachedMetalLayer.colorspace = Look.outputSpace
+            cachedMetalLayer.presentsWithTransaction = false
+            cachedMetalLayer.contentsGravity = .resizeAspectFill
             addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
         }
         required init?(coder: NSCoder) { fatalError() }
@@ -1740,8 +1871,8 @@ struct PreviewView: UIViewRepresentable {
             let scale = min(window?.screen.scale ?? 2, 2.0)
             let size = CGSize(width: max(1, (bounds.width * scale).rounded()),
                               height: max(1, (bounds.height * scale).rounded()))
-            metalLayer.contentsScale = scale
-            metalLayer.drawableSize = size
+            cachedMetalLayer.contentsScale = scale
+            cachedMetalLayer.drawableSize = size
             sizeLock.withLock { cachedDrawableSize = size }
         }
 
@@ -1764,7 +1895,8 @@ struct PreviewView: UIViewRepresentable {
                   img.extent.width > 0, img.extent.height > 0,
                   let ciContext,
                   let commandQueue,
-                  let drawable = metalLayer.nextDrawable(),
+                  let layer = cachedMetalLayer,
+                  let drawable = layer.nextDrawable(),
                   let cb = commandQueue.makeCommandBuffer() else {
                 onComplete()
                 return
@@ -1783,7 +1915,7 @@ struct PreviewView: UIViewRepresentable {
             let dest = CIRenderDestination(
                 width: Int(dSize.width),
                 height: Int(dSize.height),
-                pixelFormat: metalLayer.pixelFormat,
+                pixelFormat: layer.pixelFormat,
                 commandBuffer: cb,
                 mtlTextureProvider: { drawable.texture }
             )

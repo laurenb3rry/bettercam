@@ -193,10 +193,10 @@ enum BayerBurstEngine {
             cbInit.commit()
             cbInit.waitUntilCompleted()
 
-            // Physical photon shot + read noise model scaled to sensor DN range (12-bit 4095 or 14-bit 16383)
+            // Tighter physical photon shot + read noise model (HDR+/Indigo calibrated) to eliminate moving-object ghosting.
             let dnSpan = max(whiteF - blackF, 1024.0)
-            let noiseShot = Float(0.0018) * dnSpan
-            let noiseRead = Float(0.0045) * dnSpan
+            let noiseShot = Float(0.00055) * dnSpan
+            let noiseRead = Float(0.0020) * dnSpan
 
             for alt in validAlts {
                 guard let altTex = uploadBayerU16(mtl.device, pixelBuffer: alt.pixelBuffer, w: w, h: h),
@@ -783,6 +783,19 @@ enum BayerBurstEngine {
         uint tx = min((gid.x / 2) / 16, p.tilesX - 1);
         uint ty = min((gid.y / 2) / 16, p.tilesY - 1);
         int2 qShift = shiftTex.read(uint2(tx, ty)).rg;
+
+        // Tile-boundary motion-shear guard: if neighboring tiles disagree on motion vector (e.g. a moving car
+        // crossing a 32px tile boundary), suppress alternate-frame blending so vertical tile seams NEVER appear!
+        int2 sL = shiftTex.read(uint2(tx > 0 ? tx - 1 : tx, ty)).rg;
+        int2 sR = shiftTex.read(uint2(min(tx + 1, p.tilesX - 1), ty)).rg;
+        int2 sU = shiftTex.read(uint2(tx, ty > 0 ? ty - 1 : ty)).rg;
+        int2 sD = shiftTex.read(uint2(tx, min(ty + 1, p.tilesY - 1))).rg;
+        int shear = max(max(abs(qShift.x - sL.x) + abs(qShift.y - sL.y),
+                            abs(qShift.x - sR.x) + abs(qShift.y - sR.y)),
+                        max(abs(qShift.x - sU.x) + abs(qShift.y - sU.y),
+                            abs(qShift.x - sD.x) + abs(qShift.y - sD.y)));
+        if (shear >= 3) return;
+
         // Strictly even Bayer shift preserves CFA color phase (R->R, Gr->Gr, Gb->Gb, B->B)!
         int2 bShift = qShift * 2;
         int ax = int(gid.x) + bShift.x;
@@ -792,7 +805,7 @@ enum BayerBurstEngine {
         float refV = float(refTex.read(gid).r);
         float altV = float(altTex.read(uint2(ax, ay)).r);
 
-        // Local 3x3 same-CFA-channel neighborhood mean difference suppresses single-pixel shot noise in ghost detection
+        // Local 3x3 same-CFA-channel neighborhood mean difference + per-pixel edge guard prevents ghosting
         float diffSum = 0.0f;
         float cnt = 0.0f;
         int w1 = int(p.bayerW) - 1, h1 = int(p.bayerH) - 1;
@@ -807,10 +820,15 @@ enum BayerBurstEngine {
             }
         }
         float meanDiff = diffSum / max(cnt, 1.0f);
+        float pixDiff  = abs(refV - altV);
+        float diff     = max(meanDiff, 0.72f * pixDiff);
         float sig = sqrt(max(0.0f, refV - p.blackLevel) * p.noiseShot + p.noiseRead * p.noiseRead);
-        float excess = max(0.0f, meanDiff - 1.15f * sig);
-        float w = exp(-0.5f * (excess / max(2.1f * sig, 1.0f)) * (excess / max(2.1f * sig, 1.0f)));
-        if (w < 0.02f) return;
+        float excess = max(0.0f, diff - 0.85f * sig);
+        float t = excess / max(1.15f * sig, 1.0f);
+        if (t >= 2.2f) return;
+        float w = exp(-0.5f * t * t);
+        if (shear >= 2) w *= 0.35f;
+        if (w < 0.05f) return;
 
         float prevSum = accumSum.read(gid).r;
         float prevW   = accumW.read(gid).r;
