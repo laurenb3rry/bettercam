@@ -157,7 +157,7 @@ enum Look {
     /// Bayer RAW is shot this much under (see Camera) to protect highlights; Recipe.baseExposure restores it.
     static let rawCompensation = 1.0
     /// Thumbnail file version: bump when rendering changes without recipe units changing.
-    static let version = 75
+    static let version = 76
     /// Engine-namespaced cache tag so switching between BetterCam (V3), BetterCam V4 Trial,
     /// BetterCam V5 Trial, and BetterCam V5 Final Trial never serves stale thumbnails or exports.
     static var cacheVersionTag: String {

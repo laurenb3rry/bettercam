@@ -747,22 +747,24 @@ enum PhotoEngineV5 {
                 whiteRef = p90
             }
 
-            evKeyRaw = log2(0.19 / max(key, 1e-5))
-            evWhiteRaw = log2(1.00 / max(whiteRef, 1e-5))
-            let evP95Cap = log2(1.35 / max(p95, 1e-5))
+            evKeyRaw = log2(0.18 / max(key, 1e-5))
+            evWhiteRaw = log2(0.82 / max(whiteRef, 1e-5))
+            let evP95Cap = log2(0.95 / max(p95, 1e-5))
 
-            // High-key white-room protection: never pull white walls/curtains down to 18% gray!
-            wHK = smoothstep(1.50, 0.95, p95) * smoothstep(0.10, -0.15, evKeyRaw)
+            // High-key white-room protection: never pull bright white rooms/curtains down to 18% gray!
+            wHK = smoothstep(1.40, 0.85, p95) * smoothstep(0.10, -0.15, evKeyRaw)
             let evKeySafe = (1.0 - wHK) * evKeyRaw + wHK * max(evKeyRaw * 0.20, -0.10)
 
+            // Key anchor drives exposure so dim indoor walls are NEVER pulled upward toward studio white (Y=1.0).
+            // The white anchor acts strictly as a highlight ceiling when bright surfaces are already near/above 0.82.
             let evBlend: Float
             let headroomCap: Float
             if evWhiteRaw >= evKeySafe {
-                evBlend = 0.45 * evKeySafe + 0.55 * evWhiteRaw
+                evBlend = evKeySafe
                 headroomCap = evP95Cap
             } else {
-                evBlend = evWhiteRaw + 0.42 * (evKeySafe - evWhiteRaw)
-                headroomCap = evP95Cap + 0.55
+                evBlend = evWhiteRaw + 0.35 * (evKeySafe - evWhiteRaw)
+                headroomCap = evP95Cap + 0.45
             }
             let evTarget = min(evBlend, headroomCap)
             evDayBeforeKnee = evTarget
@@ -770,24 +772,24 @@ enum PhotoEngineV5 {
             if evBlend > headroomCap { controllingCap = "p95_headroom_cap" }
             else if wHK > 0.25 { controllingCap = "highKey_guard" }
 
-            // Smooth positive soft-knee with HARD daytime ceilings:
-            //   ProRAW: <= +1.90 EV | Bayer/non-ProRAW: <= +0.85 EV
-            let kneePos: Float
+            // Smooth positive tanh compression from 0 EV with HARD daytime ceilings:
+            //   ProRAW: bounded by LTM-prior-scaled soft ceiling (<= +1.90 EV hard cap)
+            //   Bayer/non-ProRAW: <= +0.85 EV hard cap
+            let posBound: Float
             let hardCapPos: Float
             if meta.isProRAW {
-                kneePos = max(1.10, min(1.45, ltmPriorClamped + 0.45))
-                hardCapPos = min(1.90, kneePos + 0.45)
+                posBound = max(0.85, min(1.55, 0.55 + 0.72 * ltmPriorClamped))
+                hardCapPos = 1.90
             } else {
-                kneePos = 0.55
+                posBound = 0.85
                 hardCapPos = 0.85
             }
 
-            if evTarget > kneePos {
-                let span = max(hardCapPos - kneePos, 1e-4)
-                evDayAfterKnee = min(hardCapPos, kneePos + span * tanh((evTarget - kneePos) / span))
+            if evTarget > 0.0 {
+                evDayAfterKnee = min(hardCapPos, posBound * tanh(evTarget / posBound))
                 controllingCap = meta.isProRAW
-                    ? (evDayAfterKnee >= 1.88 ? "proRAW_hardCap_1.90" : "proRAW_softKnee")
-                    : (evDayAfterKnee >= 0.83 ? "bayer_hardCap_0.85" : "bayer_softKnee")
+                    ? (evDayAfterKnee >= hardCapPos - 0.02 ? "proRAW_hardCap_1.90" : "proRAW_softKnee")
+                    : (evDayAfterKnee >= hardCapPos - 0.02 ? "bayer_hardCap_0.85" : "bayer_softKnee")
             } else if evTarget < -0.50 {
                 evDayAfterKnee = -0.50 + 0.30 * tanh((evTarget + 0.50) / 0.30)
                 controllingCap = "negative_knee"
