@@ -297,7 +297,10 @@ struct GalleryView: View {
                     if shot.isVideo {
                         chunkVideos.append(library.raw(shot.id))
                     } else {
-                        guard let res = await library.ensureExportFile(for: shot.id) else {
+                        let res = PhotoEngineV5.isFinalMode
+                            ? await library.ensureHEIF10ExportFile(for: shot.id)
+                            : await library.ensureExportFile(for: shot.id)
+                        guard let res else {
                             let r = library.recipe(shot.id)
                             throw r.profile == nil ? PhotoExport.Failure.legacy : PhotoExport.Failure.render
                         }
@@ -696,7 +699,9 @@ struct PhotoView: View {
     @State private var missing = false
     @State private var shareURL: URL?
 
-    enum Tool: String, CaseIterable { case film = "Look", optics = "Focus", tone = "Tone", color = "Color" }
+    enum Tool: String, CaseIterable { case film = "Look", light = "Light", optics = "Focus", tone = "Tone", color = "Color" }
+    enum LightMask: String, CaseIterable { case sky = "SKY", subject = "SUBJECT", ground = "GROUND" }
+    @State private var activeLightMask: LightMask = .sky
     @State private var previews: [String: UIImage] = [:]
     @State private var displayImage: UIImage?
     @State private var thumbnail: UIImage?
@@ -793,6 +798,9 @@ struct PhotoView: View {
                         switch tool {
                         case .film:
                             filterStrip
+                        case .light:
+                            lightControls
+                                .disabled(recipe.profile == nil)
                         case .optics:
                             opticsControls
                         case .tone:
@@ -807,7 +815,7 @@ struct PhotoView: View {
                                 Text("Choose a look to edit this photo.")
                                     .font(.caption).foregroundStyle(StudioTheme.muted)
                             } else if recipe.isSilver {
-                                Text("Color adjustments are disabled for Noir.")
+                                Text("Color adjustments are disabled for Mono.")
                                     .font(.caption).foregroundStyle(StudioTheme.muted)
                             } else {
                                 VStack(spacing: 14) {
@@ -973,10 +981,16 @@ struct PhotoView: View {
                 .disabled(!canExport || savedRecipe == recipe)
 
                 Menu {
-                    Button { Task { await export(share: true) } } label: {
-                        Label("Share edited photo…", systemImage: "square.and.arrow.up")
+                    Button { Task { await export(share: true, asHEIF10: false) } } label: {
+                        Label("Share edited JPEG (P3)…", systemImage: "square.and.arrow.up")
                     }
                     .disabled(!canExport)
+                    if PhotoEngineV5.isFinalMode {
+                        Button { Task { await export(share: true, asHEIF10: true) } } label: {
+                            Label("Share 10-bit HEIF Master (P3)…", systemImage: "photo.badge.checkmark")
+                        }
+                        .disabled(!canExport)
+                    }
                     ShareLink(item: library.raw(id)) {
                         Label(library.raw(id).pathExtension == "dng" ? "Share RAW (DNG)" : "Share original", systemImage: "doc")
                     }
@@ -1014,6 +1028,11 @@ struct PhotoView: View {
                             updated.baseExposure = regradeExposure
                         } else {
                             updated.filter = f.id
+                            if PhotoEngineV5.LookID(rawValue: f.id) != nil {
+                                updated.engine = PhotoEngineV5.recipeEngineID
+                            } else if V2.Profile(id: f.id) != nil {
+                                updated.engine = Recipe.engine
+                            }
                         }
                         recipe = updated
                     }
@@ -1047,10 +1066,85 @@ struct PhotoView: View {
         .padding(.horizontal, 14)
     }
 
+    /// Scene-linear local dynamic range controls:
+    ///   - V5: Stage 4 guided-filter Highlights & Shadows recovery (wired directly to PhotoEngineV5 Stage 4!)
+    ///   - V3: Upstream scene-linear spatial light shaping masks (Sky · Subject · Ground).
+    private var lightControls: some View {
+        Group {
+            if recipe.v5Look != nil {
+                VStack(spacing: 12) {
+                    DarkroomSlider(title: "STAGE 4 HIGHLIGHTS (LOCAL DR)", value: $recipe.skyLight, range: -1.0...1.0, defaultValue: 0)
+                    DarkroomSlider(title: "STAGE 4 SHADOWS (LOCAL DR)", value: $recipe.groundLight, range: -1.0...1.0, defaultValue: 0)
+                }
+                .padding(.horizontal, 20)
+            } else if PhotoEngineV4.isActive && !recipe.isSilver {
+                Text("Local light sliders are unavailable in V4 Trial.")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.muted)
+            } else {
+                VStack(spacing: 12) {
+                    HStack(spacing: 8) {
+                        ForEach(LightMask.allCases, id: \.self) { m in
+                            let selected = activeLightMask == m
+                            let val: Double = {
+                                switch m {
+                                case .sky: return recipe.skyLight
+                                case .subject: return recipe.subjectLight
+                                case .ground: return recipe.groundLight
+                                }
+                            }()
+                            let isEdited = abs(val) > 0.005
+                            Button {
+                                selectHaptic.selectionChanged()
+                                activeLightMask = m
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(m.rawValue)
+                                    if isEdited {
+                                        Text(String(format: "%+.1f", val))
+                                            .foregroundStyle(selected ? StudioTheme.bg.opacity(0.85) : StudioTheme.amber)
+                                    }
+                                }
+                                .font(.system(size: 10.5, weight: selected ? .bold : .medium, design: .monospaced))
+                                .tracking(0.5)
+                                .foregroundStyle(selected ? StudioTheme.bg : StudioTheme.ivory)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(selected ? StudioTheme.amber : StudioTheme.glass, in: Capsule())
+                                .overlay(Capsule().stroke(selected ? StudioTheme.amber : StudioTheme.hairline, lineWidth: 0.7))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    switch activeLightMask {
+                    case .sky:
+                        DarkroomSlider(title: "SKY ATMOSPHERE (EV)", value: $recipe.skyLight, range: Recipe.skyLightRange, defaultValue: 0)
+                    case .subject:
+                        DarkroomSlider(title: "SUBJECT LIGHT (VISION MASK)", value: $recipe.subjectLight, range: Recipe.subjectLightRange, defaultValue: 0)
+                    case .ground:
+                        DarkroomSlider(title: "FOREGROUND & EDGE BURN", value: $recipe.groundLight, range: Recipe.groundLightRange, defaultValue: 0)
+                    }
+                }
+                .padding(.horizontal, 20)
+            }
+        }
+    }
+
     /// Matched-focal-length optical aperture & tap-to-focus control tray.
     private var opticsControls: some View {
         Group {
-            if recipe.v2 == nil || recipe.isSport == true {
+            if recipe.v5Look != nil {
+                Text("Synthetic depth blur is disabled by default in V5 for natural optical dimensionality.")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.muted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 20)
+            } else if PhotoEngineV4.isActive && !recipe.isSilver {
+                Text("Synthetic depth blur is disabled in V4 Trial.")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.muted)
+            } else if recipe.v2 == nil || recipe.isSport == true {
                 Text(recipe.isSport == true ? "Sport Mode uses real two-phase motion optics." : "Choose a V2 look to adjust optics.")
                     .font(.caption)
                     .foregroundStyle(StudioTheme.muted)
@@ -1088,7 +1182,7 @@ struct PhotoView: View {
                             Text("·")
                             Text("TAP PHOTO TO REFOCUS")
                         } else {
-                            Text("OPTICAL ACUTANCE FIELD · TAP f-STOP FOR DEPTH BOKEH")
+                            Text("CHOOSE AN APERTURE TO ADJUST FOCUS")
                         }
                     }
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -1121,9 +1215,9 @@ struct PhotoView: View {
                     }
                 } label: {
                     Text(t.rawValue)
-                        .font(.system(size: 13, weight: active ? .semibold : .medium))
+                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
                         .foregroundStyle(active ? StudioTheme.ivory : StudioTheme.muted)
-                        .frame(width: 72, height: 32)
+                        .frame(width: 60, height: 32)
                         .background {
                             if active {
                                 Capsule()
@@ -1194,6 +1288,9 @@ struct PhotoView: View {
             guard !Task.isCancelled, !deleted else { return }
             var tileRecipe = template
             tileRecipe.filter = filter.id
+            if PhotoEngineV5.LookID(rawValue: filter.id) != nil {
+                tileRecipe.engine = PhotoEngineV5.recipeEngineID
+            }
             let r = tileRecipe
             let img: UIImage? = await withCheckedContinuation { cont in
                 Self.previewTileQueue.async {
@@ -1217,9 +1314,11 @@ struct PhotoView: View {
             var rendered: UIImage?
             if r.profile != nil, let base = await developed() {
                 guard r == recipe else { continue }
+                let rawURL = library.raw(id)
                 rendered = await withCheckedContinuation { cont in
                     Self.renderQueue.async {
-                        let ui = Look.apply(r, to: base).flatMap { out in
+                        let mask = Look.resolveSubjectMask(for: rawURL, linearBase: base, recipe: r)
+                        let ui = Look.apply(r, to: base, subjectMask: mask).flatMap { out in
                             Self.editorContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: Look.outputSpace).map(UIImage.init)
                         }
                         cont.resume(returning: ui)
@@ -1278,18 +1377,23 @@ struct PhotoView: View {
         }
     }
 
-    private func export(share: Bool) async {
+    private func export(share: Bool, asHEIF10: Bool = PhotoEngineV5.isFinalMode) async {
         guard canExport else { return }
         exporting = true
         defer { exporting = false }
         let r = recipe
         do {
             if !share { try await PhotoExport.authorize() }
-            guard let res = await library.ensureExportFile(for: id, recipe: r) else {
+            let useHEIF = share ? asHEIF10 : PhotoEngineV5.isFinalMode
+            let res = useHEIF
+                ? await library.ensureHEIF10ExportFile(for: id, recipe: r)
+                : await library.ensureExportFile(for: id, recipe: r)
+            guard let res else {
                 throw r.profile == nil ? PhotoExport.Failure.legacy : PhotoExport.Failure.render
             }
             if share {
-                let shareCopy = Library.exportDir.appending(path: "bettercam-\(id).jpg")
+                let ext = res.url.pathExtension.isEmpty ? "jpg" : res.url.pathExtension
+                let shareCopy = Library.exportDir.appending(path: "bettercam-\(id).\(ext)")
                 try await Task.detached(priority: .userInitiated) {
                     let fm = FileManager.default
                     try fm.createDirectory(at: shareCopy.deletingLastPathComponent(), withIntermediateDirectories: true)

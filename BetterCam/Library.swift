@@ -106,7 +106,7 @@ final class Library: ObservableObject {
     private var thumbnailsInFlight: Set<String> = []
     private var savingIDs: Set<String> = []
 
-    private static let legacyThumbVersions = [69, 68, 67, 66, 65, 64, 63, 62, 52, 51, 50, 33, 32, 31, 29, 28, 27, 25, 24]
+    private static let legacyThumbVersions = [74, 73, 72, 71, 70, 69, 68, 67, 66, 65, 64, 63, 62, 52, 51, 50, 33, 32, 31, 29, 28, 27, 25, 24]
 
     init() {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -154,16 +154,19 @@ final class Library: ObservableObject {
     }
 
     private func currentThumb(_ id: String) -> URL {
-        dir.appending(path: "\(id).v\(Look.version).jpg")
+        dir.appending(path: "\(id).\(Look.cacheVersionTag).jpg")
     }
     func exportCacheURL(_ id: String) -> URL {
-        dir.appending(path: "\(id).export.v\(Look.version).jpg")
+        dir.appending(path: "\(id).export.\(Look.cacheVersionTag).jpg")
+    }
+    func exportHEIFCacheURL(_ id: String) -> URL {
+        dir.appending(path: "\(id).export.\(Look.cacheVersionTag).heic")
     }
     private func recipeURL(_ id: String) -> URL { dir.appending(path: "\(id).json") }
     private func videoMetaURL(_ id: String) -> URL { dir.appending(path: "\(id).video.json") }
 
     private func displayCacheKeyString(for id: String) -> String {
-        "\(id)#v\(Look.version)#\(recipeTokens[id] ?? 0)"
+        "\(id)#\(Look.cacheVersionTag)#\(recipeTokens[id] ?? 0)"
     }
 
     private func displayCacheKey(for id: String) -> NSString {
@@ -185,8 +188,8 @@ final class Library: ObservableObject {
         guard let expDate = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else {
             return nil
         }
-        if let token = exportTokens[id], token == (recipeTokens[id] ?? 0) {
-            return url
+        if let curTok = recipeTokens[id], curTok > 0 {
+            return exportTokens[id] == curTok ? url : nil
         }
         if let memDate = recipeUpdatedAt[id], expDate.addingTimeInterval(0.5) < memDate { return nil }
         if let diskDate = (try? fm.attributesOfItem(atPath: recipeURL(id).path))?[.modificationDate] as? Date,
@@ -203,8 +206,8 @@ final class Library: ObservableObject {
         guard let thumbDate = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else {
             return nil
         }
-        if let token = thumbTokens[id], token == (recipeTokens[id] ?? 0) {
-            return url
+        if let curTok = recipeTokens[id], curTok > 0 {
+            return thumbTokens[id] == curTok ? url : nil
         }
         if let memDate = recipeUpdatedAt[id], thumbDate.addingTimeInterval(0.5) < memDate { return nil }
         if let diskDate = (try? fm.attributesOfItem(atPath: recipeURL(id).path))?[.modificationDate] as? Date,
@@ -330,6 +333,41 @@ final class Library: ObservableObject {
         return (dst, true)
     }
 
+    /// Returns a guaranteed fresh full-res Display P3 10-bit HEIF master at `<id>.export.<tag>.heic`
+    /// for archival Photos / Files export (falls back cleanly to JPEG only if HEIF10 is unavailable).
+    func ensureHEIF10ExportFile(for id: String, recipe: Recipe? = nil) async -> (url: URL, rendered: Bool)? {
+        guard !isVideo(id) else { return nil }
+        let resolvedRecipe: Recipe
+        if let recipe {
+            resolvedRecipe = recipe
+        } else {
+            resolvedRecipe = await load(id)
+        }
+        guard resolvedRecipe.profile != nil else { return nil }
+        let src = raw(id)
+        guard fm.fileExists(atPath: src.path) else { return nil }
+        let dst = exportHEIFCacheURL(id)
+        let ok: Bool = await Task.detached(priority: .userInitiated) {
+            autoreleasepool { Self.writeHEIF10ExportCacheOffMain(source: src, recipe: resolvedRecipe, to: dst) }
+        }.value
+        guard ok else { return await ensureExportFile(for: id, recipe: resolvedRecipe) }
+        return (dst, true)
+    }
+
+    nonisolated private static func writeHEIF10ExportCacheOffMain(source: URL, recipe: Recipe, to dst: URL) -> Bool {
+        let fm = FileManager.default
+        let tmp = dst.deletingLastPathComponent().appending(path: ".\(dst.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        guard Look.writeHEIF10(source, recipe: recipe, to: tmp) else { return false }
+        do {
+            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+            try fm.moveItem(at: tmp, to: dst)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     nonisolated private static func writeExportCacheOffMain(source: URL, recipe: Recipe, to dst: URL) -> Bool {
         let fm = FileManager.default
         let tmp = dst.deletingLastPathComponent().appending(path: ".\(dst.lastPathComponent).\(UUID().uuidString).tmp")
@@ -377,12 +415,29 @@ final class Library: ObservableObject {
         let rawWriteURL = isSport
             ? FileManager.default.temporaryDirectory.appending(path: "sport-\(id).\(shot.ext)")
             : dst
+        let companionWriteURL: URL? = shot.companionData != nil
+            ? dir.appending(path: "\(id).companion.\(shot.companionExt ?? "heic")")
+            : nil
+        let companionBytes = shot.companionData
+        let captureSnapshot = shot.captureSnapshot
         savingIDs.insert(id)
         processingCaptures += 1
         let err = await Task.detached(priority: .userInitiated) { () -> Error? in
-            do { try data.write(to: rawWriteURL, options: .atomic); return nil } catch {
+            do {
+                try data.write(to: rawWriteURL, options: .atomic)
+                if let cURL = companionWriteURL, let cData = companionBytes {
+                    try? cData.write(to: cURL, options: .atomic)
+                }
+                return nil
+            } catch {
                 try? FileManager.default.createDirectory(at: rawWriteURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                do { try data.write(to: rawWriteURL, options: .atomic); return nil } catch { return error }
+                do {
+                    try data.write(to: rawWriteURL, options: .atomic)
+                    if let cURL = companionWriteURL, let cData = companionBytes {
+                        try? cData.write(to: cURL, options: .atomic)
+                    }
+                    return nil
+                } catch { return error }
             }
         }.value
         if let err {
@@ -430,7 +485,39 @@ final class Library: ObservableObject {
                         finalSource = fallbackURL
                     }
                 }
-                // Single-pass native 1600px (1:1 3x Retina) decode + Pure Optical Acutance Field (<4ms GPU) + V2 optical print!
+                // V5 Final FinalCaptureQualityGate: objectively evaluate BetterCam RAW render against the
+                // same-shutter Apple processed companion on matched full-resolution crops before committing recipe.
+                var gateDecision: FinalCaptureQualityGate.GateDecision? = nil
+                if sportMotion == nil, PhotoEngineV5.isFinalMode, let v5Look = recipe.v5Look,
+                   finalSource.pathExtension.lowercased() == "dng" {
+                    let rawFull = PhotoEngineV5.renderStillCGImage(
+                        url: finalSource, look: v5Look, captureBias: recipe.baseExposure, crop: recipe.crop, maxSide: 0,
+                        userEV: recipe.exposure, warmth: recipe.warmth,
+                        saturation: recipe.saturation, contrast: recipe.contrast,
+                        userHighlights: recipe.skyLight, userShadows: recipe.groundLight
+                    )
+                    let compFull: CGImage? = companionWriteURL.flatMap { PhotoEngineV5.loadUprightCGImage(url: $0, crop: recipe.crop) }
+                    let gateCtx = captureSnapshot.map { s in
+                        FinalCaptureQualityGate.CaptureContext(
+                            shutterSeconds: s.exposureDurationSeconds,
+                            shutterCeilingSeconds: s.shutterPolicy.ceilingSeconds,
+                            afSettled: s.afSettled,
+                            focusUncertainty: s.focusUncertainty,
+                            effectiveCropRatio: s.lensAssessment.effectiveCropRatio,
+                            constituentMismatch: s.lensAssessment.constituentMismatch,
+                            actualConstituent: s.lensAssessment.actualConstituentTag,
+                            rawNativeWidth: rawFull?.telemetry.analysis.nativeWidth ?? 0,
+                            rawNativeHeight: rawFull?.telemetry.analysis.nativeHeight ?? 0
+                        )
+                    } ?? .neutral
+                    let decision = FinalCaptureQualityGate.evaluate(
+                        rawImage: rawFull?.cgImage, companionImage: compFull, context: gateCtx
+                    )
+                    gateDecision = decision
+                    recipe.outputSource = decision.outputSource.rawValue
+                    recipe.captureQuality = decision.captureQuality.rawValue
+                    recipe.fallbackReason = decision.fallbackReason
+                }
                 // One 1600px JPEG serves BOTH 380px grid tiles and razor-sharp frame-0 full-screen gallery display.
                 let baseOpt: CIImage?
                 if sportMotion == nil {
@@ -443,16 +530,16 @@ final class Library: ObservableObject {
                 guard let base = baseOpt,
                       let image = Look.apply(recipe, to: base),
                       let jpeg = Look.jpeg(image, quality: 0.90, renderer: Self.thumbnailContext) else {
-                    return nil as (Recipe, URL, CIImage?, Data, Date?, UIImage?, UIImage?)?
+                    return nil as (Recipe, URL, FinalCaptureQualityGate.GateDecision?, CIImage?, Data, Date?, UIImage?, UIImage?)?
                 }
                 // Write native 1600px preview atomically off-main and decode both grid (380px) & display (1600px) images.
                 let writtenDate = Self.writeThumbnailOffMain(jpeg, to: thumbDst)
                 let diagGuide: CIImage? = needsDiag ? Look.photo(finalSource, recipe: recipe) : nil
                 let gridThumb = Thumb.decodeData(jpeg, maxPixelSize: 380)
                 let displayImg = Self.decodeDisplayJPEG(data: jpeg, maxPixelSize: 1600)
-                return (recipe, finalSource, diagGuide, jpeg, writtenDate, gridThumb, displayImg)
+                return (recipe, finalSource, gateDecision, diagGuide, jpeg, writtenDate, gridThumb, displayImg)
             }
-            guard let (recipe, finalSource, diagGuide, jpeg, writtenDate, prepared, displayImg) = result else {
+            guard let (recipe, finalSource, gateDecision, diagGuide, jpeg, writtenDate, prepared, displayImg) = result else {
                 if fm.fileExists(atPath: dst.path) || fm.fileExists(atPath: fallbackURL.path) {
                     message = "The original was saved, but its thumbnail couldn't be rendered."
                 }
@@ -461,7 +548,11 @@ final class Library: ObservableObject {
             guard fm.fileExists(atPath: finalSource.path) else { return provisional }
             guard writeRecipe(recipe, id) else { return provisional }
             if let diagnostic = shot.diagnostic, let diagGuide {
-                Diagnostics.save(diagnostic, source: finalSource, libraryID: id, recipe: recipe, guide: diagGuide, thumbnail: jpeg)
+                Diagnostics.save(
+                    diagnostic, source: finalSource, companionURL: companionWriteURL,
+                    gateDecision: gateDecision, captureSnapshot: captureSnapshot,
+                    libraryID: id, recipe: recipe, guide: diagGuide, thumbnail: jpeg
+                )
             }
             if let writtenDate {
                 commitThumbnail(at: thumbDst, date: writtenDate, for: id, prepared: prepared, displayImage: displayImg)
@@ -716,10 +807,20 @@ final class Library: ObservableObject {
             videoIDs.remove(id)
             try? fm.removeItem(at: currentThumb(id))
             try? fm.removeItem(at: exportCacheURL(id))
+            try? fm.removeItem(at: exportHEIFCacheURL(id))
+            try? fm.removeItem(at: dir.appending(path: "\(id).companion.heic"))
+            try? fm.removeItem(at: dir.appending(path: "\(id).companion.jpg"))
             try? fm.removeItem(at: DepthEngine.sidecarURL(for: original))
             for version in Self.legacyThumbVersions where version != Look.version {
                 try? fm.removeItem(at: dir.appending(path: "\(id).v\(version).jpg"))
                 try? fm.removeItem(at: dir.appending(path: "\(id).export.v\(version).jpg"))
+            }
+            try? fm.removeItem(at: dir.appending(path: "\(id).v\(Look.version).jpg"))
+            try? fm.removeItem(at: dir.appending(path: "\(id).export.v\(Look.version).jpg"))
+            for eng in ["c2", "a42", "a4", "a0", "v5", "v5final"] {
+                try? fm.removeItem(at: dir.appending(path: "\(id).v\(Look.version)-\(eng).jpg"))
+                try? fm.removeItem(at: dir.appending(path: "\(id).export.v\(Look.version)-\(eng).jpg"))
+                try? fm.removeItem(at: dir.appending(path: "\(id).export.v\(Look.version)-\(eng).heic"))
             }
             try? fm.removeItem(at: dir.appending(path: "\(id).export.jpg"))
             try? fm.removeItem(at: Look.shutterURL(for: original))
@@ -741,6 +842,7 @@ final class Library: ObservableObject {
     private func reloadAsync() {
         let directory = self.dir
         let currentVersion = Look.version
+        let currentTag = Look.cacheVersionTag
         Self.ioQueue.async { [weak self] in
             let fm = FileManager.default
             guard let urls = try? fm.contentsOfDirectory(
@@ -762,20 +864,36 @@ final class Library: ObservableObject {
                 let mtime = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 mtimes[name] = mtime
                 let ext = u.pathExtension
+                if name.contains(".companion.") || name.contains(".export.") {
+                    continue
+                }
                 if ext == "dng" || ext == "raw" || ext == "heic" {
                     originals.append((u.deletingPathExtension().lastPathComponent, false))
                 } else if ext == "mov" {
                     originals.append((u.deletingPathExtension().lastPathComponent, true))
-                } else if ext == "jpg", !name.hasSuffix(".poster.jpg"), !name.contains(".export.") {
+                } else if ext == "jpg", !name.hasSuffix(".poster.jpg") {
                     let stem = String(name.dropLast(4)) // strip ".jpg"
                     let shotID: String
                     let score: Int
-                    if let dotV = stem.range(of: ".v", options: .backwards),
-                       let ver = Int(stem[dotV.upperBound...]) {
-                        shotID = String(stem[..<dotV.lowerBound])
-                        if ver == currentVersion { score = Int.max }
-                        else if ver > 0 { score = ver }
-                        else { score = -1 } // .v0.jpg backup
+                    if stem.hasSuffix(".\(currentTag)") {
+                        shotID = String(stem.dropLast(currentTag.count + 1))
+                        score = Int.max
+                    } else if let dotV = stem.range(of: ".v", options: .backwards) {
+                        let suffix = stem[dotV.upperBound...]
+                        let digits = suffix.prefix(while: \.isNumber)
+                        if let ver = Int(digits) {
+                            shotID = String(stem[..<dotV.lowerBound])
+                            if ver == currentVersion && suffix == digits && currentTag == "v\(currentVersion)" {
+                                score = Int.max
+                            } else if ver > 0 {
+                                score = ver
+                            } else {
+                                score = -1 // .v0.jpg backup
+                            }
+                        } else {
+                            shotID = stem
+                            score = 0
+                        }
                     } else if stem.hasSuffix(".photographic-r3") {
                         shotID = String(stem.dropLast(".photographic-r3".count))
                         score = -2
@@ -878,8 +996,9 @@ final class Library: ObservableObject {
         let thumbDst = currentThumb(id)
         // Fast native 1600px (1:1 3x Retina) decode + atomic disk write off-main (serves BOTH 380px grid & 0ms razor-sharp PhotoView!).
         let result: (Date, UIImage?, UIImage?)? = await Self.develop(priority: .low) {
-            guard let base = Look.base(src, recipe, maxSide: 1600),
-                  let graded = Look.apply(recipe, to: base),
+            guard let base = Look.base(src, recipe, maxSide: 1600) else { return nil }
+            let mask = Look.resolveSubjectMask(for: src, linearBase: base, recipe: recipe)
+            guard let graded = Look.apply(recipe, to: base, subjectMask: mask),
                   let data = Look.jpeg(graded, quality: 0.90, renderer: Self.thumbnailContext),
                   let date = Self.writeThumbnailOffMain(data, to: thumbDst) else { return nil }
             let gridThumb = Thumb.decodeData(data, maxPixelSize: 380)

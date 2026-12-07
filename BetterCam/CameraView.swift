@@ -18,6 +18,8 @@ struct CameraView: View {
     @StateObject private var camera = Camera()
     @StateObject private var library = Library()
     @StateObject private var orientation = OrientationMonitor()
+    @ObservedObject private var diagStatus = DiagnosticsStatus.shared
+    @ObservedObject private var v5Status = PhotoEngineV5Status.shared
     @AppStorage("lastLens") private var lastLens = ""
     @AppStorage("cameraFilter") private var filterID = Filter.all[0].id
     @State private var showGallery = false
@@ -38,7 +40,10 @@ struct CameraView: View {
     private let selectHaptic = UISelectionFeedbackGenerator()
     private let heavyHaptic = UIImpactFeedbackGenerator(style: .heavy)
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
-    private static let landmarks: [Double] = [12, 18, 24, 28, 35, 48, 70, 85, 100, 135, 200]
+    private let tickHaptic = UIImpactFeedbackGenerator(style: .rigid)
+    // Optical-quality prime landmarks: removes the 16-23mm UW digital crop trap and 70/85mm 3.5x Main-crop dead zone.
+    private static let landmarks: [Double] = [13, 24, 28, 35, 48, 100, 200]
+    private static let hapticMarks: [Double] = [13, 24, 28, 35, 48, 100, 200]
 
     var body: some View {
         let uiAngle = orientation.current.uiAngle
@@ -375,8 +380,15 @@ struct CameraView: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
+                        Text(camera.activeLensTag)
+                            .foregroundStyle((camera.activeLensTag == "UW" || camera.isDigitalCropZone) ? StudioTheme.amber : StudioTheme.muted)
                         Text("\(Int(camera.focalMM.rounded()))MM")
                             .foregroundStyle(StudioTheme.ivory)
+                        if camera.isDigitalCropZone && !camera.isFrontActive {
+                            Text("CROP")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(StudioTheme.amber)
+                        }
                         Text("·")
                             .foregroundStyle(StudioTheme.muted.opacity(0.7))
                         if camera.sportMode {
@@ -385,6 +397,32 @@ struct CameraView: View {
                         } else {
                             Text(camera.format.uppercased())
                                 .foregroundStyle(StudioTheme.muted)
+                        }
+                        if PhotoEngineV5.isActive {
+                            Text("·")
+                                .foregroundStyle(StudioTheme.muted.opacity(0.7))
+                            Text(PhotoEngineV5.hudBadge)
+                                .foregroundStyle(StudioTheme.amber)
+                        } else if PhotoEngineV4.isActive {
+                            Text("·")
+                                .foregroundStyle(StudioTheme.muted.opacity(0.7))
+                            Text(PhotoEngineV4.hudBadge)
+                                .foregroundStyle(StudioTheme.amber)
+                        }
+                        if PhotoEngineV5.isActive, let err = v5Status.lastError {
+                            Text("·")
+                                .foregroundStyle(StudioTheme.muted.opacity(0.7))
+                            Text("V5 ERR")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(StudioTheme.recordRed)
+                                .accessibilityLabel(err)
+                        }
+                        if Diagnostics.enabled && diagStatus.pendingCount > 0 {
+                            Text("·")
+                                .foregroundStyle(StudioTheme.muted.opacity(0.7))
+                            Text("SAVING")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(StudioTheme.amber)
                         }
                     }
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -452,50 +490,70 @@ struct CameraView: View {
         .animation(.easeOut(duration: 0.2), value: camera.isRecording)
     }
 
-    // MARK: - Mathematically Evenly Spaced Studio Look Strip
+    // MARK: - Smooth Tactile 6-Filter Cinema Studio Strip
 
     private func studioLookStrip() -> some View {
         let items = Filter.all
-        return HStack(spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { idx, f in
-                let active = f.id == filterID
-                Button {
-                    guard !active else { return }
-                    selectHaptic.selectionChanged()
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                        filterID = f.id
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(items) { f in
+                        let active = f.id == filterID
+                        Button {
+                            guard !active else { return }
+                            selectHaptic.selectionChanged()
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                                filterID = f.id
+                            }
+                        } label: {
+                            Text(f.name.uppercased())
+                                .font(.system(size: 10.5, weight: active ? .bold : .medium, design: .rounded))
+                                .tracking(1.15)
+                                .foregroundStyle(active ? StudioTheme.amber : StudioTheme.muted.opacity(0.78))
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule()
+                                        .fill(active ? StudioTheme.amber.opacity(0.14) : .clear)
+                                        .overlay(
+                                            Capsule()
+                                                .stroke(active ? StudioTheme.amber.opacity(0.32) : .clear, lineWidth: 0.6)
+                                        )
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .id(f.id)
                     }
-                } label: {
-                    Text(f.name.uppercased())
-                        .font(.system(size: 9.8, weight: active ? .bold : .medium, design: .rounded))
-                        .tracking(0.45)
-                        .foregroundStyle(active ? StudioTheme.amber : StudioTheme.muted.opacity(0.75))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.vertical, 6)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-
-                if idx < items.count - 1 {
-                    Spacer(minLength: 4)
+                .padding(.horizontal, 16)
+            }
+            .onChange(of: filterID) { _, newID in
+                withAnimation(.easeOut(duration: 0.22)) {
+                    proxy.scrollTo(newID, anchor: .center)
                 }
             }
+            .onAppear {
+                proxy.scrollTo(filterID, anchor: .center)
+            }
         }
-        .padding(.horizontal, 16)
     }
 
     // MARK: - Helpers
 
     private func updateFocal(_ rawMM: Double) {
         let clamped = min(max(rawMM, camera.minFocalMM), camera.maxFocalMM)
-        // Smooth, non-sticky continuous focal tracking: subtle haptic tick when passing a landmark
-        // without magnetically freezing or lurching the lens barrel!
-        if let mark = Self.landmarks.first(where: { abs(clamped - $0) < 0.45 }) {
+        // Purely continuous, zero-snap focal tracking: crisp subtle micro-tick only when gliding across
+        // key optical focal lengths (13/24/28/35/48/100/200mm), with zero magnetic sticking!
+        if let mark = Self.hapticMarks.first(where: { abs(clamped - $0) < 0.35 }) {
             let rounded = Int(mark.rounded())
             if rounded != lastDetentMM {
-                selectHaptic.selectionChanged()
+                tickHaptic.impactOccurred(intensity: 0.32)
                 lastDetentMM = rounded
             }
+        } else if abs(clamped - Double(lastDetentMM)) > 1.2 {
+            lastDetentMM = -1
         }
         camera.setFocal(clamped)
     }
@@ -516,7 +574,7 @@ struct CameraView: View {
     }
 }
 
-// MARK: - Hasselblad Lens-Barrel Ruler (Interactive Tap-to-Preset + Drag-to-Glide)
+// MARK: - Hasselblad Inertial Continuous Lens-Barrel Ruler (Native 120Hz UIScrollView Physics)
 
 private struct HasselbladBarrelRuler: View {
     let focalMM: Double
@@ -529,163 +587,343 @@ private struct HasselbladBarrelRuler: View {
     let onDialFocal: (Double) -> Void
     let onDialEnd: () -> Void
 
-    @State private var dragStartFocal: Double?
-    private let pxPerOctave: CGFloat = 185
-
     var body: some View {
         let activeMM = Int(focalMM.rounded())
-        let isPreset = landmarks.contains { abs($0 - focalMM) < 0.9 }
-        let labelY: CGFloat = isLandscape ? 37.5 : 39.5
+        ZStack(alignment: .top) {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(StudioTheme.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(StudioTheme.hairline, lineWidth: 0.7)
+                )
 
-        GeometryReader { geo in
-            let w = geo.size.width
-            let cx = w / 2
-            let logCur = log2(min(max(focalMM, minFocalMM), maxFocalMM))
-
-            ZStack(alignment: .top) {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(StudioTheme.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(StudioTheme.hairline, lineWidth: 0.7)
-                    )
-
-                Canvas { ctx, size in
-                    let midX = size.width / 2
-                    let logMin = log2(max(minFocalMM, 10))
-                    let logMax = log2(max(maxFocalMM, 50))
-                    let tickTop: CGFloat = isLandscape ? 9.5 : 11.5
-                    let majorH: CGFloat = isLandscape ? 8.0 : 10.5
-                    let minorH: CGFloat = isLandscape ? 4.5 : 5.5
-                    let ticks = 56
-                    for i in 0...ticks {
-                        let frac = Double(i) / Double(ticks)
-                        let lv = logMin + frac * (logMax - logMin)
-                        let dx = CGFloat(lv - logCur) * pxPerOctave
-                        let tx = midX + dx
-                        guard tx > 12 && tx < size.width - 12 else { continue }
-                        let fade = max(0.0, 1.0 - abs(dx) / (size.width * 0.48))
-                        let isMajor = i % 4 == 0
-                        let th: CGFloat = isMajor ? majorH : minorH
-                        var p = Path()
-                        p.move(to: CGPoint(x: tx, y: tickTop))
-                        p.addLine(to: CGPoint(x: tx, y: tickTop + th))
-                        ctx.stroke(p, with: .color(StudioTheme.ivory.opacity(fade * (isMajor ? 0.62 : 0.25))), lineWidth: 1)
-                    }
-
-                    let triTop: CGFloat = isLandscape ? 2.5 : 3.0
-                    let triTip: CGFloat = isLandscape ? 7.5 : 8.5
-                    let needleBot: CGFloat = isLandscape ? 19.0 : 23.5
-
-                    var tri = Path()
-                    tri.move(to: CGPoint(x: midX - 4, y: triTop))
-                    tri.addLine(to: CGPoint(x: midX + 4, y: triTop))
-                    tri.addLine(to: CGPoint(x: midX, y: triTip))
-                    tri.closeSubpath()
-                    ctx.fill(tri, with: .color(StudioTheme.amber))
-
-                    var needle = Path()
-                    needle.move(to: CGPoint(x: midX, y: triTip))
-                    needle.addLine(to: CGPoint(x: midX, y: needleBot))
-                    ctx.stroke(needle, with: .color(StudioTheme.amber), lineWidth: 1.8)
-                }
-                .allowsHitTesting(false)
-
-                ZStack {
-                    ForEach(landmarks, id: \.self) { mark in
-                        let dx = CGFloat(log2(mark) - logCur) * pxPerOctave
-                        let lx = cx + dx
-                        if lx > 24 && lx < w - 24 {
-                            let isCur = abs(mark - focalMM) < 0.9
-                            let tooCloseToCustomPill = !isPreset && abs(dx) < (isLandscape ? 26 : 34)
-                            let fade = max(0.28, 1.0 - abs(dx) / (w * 0.48))
-                            if !tooCloseToCustomPill {
-                                Button {
-                                    onSelectPreset(mark)
-                                } label: {
-                                    Group {
-                                        if isCur && isLandscape {
-                                            VStack(spacing: -2) {
-                                                Text("\(Int(mark))")
-                                                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                                                    .monospacedDigit()
-                                                Text("mm")
-                                                    .font(.system(size: 7.5, weight: .semibold, design: .rounded))
-                                                    .opacity(0.85)
-                                            }
-                                            .foregroundStyle(StudioTheme.amber)
-                                        } else {
-                                            Text(isCur ? "\(Int(mark))mm" : "\(Int(mark))")
-                                                .font(.system(size: isCur ? 11.5 : 10.5, weight: isCur ? .bold : .medium, design: .rounded))
-                                                .monospacedDigit()
-                                                .foregroundStyle(isCur ? StudioTheme.amber : StudioTheme.ivory.opacity(fade * 0.78))
-                                        }
-                                    }
-                                    .fixedSize()
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3)
-                                    .rotationEffect(uiAngle)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .position(x: lx, y: labelY)
-                            }
-                        }
-                    }
-
-                    if !isPreset {
-                        Group {
-                            if isLandscape {
-                                VStack(spacing: -2) {
-                                    Text("\(activeMM)")
-                                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                                        .monospacedDigit()
-                                    Text("mm")
-                                        .font(.system(size: 7, weight: .semibold, design: .rounded))
-                                        .opacity(0.85)
-                                }
-                                .foregroundStyle(Color.black)
-                                .fixedSize()
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2.5)
-                                .background(StudioTheme.amber, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .rotationEffect(uiAngle)
-                            } else {
-                                Text("\(activeMM)mm")
-                                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                                    .monospacedDigit()
-                                    .foregroundStyle(Color.black)
-                                    .fixedSize()
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 3)
-                                    .background(StudioTheme.amber, in: Capsule())
-                                    .rotationEffect(uiAngle)
-                            }
-                        }
-                        .position(x: cx, y: labelY)
-                        .allowsHitTesting(false)
-                    }
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .contentShape(Rectangle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 6)
-                    .onChanged { g in
-                        if dragStartFocal == nil { dragStartFocal = focalMM }
-                        if let start = dragStartFocal {
-                            let deltaOctaves = Double(-g.translation.width) / Double(pxPerOctave)
-                            let target = exp2(log2(start) + deltaOctaves)
-                            onDialFocal(target)
-                        }
-                    }
-                    .onEnded { _ in
-                        dragStartFocal = nil
-                        onDialEnd()
-                    }
+            // Native 120Hz inertial UIScrollView lens barrel (zero snap, zero 6px drag deadzone, true momentum!)
+            InertialBarrelScrollView(
+                focalMM: focalMM,
+                minFocalMM: minFocalMM,
+                maxFocalMM: maxFocalMM,
+                landmarks: landmarks,
+                isLandscape: isLandscape,
+                onDialFocal: onDialFocal,
+                onDialEnd: onDialEnd
             )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            // Fixed machined amber center indicator + non-popping readout pill (never jumps or hides labels!)
+            VStack(spacing: 0) {
+                Text("\(activeMM)mm")
+                    .font(.system(size: isLandscape ? 9.5 : 10.5, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(StudioTheme.amber)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 1.5)
+                    .background(StudioTheme.surface.opacity(0.92), in: Capsule())
+                    .rotationEffect(uiAngle)
+                    .padding(.top, 2)
+
+                Rectangle()
+                    .fill(StudioTheme.amber)
+                    .frame(width: 1.6, height: 14)
+                    .padding(.top, 1)
+            }
+            .allowsHitTesting(false)
         }
-        .frame(height: 56)
+        .frame(height: 58)
+    }
+}
+
+/// Native `UIScrollView` lens-barrel controller delivering buttery ProMotion momentum, zero-deadzone
+/// drag tracking, smooth animated tap-to-landmark scrolling, and edge-faded machined ruler ticks.
+private struct InertialBarrelScrollView: UIViewRepresentable {
+    let focalMM: Double
+    let minFocalMM: Double
+    let maxFocalMM: Double
+    let landmarks: [Double]
+    let isLandscape: Bool
+    let onDialFocal: (Double) -> Void
+    let onDialEnd: () -> Void
+
+    static let pxPerOctave: CGFloat = 205
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> BarrelHostView {
+        let host = BarrelHostView()
+        host.scrollView.delegate = context.coordinator
+        host.onTapOffset = { [weak coord = context.coordinator] targetX in
+            coord?.scrollSmoothly(toOffsetX: targetX)
+        }
+        host.configure(minMM: minFocalMM, maxMM: maxFocalMM, landmarks: landmarks, isLandscape: isLandscape)
+        context.coordinator.host = host
+        context.coordinator.syncFromExternal(focalMM: focalMM, force: true)
+        return host
+    }
+
+    func updateUIView(_ host: BarrelHostView, context: Context) {
+        context.coordinator.parent = self
+        host.configure(minMM: minFocalMM, maxMM: maxFocalMM, landmarks: landmarks, isLandscape: isLandscape)
+        context.coordinator.syncFromExternal(focalMM: focalMM, force: false)
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        var parent: InertialBarrelScrollView
+        weak var host: BarrelHostView?
+        private var isProgrammaticSync = false
+        private var isUserInteracting = false
+        private var lastReportedMM: Double = -1
+
+        init(_ parent: InertialBarrelScrollView) {
+            self.parent = parent
+        }
+
+        func syncFromExternal(focalMM: Double, force: Bool) {
+            guard let host else { return }
+            guard force || (!isUserInteracting && !host.scrollView.isDragging && !host.scrollView.isDecelerating) else { return }
+            if host.bounds.width <= 0 {
+                host.pendingInitialFocalMM = focalMM
+                lastReportedMM = focalMM
+                return
+            }
+            let targetX = host.offsetX(forFocalMM: focalMM)
+            if !force && abs(host.scrollView.contentOffset.x - targetX) < 0.75 { return }
+            isProgrammaticSync = true
+            host.scrollView.setContentOffset(CGPoint(x: targetX, y: 0), animated: false)
+            isProgrammaticSync = false
+            lastReportedMM = focalMM
+        }
+
+        func scrollSmoothly(toOffsetX targetX: CGFloat) {
+            guard let host else { return }
+            let clampedX = min(max(targetX, 0), host.maxScrollOffsetX)
+            isUserInteracting = true
+            host.scrollView.setContentOffset(CGPoint(x: clampedX, y: 0), animated: true)
+        }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            isUserInteracting = true
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard !isProgrammaticSync, let host, !host.isUpdatingLayout else { return }
+            let mm = host.focalMM(forOffsetX: scrollView.contentOffset.x)
+            if abs(mm - lastReportedMM) >= 0.015 {
+                lastReportedMM = mm
+                parent.onDialFocal(mm)
+            }
+        }
+
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate {
+                isUserInteracting = false
+                parent.onDialEnd()
+            }
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            isUserInteracting = false
+            parent.onDialEnd()
+        }
+
+        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+            isUserInteracting = false
+            parent.onDialEnd()
+        }
+    }
+}
+
+private final class BarrelHostView: UIView {
+    let scrollView = UIScrollView()
+    private let trackView = BarrelTrackView()
+    private let maskLayer = CAGradientLayer()
+    var onTapOffset: ((CGFloat) -> Void)?
+    var pendingInitialFocalMM: Double?
+    private(set) var isUpdatingLayout = false
+
+    private var minMM: Double = 15.0
+    private var maxMM: Double = 200.0
+    private var landmarks: [Double] = []
+    private var isLandscape = false
+    private var lastWidth: CGFloat = 0
+
+    var logMin: Double { log2(max(minMM, 10.0)) }
+    var logMax: Double { log2(max(maxMM, 50.0)) }
+    var trackSpanWidth: CGFloat { CGFloat(logMax - logMin) * InertialBarrelScrollView.pxPerOctave }
+    var maxScrollOffsetX: CGFloat { max(0, trackSpanWidth) }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.bounces = true
+        scrollView.alwaysBounceHorizontal = true
+        scrollView.decelerationRate = .normal
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.backgroundColor = .clear
+        addSubview(scrollView)
+
+        trackView.backgroundColor = .clear
+        scrollView.addSubview(trackView)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        scrollView.addGestureRecognizer(tap)
+
+        // Soft machined edge vignette fade on left & right edges
+        maskLayer.colors = [
+            UIColor.clear.cgColor,
+            UIColor.white.cgColor,
+            UIColor.white.cgColor,
+            UIColor.clear.cgColor,
+        ]
+        maskLayer.locations = [0.0, 0.14, 0.86, 1.0]
+        maskLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        maskLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        layer.mask = maskLayer
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(minMM: Double, maxMM: Double, landmarks: [Double], isLandscape: Bool) {
+        let changed = abs(self.minMM - minMM) > 0.01
+            || abs(self.maxMM - maxMM) > 0.01
+            || self.landmarks != landmarks
+            || self.isLandscape != isLandscape
+        guard changed else { return }
+        self.minMM = minMM
+        self.maxMM = maxMM
+        self.landmarks = landmarks
+        self.isLandscape = isLandscape
+        updateLayout(preserveFocal: true)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        maskLayer.frame = bounds
+        scrollView.frame = bounds
+        if abs(bounds.width - lastWidth) > 0.5 {
+            lastWidth = bounds.width
+            updateLayout(preserveFocal: true)
+        }
+    }
+
+    private func updateLayout(preserveFocal: Bool) {
+        guard bounds.width > 0 else { return }
+        let savedMM: Double?
+        if let pending = pendingInitialFocalMM {
+            savedMM = pending
+            pendingInitialFocalMM = nil
+        } else if preserveFocal && scrollView.contentSize.width > 0 {
+            savedMM = focalMM(forOffsetX: scrollView.contentOffset.x)
+        } else {
+            savedMM = nil
+        }
+        let halfW = bounds.width * 0.5
+        let totalW = trackSpanWidth + bounds.width
+        scrollView.contentSize = CGSize(width: totalW, height: bounds.height)
+        trackView.frame = CGRect(x: 0, y: 0, width: totalW, height: bounds.height)
+        trackView.configure(
+            startX: halfW,
+            pxPerOctave: InertialBarrelScrollView.pxPerOctave,
+            minMM: minMM,
+            maxMM: maxMM,
+            landmarks: landmarks,
+            isLandscape: isLandscape
+        )
+        if let savedMM {
+            isUpdatingLayout = true
+            scrollView.contentOffset = CGPoint(x: offsetX(forFocalMM: savedMM), y: 0)
+            isUpdatingLayout = false
+        }
+    }
+
+    func offsetX(forFocalMM mm: Double) -> CGFloat {
+        let clamped = min(max(mm, minMM), maxMM)
+        let x = CGFloat(log2(clamped) - logMin) * InertialBarrelScrollView.pxPerOctave
+        return min(max(x, 0), maxScrollOffsetX)
+    }
+
+    func focalMM(forOffsetX x: CGFloat) -> Double {
+        let clampedX = min(max(x, 0), maxScrollOffsetX)
+        let lv = logMin + Double(clampedX / InertialBarrelScrollView.pxPerOctave)
+        return min(max(exp2(lv), minMM), maxMM)
+    }
+
+    @objc private func handleTap(_ g: UITapGestureRecognizer) {
+        let pt = g.location(in: trackView)
+        let halfW = bounds.width * 0.5
+        let tappedOffset = pt.x - halfW
+        let tappedMM = focalMM(forOffsetX: tappedOffset)
+        // If user tapped near a landmark label, smoothly glide right onto that landmark; otherwise glide to tapped point.
+        if let nearest = landmarks.min(by: { abs(log2($0) - log2(tappedMM)) < abs(log2($1) - log2(tappedMM)) }),
+           abs(offsetX(forFocalMM: nearest) - tappedOffset) < 26 {
+            onTapOffset?(offsetX(forFocalMM: nearest))
+        } else {
+            onTapOffset?(tappedOffset)
+        }
+    }
+}
+
+private final class BarrelTrackView: UIView {
+    private var startX: CGFloat = 0
+    private var pxPerOctave: CGFloat = 205
+    private var minMM: Double = 13
+    private var maxMM: Double = 200
+    private var landmarks: [Double] = []
+    private var isLandscape = false
+
+    func configure(startX: CGFloat, pxPerOctave: CGFloat, minMM: Double, maxMM: Double, landmarks: [Double], isLandscape: Bool) {
+        self.startX = startX
+        self.pxPerOctave = pxPerOctave
+        self.minMM = minMM
+        self.maxMM = maxMM
+        self.landmarks = landmarks
+        self.isLandscape = isLandscape
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext(), bounds.width > 0 else { return }
+        let logMin = log2(max(minMM, 10.0))
+        let logMax = log2(max(maxMM, 50.0))
+        let span = max(logMax - logMin, 0.01)
+
+        // Draw crisp logarithmic machined tick marks (16 ticks per octave = ultra-smooth visual cadence)
+        let totalTicks = max(24, Int((span * 16.0).rounded()))
+        let tickTop: CGFloat = 19.0
+        for i in 0...totalTicks {
+            let lv = logMin + (Double(i) / Double(totalTicks)) * span
+            let x = startX + CGFloat(lv - logMin) * pxPerOctave
+            guard x >= rect.minX - 2 && x <= rect.maxX + 2 else { continue }
+            let isMajor = (i % 4 == 0)
+            let h: CGFloat = isMajor ? 10.0 : 5.5
+            ctx.setStrokeColor(UIColor(red: 0.961, green: 0.953, blue: 0.933, alpha: isMajor ? 0.52 : 0.22).cgColor)
+            ctx.setLineWidth(isMajor ? 1.1 : 0.9)
+            ctx.move(to: CGPoint(x: x, y: tickTop))
+            ctx.addLine(to: CGPoint(x: x, y: tickTop + h))
+            ctx.strokePath()
+        }
+
+        // Draw optical landmark dots & labels along bottom rail (optical natives 13/24/48/100 slightly brighter)
+        let nativeSet: Set<Int> = [13, 14, 24, 48, 100, 200]
+        let labelY: CGFloat = 35.0
+        for mark in landmarks {
+            let x = startX + CGFloat(log2(mark) - logMin) * pxPerOctave
+            guard x >= rect.minX - 24 && x <= rect.maxX + 24 else { continue }
+            let isNative = nativeSet.contains(Int(mark.rounded()))
+            let str = "\(Int(mark.rounded()))" as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: isNative ? 10.5 : 9.8, weight: isNative ? .semibold : .regular),
+                .foregroundColor: UIColor(
+                    red: isNative ? 0.961 : 0.78,
+                    green: isNative ? 0.953 : 0.77,
+                    blue: isNative ? 0.933 : 0.74,
+                    alpha: isNative ? 0.88 : 0.56
+                ),
+            ]
+            let sz = str.size(withAttributes: attrs)
+            str.draw(at: CGPoint(x: x - sz.width * 0.5, y: labelY), withAttributes: attrs)
+        }
     }
 }
 

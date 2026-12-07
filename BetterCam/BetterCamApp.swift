@@ -3,7 +3,11 @@ import SwiftUI
 @main
 struct BetterCamApp: App {
     init() {
-        V2.warm()
+        if PhotoEngineV5.isActive {
+            PhotoEngineV5.warm()
+        } else {
+            V2.warm()
+        }
     }
 
     var body: some Scene {

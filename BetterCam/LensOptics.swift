@@ -3,30 +3,9 @@ import Foundation
 import Metal
 import os
 
-/// BetterCam V2 Stage 2.5 — Hasselblad/Leica/Fujifilm Optical Acutance & Parametric Depth Field Engine
-/// Runs strictly in Extended Linear sRGB (RGBA16Float, preserving +4..+15 EV HDR highlights)
-/// BEFORE the 31-band Kodak 5219 -> 2383 65^3 print LUT, using native Metal compute shaders:
-///
-///   1. Always-On Pure Optical Acutance Field (`applyOpticalField`, <4ms GPU, ZERO CoreML, ZERO focus-miss risk):
-///        - Zero-Halo Deringed Optical PSF Deconvolution (Fujifilm LMO / Leica Maestro physics): restores true
-///          micro-edge slope in scene-linear log-luminance, STRICTLY clamped to the local 3x3 [min, max] envelope
-///          so smartphone white/black edge halos are mathematically impossible!
-///        - Scale-Invariant Edge-Aware Bilateral Mid-Band Micro-Contrast ("Leica/Hasselblad 3D Pop"): lifts tactile
-///          mid-frequency relief (brick, stone, skin contours, fabric, foliage) while rejecting >0.6 EV boundaries
-///          and gating out flat sky/shadow sensor noise.
-///        - Zero synthetic blur, zero corner degradation, zero milky highlight haze!
-///
-///   2. Opt-In Darkroom Depth Refocus (`apply(to:depth:params:)`, triggered ONLY when user selects an f-stop in Focus tab):
-///        - Default at capture is `OFF (0.0)` so zoomed candids, street scenes & mirror selfies NEVER get accidentally blurred!
-///        - Full-res Joint Bilateral depth refinement + physical thin-lens signed CoC (capped <= 50mm equiv, ±22% cohesive shelf)
-///        - Hybrid Parametric Optical Renderer:
-///            * `R <= 26 px` (95% of realistic f/2.0–f/5.6 photography): 49-tap Golden-Angle Occlusion-Aware Metal Gather
-///              implementing genuine off-axis Cat's-Eye mechanical vignetting, asymmetric FG/BG spherical aberration, and subtle LoCA!
-///            * `R > 26 px` (extreme close-up bokeh): Occlusion-Aware Layered 5-Component Circular-Separable Convolution!
+/// Depth-dependent thin-lens defocus in linear light, before the V2 print transform.
 enum LensOptics {
-    /// Default capture aperture is `0.0` (OFF — Always-On Pure $10k Optical Glass Field Only, zero accidental subject blur!).
     static let defaultAperture: Double = 0.0
-    /// Aperture stops exposed in the darkroom Focus tool (`0` = Pure Glass Field Only / Off).
     static let apertureStops: [Double] = [0.0, 2.0, 2.8, 4.0, 5.6]
 
     struct Params {
@@ -36,25 +15,10 @@ enum LensOptics {
         let focalActualMM: Double
         /// Actual physical iPhone lens aperture f-number (e.g. 1.78).
         let fNumberNative: Double
-        /// Target medium-format aperture (`<= 0` uses Pure Optical Glass Field only).
+        /// Simulated aperture. Zero disables synthetic defocus.
         let aperture: Double
         /// Normalized top-left focus point `[x, y]` in `[0, 1]^2`.
         let focusPoint: [Double]
-        /// Digital crop factor applied on the physical lens (`1.0` = native optical, `> 1.35` = zoomed crop).
-        let crop: Double
-        /// True when source is Apple ProRAW (activates subtle Nyquist anti-crunch; false for pure Bayer RAW).
-        let isProRAW: Bool
-
-        init(focal35mm: Double, focalActualMM: Double, fNumberNative: Double, aperture: Double,
-             focusPoint: [Double], crop: Double = 1.0, isProRAW: Bool = false) {
-            self.focal35mm = focal35mm
-            self.focalActualMM = focalActualMM
-            self.fNumberNative = fNumberNative
-            self.aperture = aperture
-            self.focusPoint = focusPoint
-            self.crop = crop
-            self.isProRAW = isProRAW
-        }
     }
 
     // Metal GPU C-ABI structs matching embedded Metal shaders verbatim
@@ -101,15 +65,6 @@ enum LensOptics {
         var resetAccum: Int32
     }
 
-    private struct FieldParams {
-        var width: UInt32
-        var height: UInt32
-        var deconvStrength: Float
-        var microStrength: Float
-        var noiseFloor: Float
-        var overshootAllow: Float
-    }
-
     private struct CSC5Component {
         let a: Float
         let b: Float
@@ -137,7 +92,6 @@ enum LensOptics {
         let ciContext: CIContext
         let psoLogLuma: MTLComputePipelineState
         let psoRefineCoC: MTLComputePipelineState
-        let psoPureOpticalField: MTLComputePipelineState
         let psoParametricGather: MTLComputePipelineState
         let psoExtractLayer: MTLComputePipelineState
         let psoCSC5H: MTLComputePipelineState
@@ -172,7 +126,6 @@ enum LensOptics {
             }
             guard let p1 = makePSO("lbfExtractLogLuma"),
                   let p2 = makePSO("lbfRefineDepthAndCoC"),
-                  let p5 = makePSO("lbfApplyPureOpticalField"),
                   let p6 = makePSO("lbfParametricGather"),
                   let p7 = makePSO("lbfExtractLayer"),
                   let p8 = makePSO("lbfCSC5Horiz"),
@@ -190,7 +143,6 @@ enum LensOptics {
             ])
             self.psoLogLuma = p1
             self.psoRefineCoC = p2
-            self.psoPureOpticalField = p5
             self.psoParametricGather = p6
             self.psoExtractLayer = p7
             self.psoCSC5H = p8
@@ -202,72 +154,11 @@ enum LensOptics {
 
     private static let metalState: MetalState? = MetalState()
 
-    /// Always-on Stage 2.5 Pure Optical Acutance Field (<4ms GPU, ZERO CoreML, ZERO focus-miss risk, ZERO edge halos).
-    /// Runs strictly in Extended Linear sRGB BEFORE `V2.render` without holding any global serial lock!
-    static func applyOpticalField(to image: CIImage, focal35mm: Double = 35.0, crop: Double = 1.0, isProRAW: Bool = false) -> CIImage {
-        guard let mtl = metalState else { return image }
-        let ext = image.extent.integral
-        let w = Int(ext.width), h = Int(ext.height)
-        guard w >= 32, h >= 32 else { return image }
-
-        return autoreleasepool {
-            let workingSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-            guard let srcTex = makeTexture(mtl.device, w: w, h: h, format: .rgba16Float,
-                                           usage: [.shaderRead, .shaderWrite, .renderTarget]),
-                  let logLumaTex = makeTexture(mtl.device, w: w, h: h, format: .r32Float,
-                                               usage: [.shaderRead, .shaderWrite]),
-                  let outTex = makeTexture(mtl.device, w: w, h: h, format: .rgba16Float,
-                                           usage: [.shaderRead, .shaderWrite]) else { return image }
-
-            let originImg = image.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
-            guard let cbRender = mtl.queue.makeCommandBuffer() else { return image }
-            mtl.ciContext.render(originImg, to: srcTex, commandBuffer: cbRender,
-                                 bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: workingSpace)
-            cbRender.commit()
-            cbRender.waitUntilCompleted()
-
-            guard let cb = mtl.queue.makeCommandBuffer() else { return image }
-            dispatch(cb, mtl.psoLogLuma, w: w, h: h) { enc in
-                enc.setTexture(srcTex, index: 0)
-                enc.setTexture(logLumaTex, index: 1)
-            }
-
-            // Hasselblad/Leica/Fujifilm Deringed Optical PSF Deconvolution + Edge-Aware Bilateral 3D Micro-Contrast:
-            //   - ProRAW carries DNG NoiseReductionApplied=0.95 baked in, so calibrated 0.68 deringed PSF deconvolution
-            //     restores crisp, tactile optical acutance with ZERO white/black halos (strict 3x3 envelope clamp).
-            //   - Pure Bayer RAW preserves raw sensor micro-detail natively, so uses gentler 0.42 restoration & higher noise gate.
-            var fp = FieldParams(
-                width: UInt32(w), height: UInt32(h),
-                deconvStrength: isProRAW ? 0.68 : 0.42,
-                microStrength:  isProRAW ? 0.16 : 0.14,
-                noiseFloor:     isProRAW ? 0.022 : 0.032,
-                overshootAllow: isProRAW ? 0.015 : 0.012
-            )
-            dispatch(cb, mtl.psoPureOpticalField, w: w, h: h) { enc in
-                enc.setTexture(srcTex, index: 0)
-                enc.setTexture(logLumaTex, index: 1)
-                enc.setTexture(outTex, index: 2)
-                enc.setBytes(&fp, length: MemoryLayout<FieldParams>.size, index: 0)
-            }
-            cb.commit()
-            cb.waitUntilCompleted()
-
-            guard let ciOut = CIImage(mtlTexture: outTex, options: [.colorSpace: workingSpace]),
-                  let cg = mtl.ciContext.createCGImage(ciOut, from: CGRect(x: 0, y: 0, width: w, height: h),
-                                                       format: .RGBAh, colorSpace: workingSpace) else {
-                return image
-            }
-            return CIImage(cgImage: cg)
-                .transformed(by: CGAffineTransform(translationX: ext.minX, y: ext.minY))
-                .settingProperties(image.properties)
-        }
-    }
-
     /// Applies Stage 2.5 Opt-In Parametric Lens Blur Field Depth Refocus to a scene-linear `CIImage`
     /// (Extended Linear sRGB working space, BEFORE `V2.render` Kodak 2383 LUT!).
     static func apply(to image: CIImage, depth: DepthEngine.DepthMap, params: Params) -> CIImage {
         guard params.aperture > 0.5, let mtl = metalState else {
-            return applyOpticalField(to: image, focal35mm: params.focal35mm, crop: params.crop, isProRAW: params.isProRAW)
+            return image
         }
         let ext = image.extent.integral
         let w = Int(ext.width), h = Int(ext.height)
@@ -289,6 +180,7 @@ enum LensOptics {
                                  bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: workingSpace)
             cbRender.commit()
             cbRender.waitUntilCompleted()
+            guard cbRender.status == .completed else { return image }
 
             // 2. Upload metric depth map into an R32Float Metal texture
             guard let depthTex = makeTexture(mtl.device, w: depth.width, h: depth.height, format: .r32Float,
@@ -306,7 +198,6 @@ enum LensOptics {
             // 3. Allocate working textures
             guard let logLumaTex = makeTexture(mtl.device, w: w, h: h, format: .r32Float, usage: [.shaderRead, .shaderWrite]),
                   let cocTex = makeTexture(mtl.device, w: w, h: h, format: .r32Float, usage: [.shaderRead, .shaderWrite]),
-                  let fieldTex = makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
                   let outTex = makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]) else {
                 return image
             }
@@ -335,31 +226,13 @@ enum LensOptics {
 
             let (cMin, cMax) = estimateCoCBounds(depth: depth, params: cocParams, longEdge: longEdge)
             let maxAbsCoC = max(abs(cMin), abs(cMax))
+            guard maxAbsCoC >= 0.70 else { return image }
 
             guard let cb = mtl.queue.makeCommandBuffer() else { return image }
 
-            // Pass 1: Pure Optical Acutance Field (Zero-Halo Deringed PSF Deconvolution + Edge-Aware 3D Micro-Contrast)
-            dispatch(cb, mtl.psoLogLuma, w: w, h: h) { enc in
-                enc.setTexture(srcTex, index: 0)
-                enc.setTexture(logLumaTex, index: 1)
-            }
-            var fieldP = FieldParams(
-                width: UInt32(w), height: UInt32(h),
-                deconvStrength: params.isProRAW ? 0.62 : 0.38,
-                microStrength:  params.isProRAW ? 0.15 : 0.13,
-                noiseFloor:     params.isProRAW ? 0.022 : 0.032,
-                overshootAllow: params.isProRAW ? 0.014 : 0.012
-            )
-            dispatch(cb, mtl.psoPureOpticalField, w: w, h: h) { enc in
-                enc.setTexture(srcTex, index: 0)
-                enc.setTexture(logLumaTex, index: 1)
-                enc.setTexture(fieldTex, index: 2)
-                enc.setBytes(&fieldP, length: MemoryLayout<FieldParams>.size, index: 0)
-            }
-
             // Pass 2: Extract log2(luminance) + Edge-Guided Joint Bilateral Depth & Signed CoC
             dispatch(cb, mtl.psoLogLuma, w: w, h: h) { enc in
-                enc.setTexture(fieldTex, index: 0)
+                enc.setTexture(srcTex, index: 0)
                 enc.setTexture(logLumaTex, index: 1)
             }
             dispatch(cb, mtl.psoRefineCoC, w: w, h: h) { enc in
@@ -370,18 +243,12 @@ enum LensOptics {
             }
 
             // Pass 3: Hybrid Parametric Optical Lens Blur Field Renderer
-            //   - Fast Path A (maxAbs < 0.70 px): Infinity/landscape -> zero blur!
-            //   - Path B (maxAbs <= 26 px): Single-pass 49-tap Occlusion-Aware Cat's-Eye + SA + LoCA Gather!
-            //   - Path C (maxAbs > 26 px): 12-Layer Occlusion-Aware 5-Component CSC (zero dot noise on massive discs!)
+            //   - Resolution-invariant threshold (normalizedCoC <= 0.0155) guarantees Editor & Export use the EXACT same engine!
+            //   - Path B: Single-pass 49-tap Occlusion-Aware Cat's-Eye + SA + LoCA Gather
+            //   - Path C: 12-Layer Occlusion-Aware 5-Component CSC with memory-bounded working layers (safe even on 48MP!)
             var engineTag = "bypass"
-            if maxAbsCoC < 0.70 {
-                var fp = LayerParams(width: UInt32(w), height: UInt32(h), cLayer: 0, cPrev: 0, cNext: 0, isFirst: 1, isLast: 1)
-                dispatch(cb, mtl.psoFinalize, w: w, h: h) { enc in
-                    enc.setTexture(fieldTex, index: 0)
-                    enc.setTexture(outTex, index: 1)
-                    enc.setBytes(&fp, length: MemoryLayout<LayerParams>.size, index: 0)
-                }
-            } else if maxAbsCoC <= 26.0 {
+            let normalizedCoC = maxAbsCoC / max(longEdge, 1.0)
+            if normalizedCoC <= 0.0155 && maxAbsCoC <= 30.0 {
                 engineTag = "catseye-gather"
                 // Mechanical cat's-eye vignetting scales cleanly with open aperture (stronger at f/2.0, calmer at f/5.6)
                 let openFrac = Float(min(1.0, max(0.0, (5.6 - params.aperture) / 3.6)))
@@ -391,7 +258,7 @@ enum LensOptics {
                     locaStrength: 0.008 + 0.010 * openFrac
                 )
                 dispatch(cb, mtl.psoParametricGather, w: w, h: h) { enc in
-                    enc.setTexture(fieldTex, index: 0)
+                    enc.setTexture(srcTex, index: 0)
                     enc.setTexture(cocTex, index: 1)
                     enc.setTexture(outTex, index: 2)
                     enc.setBytes(&gp, length: MemoryLayout<GatherParams>.size, index: 0)
@@ -399,34 +266,42 @@ enum LensOptics {
             } else {
                 engineTag = "csc5-layered"
                 let knots = buildLayerKnots(cMin: cMin, cMax: cMax, maxLayers: 12)
-                let halfW = max(16, w / 2), halfH = max(16, h / 2)
-                let useHalfThreshold: Float = (max(w, h) > 1600) ? 3.0 : 12.0
+                // Bound CSC blur-layer buffer dimensions so 48MP exports never exceed ~250 MB GPU RAM (fixes Jetsam OOM!)
+                let blurScale = min(0.5, Float(2048.0) / max(longEdge, 1.0))
+                let blurW = max(16, Int((Float(w) * blurScale).rounded()))
+                let blurH = max(16, Int((Float(h) * blurScale).rounded()))
+                let canFullBlur = max(w, h) <= 2400
+                let useDownThreshold: Float = canFullBlur ? 8.0 : 0.65
 
                 guard let accumTex = makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
-                      let fullPremult = makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
-                      let fullRe = makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
-                      let fullIm = makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
-                      let fullBlur = makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
-                      let halfPremult = makeTexture(mtl.device, w: halfW, h: halfH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
-                      let halfRe = makeTexture(mtl.device, w: halfW, h: halfH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
-                      let halfIm = makeTexture(mtl.device, w: halfW, h: halfH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
-                      let halfBlur = makeTexture(mtl.device, w: halfW, h: halfH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]) else {
+                      let halfPremult = makeTexture(mtl.device, w: blurW, h: blurH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
+                      let halfRe = makeTexture(mtl.device, w: blurW, h: blurH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
+                      let halfIm = makeTexture(mtl.device, w: blurW, h: blurH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
+                      let halfBlur = makeTexture(mtl.device, w: blurW, h: blurH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]) else {
                     return image
                 }
+                let fullPremult = canFullBlur ? makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]) : nil
+                let fullRe      = canFullBlur ? makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]) : nil
+                let fullIm      = canFullBlur ? makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]) : nil
+                let fullBlur    = canFullBlur ? makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite]) : nil
+                // For sharp layers on 12MP/48MP, allocate just 1 full-res extraction texture (zero 4x full-res bloat!)
+                let sharpPremult = fullPremult ?? makeTexture(mtl.device, w: w, h: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+                guard let sharpPremult else { return image }
 
                 let L = knots.count
                 for i in 0..<L {
                     let ci = knots[i]
                     let rAbs = abs(ci)
-                    let useHalf = rAbs >= useHalfThreshold
-                    let lw = useHalf ? halfW : w
-                    let lh = useHalf ? halfH : h
-                    let scale: Float = useHalf ? 0.5 : 1.0
+                    let useDown = (rAbs >= useDownThreshold) || !canFullBlur
+                    let isSharpLayer = (rAbs < 0.65)
+                    let lw = isSharpLayer ? w : (useDown ? blurW : w)
+                    let lh = isSharpLayer ? h : (useDown ? blurH : h)
+                    let scale: Float = isSharpLayer ? 1.0 : (useDown ? blurScale : 1.0)
 
-                    let premultTex = useHalf ? halfPremult : fullPremult
-                    let reTex = useHalf ? halfRe : fullRe
-                    let imTex = useHalf ? halfIm : fullIm
-                    let blurTex = useHalf ? halfBlur : fullBlur
+                    let premultTex = isSharpLayer ? sharpPremult : (useDown ? halfPremult : (fullPremult ?? halfPremult))
+                    let reTex      = useDown ? halfRe   : (fullRe   ?? halfRe)
+                    let imTex      = useDown ? halfIm   : (fullIm   ?? halfIm)
+                    let blurTex    = useDown ? halfBlur : (fullBlur ?? halfBlur)
 
                     var lp = LayerParams(
                         width: UInt32(lw), height: UInt32(lh),
@@ -437,7 +312,7 @@ enum LensOptics {
                         isLast: i == L - 1 ? 1 : 0
                     )
                     dispatch(cb, mtl.psoExtractLayer, w: lw, h: lh) { enc in
-                        enc.setTexture(fieldTex, index: 0)
+                        enc.setTexture(srcTex, index: 0)
                         enc.setTexture(cocTex, index: 1)
                         enc.setTexture(premultTex, index: 2)
                         enc.setBytes(&lp, length: MemoryLayout<LayerParams>.size, index: 0)
@@ -445,8 +320,9 @@ enum LensOptics {
 
                     let layerForComposite: MTLTexture
                     let rEff = rAbs * scale
-                    if rEff >= 0.65 {
-                        let kr = min(44, max(2, Int(ceil(rEff * 1.35))))
+                    if !isSharpLayer && rEff >= 0.65 {
+                        // Generous support radius (up to 72px in downscaled space) eliminates Gaussian tail ringing!
+                        let kr = min(72, max(2, Int(ceil(rEff * 1.40))))
                         let comps = ci >= 0 ? weightsBG : weightsFG
                         let invR = 1.0 / max(rEff, 1e-3)
                         var normSum = 0.0
@@ -510,6 +386,7 @@ enum LensOptics {
 
             cb.commit()
             cb.waitUntilCompleted()
+            guard cb.status == .completed else { return image }
 
             guard let ciOut = CIImage(mtlTexture: outTex, options: [.colorSpace: workingSpace])?
                 .transformed(by: CGAffineTransform(scaleX: 1, y: -1))
@@ -748,15 +625,6 @@ enum LensOptics {
         int resetAccum;
     };
 
-    struct FieldParams {
-        uint width;
-        uint height;
-        float deconvStrength;
-        float microStrength;
-        float noiseFloor;
-        float overshootAllow;
-    };
-
     kernel void lbfExtractLogLuma(
         texture2d<half, access::read>  srcRGB   [[texture(0)]],
         texture2d<float, access::write> logLuma [[texture(1)]],
@@ -833,91 +701,6 @@ enum LensOptics {
         rAdd = clamp(rAdd, -p.maxRadiusPx, p.maxRadiusPx);
 
         cocOut.write(float4(rAdd, 0.0f, 0.0f, 1.0f), gid);
-    }
-
-    // Hasselblad / Leica / Fujifilm Pure Optical Acutance Field:
-    //   1. Deringed Optical PSF Deconvolution (Fujifilm LMO / Leica Maestro physics): restores true fine edge slope
-    //      in scene-linear log-luminance, STRICTLY clamped to the local 3x3 [lyMin, lyMax] neighborhood so smartphone
-    //      white/black edge halos are 100% mathematically impossible!
-    //   2. Scale-Invariant Edge-Aware Bilateral Mid-Band Optical Micro-Contrast ("Leica/Hasselblad 3D Pop"):
-    //      lifts sculptural mid-frequency relief (brick, stone, fabric, foliage, hair, facial planes) with range
-    //      sigma = 0.42 EV (strictly rejecting high-contrast silhouettes -> ZERO halos) and noise-floor gating!
-    kernel void lbfApplyPureOpticalField(
-        texture2d<half, access::read>  srcRGB  [[texture(0)]],
-        texture2d<float, access::read> logLuma [[texture(1)]],
-        texture2d<half, access::write> dstRGB  [[texture(2)]],
-        constant FieldParams& p                [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (gid.x >= p.width || gid.y >= p.height) return;
-        int2 sz = int2(int(p.width) - 1, int(p.height) - 1);
-        int2 cPos = int2(gid);
-
-        float3 rgb = float3(srcRGB.read(gid).rgb);
-        float lyC = logLuma.read(gid).r;
-
-        // 1. 3x3 Gaussian (sigma ~ 0.85px) + exact 3x3 local luminance envelope [lyMin, lyMax] for ZERO-HALO deringing
-        float lyMin = lyC;
-        float lyMax = lyC;
-        float blurFine = 0.0f;
-        float wFineSum = 0.0f;
-        const float w3[3] = { 0.25f, 0.50f, 0.25f };
-        for (int dy = -1; dy <= 1; ++dy) {
-            int sy = clamp(cPos.y + dy, 0, sz.y);
-            for (int dx = -1; dx <= 1; ++dx) {
-                int sx = clamp(cPos.x + dx, 0, sz.x);
-                float v = logLuma.read(uint2(sx, sy)).r;
-                lyMin = min(lyMin, v);
-                lyMax = max(lyMax, v);
-                float w = w3[dy + 1] * w3[dx + 1];
-                blurFine += w * v;
-                wFineSum += w;
-            }
-        }
-        blurFine /= wFineSum;
-
-        // Noise-floor adaptive fine optical detail (keeps flat blue sky & deep shadow noise clean)
-        float detailFine = lyC - blurFine;
-        float localSpan = lyMax - lyMin;
-        float texGate = smoothstep(p.noiseFloor, p.noiseFloor * 3.2f, localSpan);
-        float softDetail = 0.28f * tanh(detailFine / 0.28f);
-        float fineDelta = p.deconvStrength * texGate * softDetail;
-
-        // Strict zero-halo deringing clamp to local 3x3 luminance envelope
-        float targetFine = clamp(lyC + fineDelta, lyMin - p.overshootAllow, lyMax + p.overshootAllow);
-        float safeFineDelta = targetFine - lyC;
-
-        // 2. Scale-invariant Edge-Aware Bilateral Mid-Band Optical Micro-Contrast (~0.38% of short edge)
-        float microDelta = 0.0f;
-        if (p.microStrength > 0.001f) {
-            float stepPx = max(1.0f, float(min(p.width, p.height)) / 520.0f);
-            float sumB = 0.0f;
-            float sumW = 0.0f;
-            const float inv2SigS2 = 1.0f / (2.0f * 1.85f * 1.85f);
-            const float inv2SigR2 = 1.0f / (2.0f * 0.42f * 0.42f);
-            for (int dy = -2; dy <= 2; ++dy) {
-                int sy = clamp(int(round(float(cPos.y) + float(dy) * stepPx)), 0, sz.y);
-                for (int dx = -2; dx <= 2; ++dx) {
-                    int sx = clamp(int(round(float(cPos.x) + float(dx) * stepPx)), 0, sz.x);
-                    float v = logLuma.read(uint2(sx, sy)).r;
-                    float dv = v - lyC;
-                    float ds2 = float(dx * dx + dy * dy);
-                    float w = exp(-(ds2 * inv2SigS2 + dv * dv * inv2SigR2));
-                    sumB += w * v;
-                    sumW += w;
-                }
-            }
-            float bilatBase = sumB / max(sumW, 1e-5f);
-            float midDetail = clamp(lyC - bilatBase, -0.45f, 0.45f);
-            // Midtone envelope: strongest across sculptural midtones (-4.5..+1.8 EV), fades cleanly in blacks & bright sky
-            float midEnv = smoothstep(-7.0f, -4.0f, lyC) * (1.0f - smoothstep(0.8f, 2.8f, lyC));
-            microDelta = p.microStrength * midEnv * texGate * midDetail;
-        }
-
-        // Purely achromatic scene-linear luminance gain (preserves 100.0% of hue & saturation!)
-        float totalDeltaEV = clamp(safeFineDelta + microDelta, -0.65f, 0.65f);
-        float gain = exp2(totalDeltaEV);
-        dstRGB.write(half4(half3(rgb * gain), half(1.0f)), gid);
     }
 
     // Dr.Bokeh-Inspired 49-Tap Golden-Angle Occlusion-Aware Parametric Lens Blur Field Gather:
@@ -1006,14 +789,14 @@ enum LensOptics {
 
             // Foreground semi-transparent bleed over center pixel
             if (sCoC < -0.75f && sCoC < centerCoC - 0.4f) {
-                float reach = smoothstep(absS + 0.8f, absS - 0.8f, sampleDistPx);
+                float reach = 1.0f - smoothstep(absS - 0.8f, absS + 0.8f, sampleDistPx);
                 float w = reach * catEdge * saProfile;
                 fgSum += sRGB * w;
                 fgW += w;
             } else if (absCenter >= 0.70f) {
                 // Background / same-plane gather with strict foreground-occlusion rejection!
                 float sameOrBack = smoothstep(centerCoC - 1.8f, centerCoC - 0.1f, sCoC);
-                float reach = smoothstep(max(absCenter, absS) + 0.8f, max(absCenter, absS) - 0.8f, sampleDistPx);
+                float reach = 1.0f - smoothstep(max(absCenter, absS) - 0.8f, max(absCenter, absS) + 0.8f, sampleDistPx);
                 float w = sameOrBack * reach * catEdge * saProfile;
                 bgSum += sRGB * w;
                 bgW += float3(w);

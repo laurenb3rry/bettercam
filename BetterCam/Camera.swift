@@ -31,12 +31,40 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         var focusPoint: [Double]? = nil
         var sportMotion: SportEngine.MotionContext? = nil
         var diagnostic: Diagnostics.Capture? = nil
+        var companionData: Data? = nil
+        var companionExt: String? = nil
+        var companionDimensions: String? = nil
+        var captureSnapshot: CaptureQualityController.CaptureSnapshot? = nil
     }
 
-    /// One lazy CIImage viewfinder graph, tagged with the lens/mode generation it was created for.
+    /// One viewfinder frame sample delivered to `PreviewView.LayerView`.
+    /// When `v5Look != nil && pixelBuffer != nil`, `PreviewView` executes a single-pass async Metal
+    /// `33^3` Display P3 viewfinder LUT directly into `CAMetalDrawable.texture` with ZERO `waitUntilCompleted()`.
     struct PreviewSample {
-        let image: CIImage
+        let image: CIImage?
+        let pixelBuffer: CVPixelBuffer?
+        let v5Look: PhotoEngineV5.LookID?
+        let v5Crop: Double
+        let v5EV: Double
         let generation: Int
+
+        init(image: CIImage, generation: Int) {
+            self.image = image
+            self.pixelBuffer = nil
+            self.v5Look = nil
+            self.v5Crop = 1.0
+            self.v5EV = 0.0
+            self.generation = generation
+        }
+
+        init(v5PixelBuffer: CVPixelBuffer, look: PhotoEngineV5.LookID, crop: Double, exposureEV: Double, generation: Int) {
+            self.image = nil
+            self.pixelBuffer = v5PixelBuffer
+            self.v5Look = look
+            self.v5Crop = crop
+            self.v5EV = exposureEV
+            self.generation = generation
+        }
     }
 
     enum Mode: String, CaseIterable, Identifiable {
@@ -57,6 +85,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var current: Stop?
     @Published private(set) var selected: Stop?
     @Published private(set) var focalMM: Double = Camera.defaultFocalMM
+    @Published private(set) var activeLensTag: String = "MAIN"
+    @Published private(set) var isDigitalCropZone: Bool = false
     @Published private(set) var minFocalMM: Double = 14.0
     @Published private(set) var maxFocalMM: Double = 200.0
     @Published private(set) var teleFocalMM: Double = 100.0
@@ -117,8 +147,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var pendingSnapRequest: (id: Int64, orientation: OrientationMonitor.DeviceOrientation)?
     /// Latest 3-Double Rec.2020 radiometric anchor from the live viewfinder (48px, <0.5ms, zero buffer pinning).
     private var lastVFAnchor: (rgb: [Double], time: TimeInterval, generation: Int)?
-    /// Latest user tap-to-focus normalized top-left `[x, y]` coordinate (forwarded to automatic Hasselblad optics).
-    private var lastFocusTap: (point: [Double], time: TimeInterval, generation: Int)?
+    /// Latest tap in portrait viewfinder coordinates, normalized from the top left.
+    private var lastFocusTap: (point: CGPoint, time: TimeInterval, generation: Int)?
     private var vfAnchorBusy = false
     private var shutterPreviews: [Int64: CGImage] = [:]
     private static let snapContext = CIContext(options: [
@@ -170,6 +200,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var _crop = 1.0
     private var _activeLensNativeMM = Camera.wideNativeFocalMM
     private var lockedFrontActive = false
+    private var lockedActiveDevice: AVCaptureDevice?
+    private var liveGyroMag: Double = 0.0
+    private var v5MotionStarted = false
+    private var lastAppliedV5ShutterCap: Double = -1.0
+    private var v5DiagSnapBusy = false
     private var _lastZoomActivity: TimeInterval = 0
     private var _usesVirtualRear = false
     private var _mode = Mode.standard
@@ -185,6 +220,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var sportFreezePending = false
     private var nextSportGroupID: Int64 = 1
     private var sportHeroGroups: [Int64: SportHeroGroup] = [:]
+    private let qualityController = CaptureQualityController()
+    private var pairedBuffers: [Int64: PairedCaptureBuffer] = [:]
     private var bayerBurstGroups: [Int64: BayerBurstGroup] = [:]
     private var pulsedShutters: Set<Int64> = []
     private static let sportCaptureContext = CIContext(options: [
@@ -229,6 +266,30 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         var firstShot: Shot?
     }
 
+    private struct PairedCaptureBuffer {
+        var rawData: Data?
+        var rawDims: CMVideoDimensions?
+        var rawExif: [String: Any]?
+        var rawDNG: [String: Any]?
+        var rawOrientation: Any?
+        var rawIsProRAW: Bool = false
+        var rawPhotoPTS: Double = 0
+        var rawFormatFourCC: String = "?"
+        var rawDelivered: TimeInterval = 0
+        var rawCallback: TimeInterval = 0
+        var rawFlashEnabled: Bool = false
+        var rawReceived: Bool = false
+
+        var companionData: Data?
+        var companionExt: String?
+        var companionDims: CMVideoDimensions?
+        var companionReceived: Bool = false
+
+        var preview: CGImage?
+        var frame: Diagnostics.Frame?
+        var deliveredToLibrary: Bool = false
+    }
+
     private struct Pending {
         let crop: Double, filter: String, exposure: Double, mode: Mode, proRAW: Bool, size48: Bool, label: String
         let orientation: OrientationMonitor.DeviceOrientation
@@ -236,12 +297,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let sportGroupID: Int64?
         let isSportGroupPrimary: Bool
         let bayerBurstCount: Int
+        let expectsPairedCompanion: Bool
         let vfAnchor: [Double]?
         let focusPoint: [Double]?
         let pressed: TimeInterval; let requested: TimeInterval
         let request: String
         let generation: Int
         var device: [String: Any] = [:]
+        var captureSnapshot: CaptureQualityController.CaptureSnapshot? = nil
     }
 
     func isCurrent(_ sample: PreviewSample) -> Bool {
@@ -275,6 +338,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         selected = stop
         if !stop.isFront {
             focalMM = stop.focalMM
+            activeLensTag = Self.lensTag(forFocalMM: stop.focalMM, teleMM: teleFocalMM)
+        } else {
+            activeLensTag = "FRONT"
         }
         let tap = ProcessInfo.processInfo.systemUptime
         let request = lock.withLock {
@@ -295,13 +361,22 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    /// Continuous smooth radial dial / pinch focal length control (e.g. 12mm -> 200mm).
-    /// Zero-latency 120Hz hardware virtual-camera zoom (smooth optical ramp on preset taps; direct finger tracking on drags).
+    static func lensTag(forFocalMM mm: Double, teleMM: Double) -> String {
+        if mm < wideNativeFocalMM - 0.15 { return "UW" }
+        if mm >= teleMM - 0.5 { return "TELE" }
+        if mm >= wideNativeFocalMM * 1.98 { return "2×" }
+        return "MAIN"
+    }
+
+    /// Continuous smooth radial dial / pinch focal length control (e.g. 13mm -> 200mm).
+    /// Direct 120Hz hardware virtual-camera zoom during continuous scroll/pinch; smooth glide on preset taps.
     func setFocal(_ requestedMM: Double, immediate: Bool = false) {
         guard !isFrontActive else { return }
         let clamped = min(max(requestedMM, minFocalMM), maxFocalMM)
-        if !immediate && abs(focalMM - clamped) < 0.02 { return }
+        if !immediate && abs(focalMM - clamped) < 0.015 { return }
         focalMM = clamped
+        let tag = Self.lensTag(forFocalMM: clamped, teleMM: teleFocalMM)
+        if activeLensTag != tag { activeLensTag = tag }
         let matchedPreset = stops.first { abs($0.focalMM - clamped) < 0.6 }
         if selected != matchedPreset { selected = matchedPreset }
 
@@ -339,7 +414,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     let targetFactor = self.virtualZoomFactor(forFocalMM: mm)
                     if (try? device.lockForConfiguration()) != nil {
                         if isImmediate && abs(device.videoZoomFactor - targetFactor) > 0.02 {
-                            device.ramp(toVideoZoomFactor: targetFactor, withRate: 12.0)
+                            // Smooth cinema glide instead of jarring fast snap
+                            device.ramp(toVideoZoomFactor: targetFactor, withRate: 4.5)
                         } else {
                             if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
                             device.videoZoomFactor = targetFactor
@@ -366,11 +442,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                             if self.current != preset { self.current = preset }
                         }
                     } else {
-                        let curNative = self.nativeFocalMM(for: active.device)
-                        let dstNative = self.nativeFocalMM(for: target.device)
-                        // Zooming WIDER (current lens cannot go < 1.0x) or explicit preset tap: switch IMMEDIATELY.
-                        // Zooming TIGHTER mid-scrub: keep 60fps visual glide and switch cleanly once drag settles (~130ms).
-                        if isImmediate || dstNative < curNative {
+                        // Never tear down AVCaptureSession mid-drag! Defer physical switch until drag settles
+                        // (or execute immediately on explicit preset tap).
+                        if isImmediate {
                             self.lensSwitchWorkItem?.cancel()
                             self.lensSwitchWorkItem = nil
                             self.use(target)
@@ -380,7 +454,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                                 self?.commitPendingLensSwitchIfNeeded()
                             }
                             self.lensSwitchWorkItem = work
-                            self.queue.asyncAfter(deadline: .now() + 0.13, execute: work)
+                            self.queue.asyncAfter(deadline: .now() + 0.16, execute: work)
                         }
                     }
                 }
@@ -495,9 +569,87 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     private func resetSportExposureLimit(on device: AVCaptureDevice) {
+        if PhotoEngineV5.isActive {
+            applyV5ShutterPolicy(on: device, focalMM: lock.withLock { lockedFrontActive ? 24.0 : lockedFocalMM }, force: true)
+            return
+        }
         guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
-        device.activeMaxExposureDuration = .invalid
+        if let maxS = PhotoEngineV4.AcquisitionConfig.controlledMaxExposureSeconds {
+            device.activeMaxExposureDuration = CMTime(seconds: maxS, preferredTimescale: 1_000_000)
+        } else {
+            device.activeMaxExposureDuration = .invalid
+        }
+    }
+
+    /// Stage 0 V5 Focal-Length & Motion-Aware Shutter Ceiling Policy (`activeMaxExposureDuration`):
+    ///   - High motion (`|ω| > 0.25 rad/s`): `min(1/125s, 1 / (2 * f35))`
+    ///   - Normal indoor / daylight (`BV >= -0.5`): `min(1/60s, 1 / (1.5 * f35))` (eliminates 1/15s indoor subject blur!)
+    ///   - Stationary low-light night (`BV < -0.5` and `|ω| < 0.08 rad/s`): `1/30s` (avoids needless high-ISO noise)
+    private func applyV5ShutterPolicy(on device: AVCaptureDevice, focalMM f35: Double, force: Bool = false) {
+        guard PhotoEngineV5.isActive else { return }
+        if PhotoEngineV5.isFinalMode {
+            let dec = qualityController.applyShutterPolicy(on: device, effectiveFocalMM: f35, force: force)
+            lock.withLock { lastAppliedV5ShutterCap = dec.ceilingSeconds }
+            return
+        }
+        let omega = lock.withLock { liveGyroMag }
+        let expSec = max(1e-5, device.exposureDuration.seconds)
+        let iso = max(25.0, Double(device.iso))
+        let fNum = max(1.4, Double(device.lensAperture))
+        // Apex Brightness Value estimate: BV = log2(N^2 / t) - log2(ISO / 3.125)
+        let bv = log2((fNum * fNum) / expSec) - log2(iso / 3.125)
+
+        let fEff = max(13.0, f35)
+        let targetMaxSec: Double
+        if omega > 0.25 {
+            targetMaxSec = min(1.0 / 125.0, 1.0 / (2.0 * fEff))
+        } else if bv >= -0.5 {
+            targetMaxSec = min(1.0 / 60.0, 1.0 / (1.5 * fEff))
+        } else if omega < 0.08 {
+            targetMaxSec = 1.0 / 30.0
+        } else {
+            targetMaxSec = min(1.0 / 60.0, 1.0 / (1.2 * fEff))
+        }
+
+        // Clamp safely inside the active format's supported exposure duration range
+        let minD = device.activeFormat.minExposureDuration.seconds
+        let maxD = device.activeFormat.maxExposureDuration.seconds
+        let clamped = max(minD.isFinite && minD > 0 ? minD : 1.0 / 10000.0,
+                          min(maxD.isFinite && maxD > 0 ? maxD : 1.0, targetMaxSec))
+
+        let prev = lock.withLock { lastAppliedV5ShutterCap }
+        guard force || abs(clamped - prev) / max(prev, 1e-4) > 0.12 else { return }
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        device.activeMaxExposureDuration = CMTime(seconds: clamped, preferredTimescale: 1_000_000)
+        device.unlockForConfiguration()
+        lock.withLock { lastAppliedV5ShutterCap = clamped }
+    }
+
+    private func startV5MotionTrackingIfNeeded() {
+        guard PhotoEngineV5.isActive else { return }
+        let shouldStart = lock.withLock { () -> Bool in
+            guard !v5MotionStarted else { return false }
+            v5MotionStarted = true
+            return true
+        }
+        guard shouldStart, sportMotionManager.isGyroAvailable, !sportMotionManager.isGyroActive else { return }
+        sportMotionManager.gyroUpdateInterval = 1.0 / 15.0
+        sportMotionManager.startGyroUpdates(to: sportGyroQueue) { [weak self] data, _ in
+            guard let self, let r = data?.rotationRate else { return }
+            self.qualityController.ingestGyro(rotationRate: r)
+            let mag = sqrt(r.x * r.x + r.y * r.y + r.z * r.z)
+            self.lock.withLock {
+                self.liveGyroMag = 0.7 * self.liveGyroMag + 0.3 * mag
+                if self.sportExposureOpen {
+                    self.sportGyroRate = (r.x, r.y, r.z)
+                    self.sportExposureGyroSum.x += r.x
+                    self.sportExposureGyroSum.y += r.y
+                    self.sportExposureGyroSum.z += r.z
+                    self.sportExposureGyroCount += 1
+                }
+            }
+        }
     }
 
     /// Start live-graded V2 video recording (HEVC Display P3 + AAC audio) with current Look, zoom, and orientation.
@@ -586,8 +738,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
             if isSport {
                 self.startSportExposure(stop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure)
+            } else if PhotoEngineV5.isActive, let dev = self.input?.device, dev.isAdjustingFocus {
+                // Bounded AF stabilization (<= 150 ms in V5 Final, <= 120 ms in baseline V5) if lens is actively hunting
+                let waitCap = PhotoEngineV5.isFinalMode ? 0.150 : 0.120
+                self.waitForAFStabilization(device: dev, deadline: pressed + waitCap) { afWaitMs in
+                    self.shoot(stop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure,
+                               isAdjustingFocusAtPress: true, afWaitMs: afWaitMs)
+                }
             } else {
-                self.shoot(stop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure)
+                self.shoot(stop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure,
+                           isAdjustingFocusAtPress: false, afWaitMs: 0.0)
             }
         }
     }
@@ -778,7 +938,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let nx = min(max(Double(isFront ? point.y : (1.0 - point.y)), 0.0), 1.0)
             let ny = min(max(Double(point.x), 0.0), 1.0)
             let k = self.lock.withLock {
-                self.lastFocusTap = ([nx, ny], now, self.generation)
+                self.lastFocusTap = (CGPoint(x: nx, y: ny), now, self.generation)
                 return self._crop
             }
             let point = CGPoint(x: 0.5 + (point.x - 0.5) / k, y: 0.5 + (point.y - 0.5) / k)
@@ -794,32 +954,36 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     // MARK: - Private (camera queue)
 
     /// Strictly smooth, monotonic focal-to-zoom mapping across UltraWide -> Wide (24/28/35/48mm) -> Telephoto.
-    /// Hits EXACT hardware optical/Quad-Bayer switchover factors at `ultraWideFocalMM`, `24mm` (1x), `48mm` (2x),
-    /// and `teleActualFocalMM` (e.g. 100mm 4x) so 28/35/48mm engage native oversampled sensor readout!
+    /// Enforces exact hardware optical switchover floors (+0.006 epsilon) at 24mm (Main) and 100mm (Tele) so
+    /// 24mm NEVER silently stays on the 13mm Ultra-Wide sensor and 100mm ALWAYS engages the 48MP Telephoto!
     private func virtualZoomFactor(forFocalMM mm: Double) -> CGFloat {
         guard let virtualRear else { return 1.0 }
         let wideF = max(virtualWideFactor, 1.0)
+        let switchEps: CGFloat = 0.006
         let rawFactor: CGFloat
-        if mm <= Self.wideNativeFocalMM, ultraWideFocalMM < Self.wideNativeFocalMM - 0.5, wideF > 1.01 {
+        if mm < Self.wideNativeFocalMM - 0.15, ultraWideFocalMM < Self.wideNativeFocalMM - 0.5, wideF > 1.01 {
             let denom = max(log2(Self.wideNativeFocalMM / max(ultraWideFocalMM, 1.0)), 1e-4)
-            let t = max(0.0, min(1.0, log2(max(mm, ultraWideFocalMM) / max(ultraWideFocalMM, 1.0)) / denom))
-            rawFactor = CGFloat(pow(Double(wideF), t))
+            let t = max(0.0, min(0.998, log2(max(mm, ultraWideFocalMM) / max(ultraWideFocalMM, 1.0)) / denom))
+            rawFactor = min(wideF - 0.002, CGFloat(pow(Double(wideF), t)))
         } else if let teleF = virtualTeleFactor, teleActualFocalMM > Self.wideNativeFocalMM + 1.0, teleF > wideF {
             let twoXMM = Self.wideNativeFocalMM * 2.0 // 48mm = exact 2.0x hardware Quad-Bayer 12MP optical readout
             let twoXF = wideF * 2.0
-            if mm <= twoXMM, teleActualFocalMM > twoXMM + 1.0, teleF > twoXF {
-                rawFactor = wideF * CGFloat(mm / Self.wideNativeFocalMM)
-            } else if mm <= teleActualFocalMM {
-                let startMM = (teleActualFocalMM > twoXMM + 1.0 && teleF > twoXF) ? twoXMM : Self.wideNativeFocalMM
-                let startF  = (teleActualFocalMM > twoXMM + 1.0 && teleF > twoXF) ? twoXF  : wideF
-                let denom = max(log2(teleActualFocalMM / startMM), 1e-4)
-                let t = max(0.0, min(1.0, log2(max(mm, startMM) / startMM) / denom))
-                rawFactor = startF * CGFloat(pow(Double(teleF / startF), t))
+            if mm >= teleActualFocalMM - 0.5 {
+                let ratio = max(1.0, mm / teleActualFocalMM)
+                rawFactor = max(teleF + switchEps, teleF * CGFloat(ratio))
+            } else if mm <= twoXMM, teleActualFocalMM > twoXMM + 1.0, teleF > twoXF {
+                let ratio = max(1.0, mm / Self.wideNativeFocalMM)
+                rawFactor = max(wideF + switchEps, wideF * CGFloat(ratio))
             } else {
-                rawFactor = teleF * CGFloat(mm / teleActualFocalMM)
+                let startMM = (teleActualFocalMM > twoXMM + 1.0 && teleF > twoXF) ? twoXMM : Self.wideNativeFocalMM
+                let startF  = (teleActualFocalMM > twoXMM + 1.0 && teleF > twoXF) ? twoXF  : (wideF + switchEps)
+                let denom = max(log2(teleActualFocalMM / startMM), 1e-4)
+                let t = max(0.0, min(0.998, log2(max(mm, startMM) / startMM) / denom))
+                rawFactor = min(teleF - 0.002, startF * CGFloat(pow(Double(teleF / startF), t)))
             }
         } else {
-            rawFactor = wideF * CGFloat(mm / Self.wideNativeFocalMM)
+            let ratio = max(1.0, mm / Self.wideNativeFocalMM)
+            rawFactor = max(wideF + switchEps, wideF * CGFloat(ratio))
         }
         return min(max(rawFactor, virtualRear.minAvailableVideoZoomFactor), virtualRear.maxAvailableVideoZoomFactor)
     }
@@ -842,18 +1006,61 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         return Stop(id: "focal@\(Int(mm.rounded()))mm", label: "\(Int(mm.rounded()))", focalMM: mm, device: wide, crop: crop)
     }
 
+    private func waitForAFStabilization(device: AVCaptureDevice, deadline: TimeInterval, completion: @escaping (Double) -> Void) {
+        let start = ProcessInfo.processInfo.systemUptime
+        func poll() {
+            let now = ProcessInfo.processInfo.systemUptime
+            if !device.isAdjustingFocus || now >= deadline {
+                completion((now - start) * 1000.0)
+                return
+            }
+            queue.asyncAfter(deadline: .now() + 0.015) { poll() }
+        }
+        poll()
+    }
+
     private func shoot(_ stop: Stop, flash: Bool, orientation: OrientationMonitor.DeviceOrientation,
                        pressed: TimeInterval, filter: String, exposure: Double,
-                       sportGroupID: Int64? = nil, isSportPrimary: Bool = true) {
+                       sportGroupID: Int64? = nil, isSportPrimary: Bool = true,
+                       isAdjustingFocusAtPress: Bool = false, afWaitMs: Double = 0.0) {
         if usesVirtualRear, let v = virtualRear, v.isRampingVideoZoom, (try? v.lockForConfiguration()) != nil {
             v.cancelVideoZoomRamp()
             v.videoZoomFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
             v.unlockForConfiguration()
         }
         let isSport = sportGroupID != nil
-        let size48 = isSport ? false : wants48(stop)
+        let activeDev = input?.device ?? stop.device
+        let swCrop = usesVirtualRear ? 1.0 : stop.crop
+        let resolutionDecision: CaptureQualityController.ResolutionDecision
+        let size48: Bool
+        if PhotoEngineV5.isFinalMode && !isSport {
+            // Refresh motion-aware shutter ceiling right before capture
+            _ = qualityController.applyShutterPolicy(on: activeDev, effectiveFocalMM: stop.focalMM, force: false)
+            let lensAssess = CaptureQualityController.assessLensAndCrop(
+                device: activeDev, requestedFocalMM: stop.focalMM, softwareCrop: swCrop,
+                ultraWideFocalMM: ultraWideFocalMM, wideNativeFocalMM: Self.wideNativeFocalMM,
+                teleActualFocalMM: teleActualFocalMM, virtualWideFactor: virtualWideFactor,
+                virtualTeleFactor: virtualTeleFactor
+            )
+            resolutionDecision = qualityController.decideResolution(
+                userRequested48MP: wants48(stop),
+                proRAWActive: proRAWActive,
+                dims12: dims12, dims48: dims48,
+                lensAssessment: lensAssess, device: activeDev
+            )
+            size48 = resolutionDecision.use48MP
+        } else {
+            size48 = isSport ? false : wants48(stop)
+            resolutionDecision = CaptureQualityController.ResolutionDecision(
+                use48MP: size48,
+                modeTag: size48 ? "48MP" : "12MP",
+                reason: "legacy_resolution_policy",
+                requestedDimensions: size48 ? dims48 : dims12
+            )
+        }
         let settings = isSport ? makeSportSettings(stop) : makeSettings(stop, size48: size48, flash: flash)
         let bayerBurstCount = (settings as? AVCapturePhotoBracketSettings)?.bracketedSettings.count ?? 1
+        let expectsPaired = (!isSport && bayerBurstCount <= 1 && settings.rawPhotoPixelFormatType != 0 && settings.processedFileType != nil)
         if flash, bayerBurstCount <= 1, output.supportedFlashModes.contains(.on) { settings.flashMode = .on }
         if let conn = output.connection(with: .video) {
             let angle = orientation.captureRotationAngle(isFront: stop.isFront)
@@ -861,43 +1068,93 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if conn.isVideoMirroringSupported { conn.automaticallyAdjustsVideoMirroring = false; conn.isVideoMirrored = stop.isFront }
         }
         let dimensions = settings.maxPhotoDimensions
-        let request = "mode=\(isSport ? "SportSpeed12" : mode.rawValue) burst=\(bayerBurstCount) focal=\(Int(stop.focalMM.rounded()))mm requestedMax=\(dimensions.width)x\(dimensions.height) requestedFourCC=\(Self.fourCC(settings.rawPhotoPixelFormatType)) camera=\(stop.device.deviceType.rawValue)"
+        let request = "mode=\(isSport ? "SportSpeed12" : mode.rawValue) paired=\(expectsPaired) burst=\(bayerBurstCount) focal=\(Int(stop.focalMM.rounded()))mm requestedMax=\(dimensions.width)x\(dimensions.height) requestedFourCC=\(Self.fourCC(settings.rawPhotoPixelFormatType)) camera=\(stop.device.deviceType.rawValue)"
         let requested = ProcessInfo.processInfo.systemUptime
         let (curGen, anchor, focusPt): (Int, [Double]?, [Double]?) = lock.withLock {
             let g = generation
             let aVal: [Double]? = (!flash && !isSport && lastVFAnchor?.generation == g && requested - (lastVFAnchor?.time ?? 0) < 1.5)
                 ? lastVFAnchor?.rgb : nil
-            let fVal: [Double]? = (!isSport && lastFocusTap?.generation == g && requested - (lastFocusTap?.time ?? 0) < 12.0)
-                ? lastFocusTap?.point : nil
-            return (g, aVal, fVal)
+            guard !isSport, let tap = lastFocusTap, tap.generation == g, requested - tap.time < 12 else {
+                return (g, aVal, nil)
+            }
+            // Match the rotation applied to the portrait viewfinder when saving the still.
+            let x = Double(tap.point.x), y = Double(tap.point.y)
+            switch orientation {
+            case .portrait:           return (g, aVal, [x, y])
+            case .portraitUpsideDown: return (g, aVal, [1 - x, 1 - y])
+            case .landscapeLeft:      return (g, aVal, [y, 1 - x])
+            case .landscapeRight:     return (g, aVal, [1 - y, x])
+            }
         }
-        let p = Pending(crop: usesVirtualRear ? 1 : stop.crop, filter: filter, exposure: exposure, mode: mode, proRAW: settingsAreProRAW(settings),
+        let capType: String = {
+            if isSport { return "sport_heic" }
+            if bayerBurstCount > 1 { return "bayerBurst(\(bayerBurstCount))" }
+            if settingsAreProRAW(settings) { return expectsPaired ? "proRAW+processed" : "proRAW" }
+            if settings.rawPhotoPixelFormatType != 0 { return expectsPaired ? "bayerRAW+processed" : "bayerRAW" }
+            return "heic"
+        }()
+        let snapshot: CaptureQualityController.CaptureSnapshot? = (input?.device).map { d in
+            qualityController.buildSnapshot(
+                device: d, requestedFocalMM: stop.focalMM, softwareCrop: swCrop,
+                ultraWideFocalMM: ultraWideFocalMM, wideNativeFocalMM: Self.wideNativeFocalMM,
+                teleActualFocalMM: teleActualFocalMM, virtualWideFactor: virtualWideFactor,
+                virtualTeleFactor: virtualTeleFactor,
+                requestedDims: dimensions, captureType: capType,
+                qualityPrioritization: settings.photoQualityPrioritization,
+                resolutionDecision: resolutionDecision,
+                isAdjustingFocusAtPress: isAdjustingFocusAtPress, afWaitMs: afWaitMs
+            )
+        }
+        let p = Pending(crop: swCrop, filter: filter, exposure: exposure, mode: mode, proRAW: settingsAreProRAW(settings),
                         size48: size48, label: "\(Int(stop.focalMM.rounded()))mm", orientation: orientation,
                         isSport: isSport, sportGroupID: sportGroupID, isSportGroupPrimary: isSportPrimary,
-                        bayerBurstCount: bayerBurstCount,
-                        vfAnchor: anchor, focusPoint: focusPt, pressed: pressed, requested: requested, request: request, generation: curGen)
+                        bayerBurstCount: bayerBurstCount, expectsPairedCompanion: expectsPaired,
+                        vfAnchor: anchor, focusPoint: focusPt, pressed: pressed, requested: requested, request: request, generation: curGen,
+                        captureSnapshot: snapshot)
         var request0 = p
         if Diagnostics.enabled, let d = input?.device {
             let wb = d.deviceWhiteBalanceGains
             let tt = d.temperatureAndTintValues(for: wb)
+            let secNativeFactors = d.activeFormat.secondaryNativeResolutionZoomFactors.map { Double($0) }
+            let motionNow = qualityController.currentMotionScores
             request0.device = ["exposureDuration": d.exposureDuration.seconds, "iso": d.iso, "targetBias": d.exposureTargetBias,
                                "targetOffset": d.exposureTargetOffset, "wbGains": [wb.redGain, wb.greenGain, wb.blueGain],
-                               "wbTemperature": tt.temperature, "wbTint": tt.tint, "lensPosition": d.lensPosition,
+                               "wbTemperature": tt.temperature, "wbTint": tt.tint,
+                               "lensPositionNormalized0to1": d.lensPosition,
+                               "focusDistanceStatus": "unavailable_avfoundation_lensPosition_is_normalized_actuator_only",
+                               "isAdjustingFocusAtPress": isAdjustingFocusAtPress,
+                               "isAdjustingFocus": d.isAdjustingFocus,
+                               "afWaitMs": afWaitMs,
+                               "focusMode": d.focusMode.rawValue, "exposureMode": d.exposureMode.rawValue,
+                               "activeMaxExposureDuration": d.activeMaxExposureDuration.isValid ? d.activeMaxExposureDuration.seconds : -1,
+                               "requestedV5ShutterCap": lock.withLock { lastAppliedV5ShutterCap },
+                               "liveGyroRadPerSec": motionNow.gyro,
+                               "previewMotionScore": motionNow.preview,
+                               "secondaryNativeResolutionZoomFactors": secNativeFactors,
+                               "activeEngine": PhotoEngineV5.isFinalMode ? "v5-final" : (PhotoEngineV5.isActive ? "v5" : (PhotoEngineV4.isActive ? "v4-\(PhotoEngineV4.activeEngine.rawValue)" : "v3")),
+                               "v4Engine": PhotoEngineV4.activeEngine.rawValue,
+                               "v4LUT": PhotoEngineV4.activeLUTFileName,
+                               "v4ProRAWLTM": PhotoEngineV4.AcquisitionConfig.proRAWLocalToneMap,
+                               "v4DisableProRAWAdaptiveBias": PhotoEngineV4.AcquisitionConfig.disableProRAWAdaptiveBias,
                                "device": d.deviceType.rawValue, "format": "\(d.activeFormat.formatDescription.dimensions)",
                                "primaryConstituent": Diagnostics.plain(d.activePrimaryConstituent?.deviceType.rawValue ?? d.deviceType.rawValue),
                                "activeColorSpace": d.activeColorSpace.rawValue,
                                "supportedColorSpaces": d.activeFormat.supportedColorSpaces.map(\.rawValue),
+                               "captureQualitySnapshot": Diagnostics.plain(snapshot?.diagnosticDict),
                                "requestUptime": requested]
         }
         lock.withLock {
             pending[settings.uniqueID] = request0
+            if expectsPaired {
+                pairedBuffers[settings.uniqueID] = PairedCaptureBuffer()
+            }
             if bayerBurstCount > 1 {
                 bayerBurstGroups[settings.uniqueID] = BayerBurstGroup(expectedCount: bayerBurstCount)
             }
             if !flash, (!isSport || isSportPrimary) { pendingSnapRequest = (settings.uniqueID, orientation) }
         }
         readiness.startTrackingCaptureRequest(using: settings)
-        Self.log.info("capture \(settings.uniqueID) tap to request \((requested - pressed) * 1000) ms sport=\(isSport)")
+        Self.log.info("capture \(settings.uniqueID) tap to request \((requested - pressed) * 1000) ms sport=\(isSport) paired=\(expectsPaired)")
         output.capturePhoto(with: settings, delegate: self)
         updateBusy()
     }
@@ -943,12 +1200,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let bayer = formats.first(where: AVCapturePhotoOutput.isBayerRAWPixelFormat)
         let proRAW = formats.first(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat)
 
-        // Option A: True Multi-Frame Underexposed Bayer RAW Burst (Project Indigo / Chromagraph architecture —
-        // 100% bypasses Apple Deep Fusion, Smart HDR & baked sharpening, merged linearly in Metal!)
+        // Option A: True Multi-Frame Underexposed Bayer RAW Burst (Project Indigo / HDR+ / Chromagraph architecture —
+        // 100% bypasses Apple Deep Fusion, Smart HDR & baked sharpening, merged via overlapping Hanning Wiener tiles in Metal!)
         if !proRAWActive, mode.bayerBurst, !flash,
            let bayer,
            output.maxBracketedCapturePhotoCount >= 2 {
-            let burstCount = min(4, output.maxBracketedCapturePhotoCount)
+            let burstCount = min(6, output.maxBracketedCapturePhotoCount)
             let bracket = (0..<burstCount).map { _ in
                 AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(
                     exposureTargetBias: AVCaptureDevice.currentExposureTargetBias
@@ -973,14 +1230,27 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if let dims12 { s.maxPhotoDimensions = dims12 }
             return s
         }
-        let settings = AVCapturePhotoSettings(rawPixelFormatType: raw)
+        let settings: AVCapturePhotoSettings
+        if PhotoEngineV5.isFinalMode {
+            // Request paired RAW + Apple processed companion from the SAME shutter event when supported!
+            let codecs = output.availablePhotoCodecTypes
+            if codecs.contains(.hevc) {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: raw, processedFormat: [AVVideoCodecKey: AVVideoCodecType.hevc])
+            } else if codecs.contains(.jpeg) {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: raw, processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            } else {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: raw)
+            }
+        } else {
+            settings = AVCapturePhotoSettings(rawPixelFormatType: raw)
+        }
         if AVCapturePhotoOutput.isAppleProRAWPixelFormat(raw) {
             settings.photoQualityPrioritization = output.maxPhotoQualityPrioritization
         } else {
-            settings.photoQualityPrioritization = .speed
+            settings.photoQualityPrioritization = (settings.processedFileType != nil) ? .balanced : .speed
         }
         if let d = size48 ? dims48 : dims12 { settings.maxPhotoDimensions = d }
-        Self.log.info("request \(self.mode.rawValue, privacy: .public) \(stop.label, privacy: .public) fmt=\(Self.fourCC(raw), privacy: .public) max=\(settings.maxPhotoDimensions.width)x\(settings.maxPhotoDimensions.height) prio=\(settings.photoQualityPrioritization.rawValue) bias=\(stop.device.exposureTargetBias)")
+        Self.log.info("request \(self.mode.rawValue, privacy: .public) \(stop.label, privacy: .public) fmt=\(Self.fourCC(raw), privacy: .public) paired=\(settings.processedFileType != nil) max=\(settings.maxPhotoDimensions.width)x\(settings.maxPhotoDimensions.height) prio=\(settings.photoQualityPrioritization.rawValue) bias=\(stop.device.exposureTargetBias)")
         return settings
     }
 
@@ -1031,9 +1301,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         self.ultraWideFocalMM = uwMM
         self.teleActualFocalMM = teleMM
 
-        // 4 Classic Professional 35mm-Equivalent Optical Presets (zero 24mm distortion, native sensor readouts!):
-        // 28mm (Leica Q street) · 35mm (Leica M6 default) · 48mm (Exact 2x Quad-Bayer 12MP optical!) · 100mm (Tele)
-        let presets: [Double] = [28, 35, 48, teleMM]
+        // In V5, expose true 24mm optical Main alongside 35mm, 48mm (2x sensor-native), and Telephoto,
+        // and open the focal ruler down to true 13mm Ultra-Wide (fixing the legacy max(15, uwMM + 2) clamp!).
+        let presets: [Double] = PhotoEngineV5.isActive ? [24, 35, 48, teleMM] : [28, 35, 48, teleMM]
         let stops: [Stop] = presets.map { mm in
             if let tele = teleDevice, abs(mm - teleMM) < 1.0 {
                 return Stop(id: "focal@\(Int(mm))mm", label: "\(Int(mm))", focalMM: mm, device: tele, crop: 1)
@@ -1044,7 +1314,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let frontDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
         let front = frontDevice.map { Stop(id: $0.uniqueID, label: "24", focalMM: 24, device: $0, crop: 1) }
 
-        let minF = ultraWideDevice != nil ? uwMM : 24.0
+        let minF: Double = if PhotoEngineV5.isActive {
+            ultraWideDevice != nil ? max(13.0, uwMM) : 24.0
+        } else {
+            ultraWideDevice != nil ? max(15.0, uwMM + 2.0) : 24.0
+        }
         let maxF = teleDevice != nil ? min(200.0, teleMM * 2.0) : 120.0
 
         session.beginConfiguration()
@@ -1068,6 +1342,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let initial = (stops + [front].compactMap { $0 }).first { $0.id == preferred } ?? defaultStop
         use(initial)
         session.startRunning()
+        startV5MotionTrackingIfNeeded()
     }
 
     private func use(_ stop: Stop, formatChanged: Bool = false, request: Int? = nil, tap: TimeInterval? = nil) {
@@ -1079,7 +1354,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if wantsVirtual, (try? device.lockForConfiguration()) != nil {
                 let targetFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
                 if abs(device.videoZoomFactor - targetFactor) > 0.02 {
-                    device.ramp(toVideoZoomFactor: targetFactor, withRate: 12.0)
+                    device.ramp(toVideoZoomFactor: targetFactor, withRate: 4.5)
                 }
                 device.unlockForConfiguration()
             }
@@ -1117,30 +1392,44 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA
             video.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
             configureRaw(device, virtual: wantsVirtual)
+            // Configure hardware Geometric Distortion Correction & optical switching INSIDE session configuration
+            // so AVFoundation immediately activates rectilinear Ultra-Wide output on both video & still streams!
+            if (try? device.lockForConfiguration()) != nil {
+                if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+                if device.isGeometricDistortionCorrectionSupported { device.isGeometricDistortionCorrectionEnabled = true }
+                if PhotoEngineV5.isActive {
+                    // Applied cleanly below via applyV5ShutterPolicy after session commit!
+                    device.activeMaxExposureDuration = .invalid
+                } else if let maxS = PhotoEngineV4.AcquisitionConfig.controlledMaxExposureSeconds {
+                    device.activeMaxExposureDuration = CMTime(seconds: maxS, preferredTimescale: 1_000_000)
+                } else {
+                    device.activeMaxExposureDuration = .invalid
+                }
+                if wantsVirtual {
+                    device.setPrimaryConstituentDeviceSwitchingBehavior(.restricted, restrictedSwitchingBehaviorConditions: [.videoZoomChanged])
+                }
+                device.unlockForConfiguration()
+            }
+            if let uw = ultraWideDevice, uw != device, (try? uw.lockForConfiguration()) != nil {
+                if uw.isGeometricDistortionCorrectionSupported { uw.isGeometricDistortionCorrectionEnabled = true }
+                uw.unlockForConfiguration()
+            }
             session.commitConfiguration()
             if wantsVirtual, !proRAWActive {
-                virtualRear = nil
-                return use(stop, formatChanged: true, request: request, tap: tap)
+                // Fall back to physical device for this switch without permanently destroying virtualRear!
+                return use(Stop(id: stop.id, label: stop.label, focalMM: stop.focalMM, device: stop.device, crop: max(1.0, stop.focalMM / max(nativeFocalMM(for: stop.device), 1.0))),
+                           formatChanged: true, request: request, tap: tap)
             }
             if let c = video.connection(with: .video) {
                 if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = stop.isFront }
                 if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
-            }
-            let d = device
-            if (try? d.lockForConfiguration()) != nil {
-                if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
-                if d.isGeometricDistortionCorrectionSupported { d.isGeometricDistortionCorrectionEnabled = true }
-                if wantsVirtual {
-                    d.setPrimaryConstituentDeviceSwitchingBehavior(.auto, restrictedSwitchingBehaviorConditions: [])
-                }
-                d.unlockForConfiguration()
             }
         }
 
         if wantsVirtual, (try? device.lockForConfiguration()) != nil {
             let targetFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
             if !switchingDevice && !formatChanged && abs(device.videoZoomFactor - targetFactor) > 0.02 {
-                device.ramp(toVideoZoomFactor: targetFactor, withRate: 12.0)
+                device.ramp(toVideoZoomFactor: targetFactor, withRate: 4.5)
             } else {
                 if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
                 device.videoZoomFactor = targetFactor
@@ -1166,6 +1455,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             _crop = resolvedCrop
             _activeLensNativeMM = nativeMM
             lockedFrontActive = stop.isFront
+            lockedActiveDevice = device
             _usesVirtualRear = wantsVirtual
             if !stop.isFront { lockedFocalMM = currentMM }
             zoomStarted = tap
@@ -1174,12 +1464,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 pendingSnapRequest = nil
                 lastVFAnchor = nil
                 lastFocusTap = nil
+                CinemaEngine.resetViewfinderPrep()
             }
-            _analyzeExposure = shootsBayer
+            _analyzeExposure = adaptiveBias
         }
         if switchingDevice || formatChanged {
             setBias(device, initialBias())
             prepareSettings(resolvedStop)
+        }
+        if PhotoEngineV5.isActive {
+            applyV5ShutterPolicy(on: device, focalMM: resolvedStop.focalMM, force: true)
         }
         publishFormat(resolvedStop)
         let flash = output.supportedFlashModes.contains(.on)
@@ -1189,6 +1483,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.current = stop.isFront ? stop : matchedPreset
             self.isFrontActive = stop.isFront
             if !stop.isFront, shouldSyncFocal { self.focalMM = resolvedStop.focalMM }
+            self.activeLensTag = stop.isFront ? "FRONT" : Self.lensTag(forFocalMM: resolvedStop.focalMM, teleMM: self.teleFocalMM)
             self.flashAvailable = flash
         }
     }
@@ -1253,26 +1548,46 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    // MARK: - Exposure
+    // MARK: - Exposure (Leica M11 Highlight-Weighted Metering)
 
     private func initialBias() -> Float {
         biasVote = 0; biasStreak = 0
+        // Pure Bayer RAW starts -1.0 EV ETTR for full sensor highlight headroom;
+        // ProRAW starts neutral 0.0 EV (zero shadow-noise penalty indoors/night) and steps down smoothly
+        // up to -1.0 EV ONLY when live highlights threaten to clip!
         return shootsBayer ? -Float(Look.rawCompensation) : 0
     }
 
     private var shootsBayer: Bool {
         !proRAWActive && output.availableRawPhotoPixelFormatTypes.contains(where: AVCapturePhotoOutput.isBayerRAWPixelFormat)
     }
-    private var adaptiveBias: Bool { shootsBayer }
+    /// Leica M11 Live Highlight-Weighted Metering runs on BOTH ProRAW and Bayer RAW rear captures
+    /// so bright sunlit walls, clouds, and skies never clip in the ADC before CinemaEngine!
+    private var adaptiveBias: Bool {
+        guard let active, !active.isFront else { return false }
+        // V5 keeps ProRAW at 0.0 EV bias by default (preserving shadow SNR & avoiding forced negative bias);
+        // Bayer RAW retains -1.0 EV ETTR adaptive protection.
+        if PhotoEngineV5.isActive { return shootsBayer }
+        let allowProRAW = proRAWActive && !PhotoEngineV4.AcquisitionConfig.disableProRAWAdaptiveBias
+        return allowProRAW || shootsBayer
+    }
 
     private func updateBias(highlightShare: Double, peak: Double) {
-        guard adaptiveBias, let d = active?.device else { return }
-        let vote = highlightShare > 0.02 ? -1 : (highlightShare < 0.002 && peak < 0.8 ? 1 : 0)
+        guard adaptiveBias, let d = input?.device else { return }
+        let vote: Int
+        if highlightShare > 0.015 || (highlightShare > 0.004 && peak >= 0.992) {
+            vote = -1
+        } else if highlightShare < 0.002 && peak < 0.86 {
+            vote = 1
+        } else {
+            vote = 0
+        }
         biasStreak = vote == biasVote ? biasStreak + 1 : 1
         biasVote = vote
-        guard vote != 0, biasStreak >= 4 else { return }
+        guard vote != 0, biasStreak >= 3 else { return }
         let now = lock.withLock { _bias }
-        let next = min(0, max(-4 / 3, now + Float(vote) / 3))
+        let minBias: Float = shootsBayer ? -5.0 / 3.0 : -1.0
+        let next = min(0, max(minBias, now + Float(vote) / 3))
         guard abs(next - now) > 0.01 else { return }
         biasStreak = 0
         setBias(d, next)
@@ -1338,9 +1653,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             guard pulsedShutters.insert(id).inserted else { return false }
             if Diagnostics.enabled,
                let frame = diagnosticFrame,
-               frame.generation == request.generation, frame.info["filter"] as? String == request.filter,
-               frame.info["userEV"] as? Double == request.exposure,
-               ProcessInfo.processInfo.systemUptime - frame.uptime < 0.25 {
+               frame.generation == request.generation,
+               ProcessInfo.processInfo.systemUptime - frame.uptime < 1.25 {
                 diagnosticFrames[id] = frame
             }
             return !request.isSport || request.isSportGroupPrimary
@@ -1368,6 +1682,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         // then align & merge linearly on Metal GPU for zero Deep Fusion crunch + 2x cleaner shadows!
         if p.bayerBurstCount > 1 {
             handleBayerBurstFrame(id: id, p: p, photo: photo, error: error, callback: callback)
+            return
+        }
+
+        // Paired RAW + same-moment Apple processed companion capture (V5 Final):
+        // Collect BOTH callbacks for the same uniqueID cleanly before delivering to Library/QualityGate!
+        if p.expectsPairedCompanion {
+            handlePairedPhotoCallback(id: id, p: p, sensor: sensor, photo: photo, error: error, callback: callback)
             return
         }
 
@@ -1544,19 +1865,149 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
+    private func handlePairedPhotoCallback(
+        id: Int64, p: Pending, sensor: TimeInterval?, photo: AVCapturePhoto, error: Error?, callback: TimeInterval
+    ) {
+        let delivered = ProcessInfo.processInfo.systemUptime
+        let fileData = (error == nil) ? photo.fileDataRepresentation() : nil
+        let dims = photo.isRawPhoto ? photo.resolvedSettings.rawPhotoDimensions : photo.resolvedSettings.photoDimensions
+
+        let readyToFinalize: PairedCaptureBuffer? = lock.withLock {
+            var buf = pairedBuffers[id] ?? PairedCaptureBuffer()
+            if buf.preview == nil, let pr = shutterPreviews.removeValue(forKey: id) { buf.preview = pr }
+            if buf.frame == nil, let fr = diagnosticFrames.removeValue(forKey: id) { buf.frame = fr }
+
+            if photo.isRawPhoto {
+                buf.rawReceived = true
+                if let fileData {
+                    let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+                    let dng = photo.metadata[kCGImagePropertyDNGDictionary as String] as? [String: Any]
+                    let format = photo.pixelBuffer.map(CVPixelBufferGetPixelFormatType)
+                    buf.rawData = fileData
+                    buf.rawDims = dims
+                    buf.rawExif = exif
+                    buf.rawDNG = dng
+                    buf.rawOrientation = photo.metadata[kCGImagePropertyOrientation as String]
+                    buf.rawIsProRAW = format.map(AVCapturePhotoOutput.isAppleProRAWPixelFormat)
+                        ?? (dng.map { $0["CFAPlaneColor"] == nil } ?? p.proRAW)
+                    buf.rawPhotoPTS = photo.timestamp.seconds
+                    buf.rawFormatFourCC = format.map(Self.fourCC) ?? "?"
+                    buf.rawDelivered = delivered
+                    buf.rawCallback = callback
+                    buf.rawFlashEnabled = photo.resolvedSettings.isFlashEnabled
+                }
+            } else {
+                buf.companionReceived = true
+                if let fileData {
+                    buf.companionData = fileData
+                    buf.companionDims = dims
+                    // Inspect magic bytes to distinguish HEIC (`ftyp`) from JPEG (`FF D8`) reliably
+                    let isJPEG = fileData.count >= 2 && fileData[0] == 0xFF && fileData[1] == 0xD8
+                    buf.companionExt = isJPEG ? "jpg" : "heic"
+                }
+            }
+
+            if buf.rawReceived && buf.companionReceived && !buf.deliveredToLibrary {
+                buf.deliveredToLibrary = true
+                pairedBuffers[id] = buf
+                return buf
+            }
+            pairedBuffers[id] = buf
+            return nil
+        }
+
+        if let finalized = readyToFinalize {
+            deliverPairedCapture(id: id, p: p, sensor: sensor, buf: finalized)
+        }
+    }
+
+    private func deliverPairedCapture(id: Int64, p: Pending, sensor: TimeInterval?, buf: PairedCaptureBuffer) {
+        guard let onCapture else { return }
+        let primaryData: Data
+        let primaryExt: String
+        let deliveredDims: CMVideoDimensions
+        if let rawData = buf.rawData {
+            primaryData = rawData
+            primaryExt = "dng"
+            deliveredDims = buf.rawDims ?? CMVideoDimensions(width: 0, height: 0)
+        } else if let compData = buf.companionData {
+            primaryData = compData
+            primaryExt = buf.companionExt ?? "heic"
+            deliveredDims = buf.companionDims ?? CMVideoDimensions(width: 0, height: 0)
+        } else {
+            fail("The photo couldn't be captured (neither RAW nor processed companion delivered). Try again.")
+            return
+        }
+
+        let compDimsStr = buf.companionDims.map { "\($0.width)x\($0.height)" }
+        let deliveredAt = buf.rawDelivered > 0 ? buf.rawDelivered : ProcessInfo.processInfo.systemUptime
+        Self.log.info("paired capture \(id) raw=\(buf.rawData != nil) (\(deliveredDims.width)x\(deliveredDims.height)) proRAW=\(buf.rawIsProRAW) companion=\(buf.companionData != nil) (\(compDimsStr ?? "none", privacy: .public)) latency=\(String(format: "%.2fs", deliveredAt - p.pressed))")
+
+        var shot = Shot(
+            ext: primaryExt, crop: p.crop, filter: p.filter, exposure: p.exposure,
+            captureID: id, delivered: deliveredAt, preview: buf.preview,
+            vfAnchor: p.vfAnchor, focusPoint: p.focusPoint,
+            companionData: buf.companionData,
+            companionExt: buf.companionExt,
+            companionDimensions: compDimsStr,
+            captureSnapshot: p.captureSnapshot
+        )
+        if Diagnostics.enabled {
+            var info: [String: Any] = [
+                "captureID": id, "request": p.request, "stop": p.label, "crop": p.crop,
+                "mode": p.mode.rawValue, "filter": p.filter, "userEV": p.exposure,
+                "proRAWRequested": p.proRAW, "size48Requested": p.size48,
+                "deliveredProRAW": buf.rawIsProRAW,
+                "delivered": "\(deliveredDims.width)x\(deliveredDims.height)",
+                "deliveredRawDimensions": buf.rawDims.map { "\($0.width)x\($0.height)" } ?? "none",
+                "deliveredCompanionDimensions": compDimsStr ?? "none",
+                "deliveredCompanionExt": buf.companionExt ?? "none",
+                "pairedCaptureDelivered": (buf.rawData != nil && buf.companionData != nil),
+                "photoPTS": buf.rawPhotoPTS,
+                "orientation": Diagnostics.plain(buf.rawOrientation),
+                "stillExif": Diagnostics.plain(buf.rawExif),
+                "stillDNG": Diagnostics.plain(buf.rawDNG?.filter { !["ProfileHueSatMapData1", "ProfileHueSatMapData2", "ProfileLookTableData", "ProfileToneCurve", "DNGPrivateData"].contains($0.key) }),
+                "deviceAtRequest": Diagnostics.plain(p.device),
+                "captureQualityController": Diagnostics.plain(p.captureSnapshot?.diagnosticDict),
+                "timings": ["pressed": p.pressed, "requested": p.requested, "sensor": sensor ?? -1, "processed": buf.rawCallback, "delivered": deliveredAt],
+            ]
+            if let frame = buf.frame {
+                info["preview"] = Diagnostics.plain(frame.info)
+                info["previewPTS"] = frame.pts
+                info["previewAgeSeconds"] = buf.rawPhotoPTS - frame.pts
+            }
+            shot.diagnostic = Diagnostics.Capture(frame: buf.frame, info: info)
+        }
+
+        lock.withLock { _ = writing.insert(id) }
+        Task {
+            await onCapture(shot, primaryData)
+            lock.withLock { _ = writing.remove(id) }
+            updateBusy()
+        }
+    }
+
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         let id = resolvedSettings.uniqueID
-        let (pendingReq, unfinishedBurst) = lock.withLock { () -> (Pending?, BayerBurstGroup?) in
+        let (pendingReq, sensor, unfinishedBurst, unfinishedPaired) = lock.withLock { () -> (Pending?, TimeInterval?, BayerBurstGroup?, PairedCaptureBuffer?) in
             let req = pending[id]
+            let sens = sensorTimes[id]
             pending[id] = nil
             sensorTimes[id] = nil
             shutterPreviews[id] = nil
             diagnosticFrames[id] = nil
             pulsedShutters.remove(id)
             let burst = bayerBurstGroups.removeValue(forKey: id)
-            return (req, burst)
+            let paired = pairedBuffers.removeValue(forKey: id)
+            return (req, sens, burst, paired)
         }
-        if let unfinishedBurst {
+        if let paired = unfinishedPaired, !paired.deliveredToLibrary, let p = pendingReq {
+            if paired.rawData != nil || paired.companionData != nil {
+                deliverPairedCapture(id: id, p: p, sensor: sensor, buf: paired)
+            } else if let error {
+                fail("The photo couldn't be captured: \(error.localizedDescription). Try again.")
+            }
+        } else if let unfinishedBurst {
             if !unfinishedBurst.frames.isEmpty {
                 finalizeBayerBurst(id: id, group: unfinishedBurst)
             } else if let error {
@@ -1598,38 +2049,196 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let (isRec, isSportExposing, canDisplay) = lock.withLock { (recordingActive, sportExposureOpen, !previewPending) }
         guard isRec || isSportExposing || canDisplay else { previewDrops += 1; return }
 
+        let (k, bias, ev, filter, generation, analyzeExposure, lastZoom, frontActive, liveFocalMM, activeDev) = lock.withLock {
+            (_crop, Double(_bias), _exposure, _filter, self.generation, _analyzeExposure, _lastZoomActivity,
+             lockedFrontActive, lockedFrontActive ? 24.0 : lockedFocalMM, lockedActiveDevice)
+        }
+        frameCount += 1
+        // V5 Final cheap low-resolution preview-frame luma motion estimate (~10 Hz, <0.05 ms, zero GPU wait)
+        if PhotoEngineV5.isFinalMode && !isSportExposing {
+            qualityController.ingestPreviewPixelBuffer(pb, now: now)
+        }
+        // Poll actual AVFoundation activePrimaryConstituent using thread-safe activeDev reference
+        // so HUD honestly reports the real physical lens & flags destructive digital crop zones.
+        if frameCount % 6 == 0, !frontActive, let dev = activeDev {
+            let actualTag: String
+            let cropFlag: Bool
+            if PhotoEngineV5.isFinalMode {
+                let assess = CaptureQualityController.assessLensAndCrop(
+                    device: dev, requestedFocalMM: liveFocalMM, softwareCrop: k,
+                    ultraWideFocalMM: ultraWideFocalMM, wideNativeFocalMM: Self.wideNativeFocalMM,
+                    teleActualFocalMM: teleActualFocalMM, virtualWideFactor: virtualWideFactor,
+                    virtualTeleFactor: virtualTeleFactor
+                )
+                actualTag = assess.actualConstituentTag
+                cropFlag = assess.isDestructiveCrop
+            } else {
+                let actualType = dev.activePrimaryConstituent?.deviceType ?? dev.deviceType
+                switch actualType {
+                case .builtInUltraWideCamera: actualTag = "UW"
+                case .builtInTelephotoCamera: actualTag = "TELE"
+                default:                      actualTag = "MAIN"
+                }
+                let teleMM = teleActualFocalMM
+                let inUWTrap = (actualTag == "UW" && liveFocalMM > 15.5)
+                let inMainDeadZone = (actualTag == "MAIN" && liveFocalMM > 52.0)
+                let inTeleCrop = (actualTag == "TELE" && liveFocalMM > teleMM * 2.05)
+                cropFlag = inUWTrap || inMainDeadZone || inTeleCrop
+            }
+            DispatchQueue.main.async {
+                if !self.isFrontActive {
+                    if self.activeLensTag != actualTag { self.activeLensTag = actualTag }
+                    if self.isDigitalCropZone != cropFlag { self.isDigitalCropZone = cropFlag }
+                } else if self.isDigitalCropZone {
+                    self.isDigitalCropZone = false
+                }
+            }
+            // Refresh V5 focal- and motion-aware shutter ceiling periodically (~2 Hz) off videoQueue
+            if PhotoEngineV5.isActive, frameCount % 30 == 0, !isSportExposing {
+                let fNow = liveFocalMM
+                queue.async { [weak self] in
+                    guard let self, let d = self.input?.device else { return }
+                    self.applyV5ShutterPolicy(on: d, focalMM: fNow, force: false)
+                }
+            }
+        }
+
+        // FAST ZERO-COPY ASYNC V5 LIVE VIEWFINDER PATH (ZERO waitUntilCompleted(), ZERO videoQueue CI stalls!)
+        if PhotoEngineV5.isActive, !isRec, !isSportExposing,
+           let v5Look = PhotoEngineV5.LookID.resolve(filter, strict: false) {
+            if analyzeExposure, !analyzing, frameCount % 12 == 0, now - lastZoom > 0.45 {
+                var imgForAna = CIImage(cvPixelBuffer: pb)
+                if imgForAna.extent.width > imgForAna.extent.height {
+                    imgForAna = imgForAna.oriented(.right)
+                    imgForAna = imgForAna.transformed(by: CGAffineTransform(translationX: -imgForAna.extent.minX, y: -imgForAna.extent.minY))
+                }
+                analyzeAsync(imgForAna, generation: generation)
+            }
+
+            // On-demand crisp 720px shutter snapshot off videoQueue
+            if let snap = lock.withLock({ () -> (id: Int64, orientation: OrientationMonitor.DeviceOrientation)? in
+                guard let req = pendingSnapRequest else { return nil }
+                pendingSnapRequest = nil
+                return req
+            }) {
+                var baseImg = CIImage(cvPixelBuffer: pb)
+                if baseImg.extent.width > baseImg.extent.height {
+                    baseImg = baseImg.oriented(.right)
+                    baseImg = baseImg.transformed(by: CGAffineTransform(translationX: -baseImg.extent.minX, y: -baseImg.extent.minY))
+                }
+                if k > 1.001 {
+                    let e = baseImg.extent, w = e.width / k, h = e.height / k
+                    baseImg = baseImg.cropped(to: CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h))
+                        .transformed(by: CGAffineTransform(translationX: -(e.midX - w / 2), y: -(e.midY - h / 2)))
+                }
+                let snapSmall = Look.fit(baseImg, 720)
+                let snapEV = ev - bias
+                previewSnapQueue.async { [weak self] in
+                    guard let self else { return }
+                    let graded = PhotoEngineV5.renderViewfinderCIImage(snapSmall, look: v5Look, exposureEV: snapEV) ?? snapSmall
+                    var oriented = graded
+                    switch snap.orientation {
+                    case .landscapeLeft:      oriented = graded.oriented(.left)
+                    case .landscapeRight:     oriented = graded.oriented(.right)
+                    case .portraitUpsideDown: oriented = graded.oriented(.down)
+                    case .portrait:           break
+                    }
+                    oriented = oriented.transformed(by: CGAffineTransform(translationX: -oriented.extent.minX, y: -oriented.extent.minY))
+                    if let cg = Self.snapContext.createCGImage(oriented, from: oriented.extent, format: .RGBA8, colorSpace: Look.outputSpace) {
+                        self.lock.withLock {
+                            if self.pending[snap.id] != nil { self.shutterPreviews[snap.id] = cg }
+                        }
+                    }
+                }
+            }
+
+            // Non-blocking diagnostic preview cache (2 Hz off videoQueue so 60fps viewfinder NEVER stalls!)
+            if Diagnostics.enabled, frameCount % 15 == 0,
+               lock.withLock({ () -> Bool in
+                   guard !v5DiagSnapBusy else { return false }
+                   v5DiagSnapBusy = true
+                   return true
+               }) {
+                let ptsSec = CMSampleBufferGetPresentationTimeStamp(sb).seconds
+                let attachments = CMCopyDictionaryOfAttachments(allocator: nil, target: sb, attachmentMode: kCMAttachmentMode_ShouldPropagate) as? [String: Any]
+                let diagPB = pb
+                let diagEV = ev - bias
+                previewSnapQueue.async { [weak self] in
+                    guard let self else { return }
+                    defer { self.lock.withLock { self.v5DiagSnapBusy = false } }
+                    var dImg = CIImage(cvPixelBuffer: diagPB)
+                    if dImg.extent.width > dImg.extent.height {
+                        dImg = dImg.oriented(.right)
+                        dImg = dImg.transformed(by: CGAffineTransform(translationX: -dImg.extent.minX, y: -dImg.extent.minY))
+                    }
+                    if k > 1.001 {
+                        let e = dImg.extent, w = e.width / k, h = e.height / k
+                        dImg = dImg.cropped(to: CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h))
+                            .transformed(by: CGAffineTransform(translationX: -(e.midX - w / 2), y: -(e.midY - h / 2)))
+                    }
+                    let dFit = Look.fit(dImg, 1440)
+                    let dGraded = PhotoEngineV5.renderViewfinderCIImage(dFit, look: v5Look, exposureEV: diagEV) ?? dFit
+                    if let ungraded = Self.snapContext.createCGImage(dFit, from: dFit.extent, format: .RGBA8, colorSpace: Look.outputSpace),
+                       let graded = Self.snapContext.createCGImage(dGraded, from: dGraded.extent, format: .RGBA8, colorSpace: Look.outputSpace) {
+                        let frame = Diagnostics.Frame(
+                            ungraded: ungraded, graded: graded, buffer: diagPB, preLook: dFit,
+                            pts: ptsSec, uptime: now, generation: generation,
+                            info: ["exif": Diagnostics.plain(attachments?[kCGImagePropertyExifDictionary as String]),
+                                   "filter": filter, "v5Look": v5Look.rawValue,
+                                   "renderEV": diagEV, "userEV": ev, "targetBias": bias, "crop": k,
+                                   "size": "\(Int(dFit.extent.width))x\(Int(dFit.extent.height))",
+                                   "pixelFormat": Self.fourCC(CVPixelBufferGetPixelFormatType(diagPB)),
+                                   "domain": "ISP video, display-referred (V5 33^3 P3->P3)",
+                                   "lookVersion": Look.version, "v5Version": PhotoEngineV5.version]
+                        )
+                        self.lock.withLock { self.diagnosticFrame = frame }
+                    }
+                }
+            }
+
+            guard canDisplay else { return }
+            guard lock.withLock({
+                guard self.generation == generation else { return false }
+                if let tap = zoomStarted {
+                    Self.log.notice("zoom tap to first V5 frame \(Int((ProcessInfo.processInfo.systemUptime - tap) * 1000)) ms")
+                    zoomStarted = nil
+                }
+                previewPending = true
+                return true
+            }) else { return }
+            onFrame(PreviewSample(v5PixelBuffer: pb, look: v5Look, crop: k, exposureEV: ev - bias, generation: generation))
+            return
+        }
+
+        // Legacy / Video Recording / Sport Mode CIImage preview path
         var img = CIImage(cvPixelBuffer: pb)
         if img.extent.width > img.extent.height {
             img = img.oriented(.right)
             img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
-        }
-        let (k, bias, ev, filter, generation, analyzeExposure, lastZoom) = lock.withLock {
-            (_crop, Double(_bias), _exposure, _filter, self.generation, _analyzeExposure, _lastZoomActivity)
         }
         if k > 1.001 {
             let e = img.extent, w = e.width / k, h = e.height / k
             img = img.cropped(to: CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h))
                 .transformed(by: CGAffineTransform(translationX: -(e.midX - w / 2), y: -(e.midY - h / 2)))
         }
-        // Bound viewfinder GPU workload if hardware ever delivers a full-res frame.
         let maxSide = max(img.extent.width, img.extent.height)
         if maxSide > 1440 {
             let s = 1440 / maxSide
             img = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
         }
-        frameCount += 1
         if isSportExposing {
             captureSportExposureFrame(img)
-        } else if frameCount % 6 == 0 {
-            sampleVFAnchorAsync(img, bias: bias, generation: generation, uptime: now)
+        } else if !PhotoEngineV5.isActive, frameCount % 6 == 0 {
+            let isMono = V2.Profile(id: filter)?.isMono ?? false
+            sampleVFAnchorAsync(img, bias: bias, isMono: isMono, generation: generation, uptime: now)
         }
-        // Pause Bayer adaptiveBias while actively zooming so exposure never jumps mid-zoom.
-        if analyzeExposure, !analyzing, frameCount % 12 == 0, now - lastZoom > 0.45 {
+        // Pause Leica M11 Highlight-Weighted Metering while recording video or actively zooming so exposure never steps mid-pan/clip.
+        if analyzeExposure, !analyzing, !isRec, frameCount % 12 == 0, now - lastZoom > 0.45 {
             analyzeAsync(img, generation: generation)
         }
         var recipe = Recipe(filter: filter)
         recipe.exposure = ev - bias
-        guard let out = Look.applyPreview(recipe, to: img) else { return }
+        guard let out = Look.applyPreview(recipe, to: img, focalMM: liveFocalMM) else { return }
 
         // Feed live-graded V2 CIImage straight to GPU video encoder without dropping frames!
         if isRec {
@@ -1673,7 +2282,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             return true
         }) else { return }
 
-        if Diagnostics.enabled, frameCount % 4 == 0,
+        if Diagnostics.enabled, frameCount % 2 == 0,
            let ungraded = Look.previewContext.createCGImage(img, from: img.extent, format: .RGBA8, colorSpace: Look.outputSpace),
            let graded = Look.previewContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: Look.outputSpace) {
             let attachments = CMCopyDictionaryOfAttachments(allocator: nil, target: sb, attachmentMode: kCMAttachmentMode_ShouldPropagate) as? [String: Any]
@@ -1739,7 +2348,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         return SportEngine.MotionContext(burstFrames: orientedFrames, gyroPan: gyroVec, flashUsed: flashUsed)
     }
 
-    private func sampleVFAnchorAsync(_ ungradedImg: CIImage, bias: Double, generation: Int, uptime: TimeInterval) {
+    private func sampleVFAnchorAsync(_ ungradedImg: CIImage, bias: Double, isMono: Bool, generation: Int, uptime: TimeInterval) {
         let shouldRun: Bool = lock.withLock {
             guard !vfAnchorBusy else { return false }
             vfAnchorBusy = true
@@ -1749,8 +2358,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         analysisQueue.async { [weak self] in
             guard let self else { return }
             defer { self.lock.withLock { self.vfAnchorBusy = false } }
+            // Update temporally smoothed live CinemaEngine lighting-ratio sculptor & CAT02 only when V3/mono is active.
+            if !PhotoEngineV4.isActive || isMono {
+                CinemaEngine.updateViewfinderPrep(from: ungradedImg, isMono: isMono)
+            }
             guard let rawRGB = V2.measureViewfinderAnchor(from: ungradedImg) else { return }
-            // Compensate for Bayer ETTR highlight-protection bias (-bias = +1.0 EV) so vfAnchor matches
+            // Compensate for highlight-weighted metering bias (-bias) so vfAnchor matches
             // 100% what the user actually sees on the live viewfinder screen!
             let biasGain = exp2(-bias)
             let rgb = rawRGB.map { $0 * biasGain }
@@ -1790,7 +2403,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
 extension Camera.Shot {
     var provisionalRecipe: Recipe {
-        var r = Recipe(filter: filter, crop: crop)
+        let resolvedFilter = PhotoEngineV5.isActive ? Filter.migrated(filter) : filter
+        var r = Recipe(filter: resolvedFilter, crop: crop)
+        if PhotoEngineV5.isActive {
+            r.engine = PhotoEngineV5.recipeEngineID
+        }
         r.exposure = min(max(exposure, Recipe.exposureRange.lowerBound), Recipe.exposureRange.upperBound)
         if sportMotion != nil {
             r.isSport = true
@@ -1883,7 +2500,23 @@ struct PreviewView: UIViewRepresentable {
                     camera.finishDisplay()
                     return
                 }
-                self.renderOnMetalQueue(sample.image, onComplete: { [weak camera] in
+                if let pb = sample.pixelBuffer, let v5Look = sample.v5Look, let layer = self.cachedMetalLayer {
+                    let srcW = CVPixelBufferGetWidth(pb), srcH = CVPixelBufferGetHeight(pb)
+                    let upright = srcW > srcH ? CGSize(width: srcH, height: srcW) : CGSize(width: srcW, height: srcH)
+                    self.sizeLock.withLock { self.lastImageSize = upright }
+                    let dispatched = PhotoEngineV5.renderViewfinderAsync(
+                        pixelBuffer: pb, to: layer, look: v5Look,
+                        crop: sample.v5Crop, exposureEV: sample.v5EV,
+                        completion: { [weak camera] in camera?.finishDisplay() }
+                    )
+                    if !dispatched { camera.finishDisplay() }
+                    return
+                }
+                guard let img = sample.image else {
+                    camera.finishDisplay()
+                    return
+                }
+                self.renderOnMetalQueue(img, onComplete: { [weak camera] in
                     camera?.finishDisplay()
                 })
             }
@@ -1929,8 +2562,22 @@ struct PreviewView: UIViewRepresentable {
         @objc private func tapped(_ g: UITapGestureRecognizer) {
             let pt = g.location(in: self)
             guard bounds.width > 0, bounds.height > 0 else { return }
-            let nx = min(max(pt.x / bounds.width, 0), 1)
-            let ny = min(max(pt.y / bounds.height, 0), 1)
+            let imgSize = sizeLock.withLock { lastImageSize }
+            let nx: CGFloat
+            let ny: CGFloat
+            if imgSize.width > 0, imgSize.height > 0 {
+                // Inverse of aspect-fill transform so tap-to-focus lands on the exact pixel tapped.
+                let scale = max(bounds.width / imgSize.width, bounds.height / imgSize.height)
+                let scaledW = imgSize.width * scale
+                let scaledH = imgSize.height * scale
+                let ox = (bounds.width - scaledW) * 0.5
+                let oy = (bounds.height - scaledH) * 0.5
+                nx = min(max((pt.x - ox) / scaledW, 0), 1)
+                ny = min(max((pt.y - oy) / scaledH, 0), 1)
+            } else {
+                nx = min(max(pt.x / bounds.width, 0), 1)
+                ny = min(max(pt.y / bounds.height, 0), 1)
+            }
             // Convert portrait view coordinates to 90°-rotated landscape camera sensor coordinates.
             let sensor = CGPoint(x: ny, y: isFront ? nx : (1.0 - nx))
             onTap?(sensor)
