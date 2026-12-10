@@ -264,12 +264,15 @@ final class CaptureQualityController {
         effectiveFocalMM f35: Double,
         gyroRadPerSec: Double,
         previewMotionScore: Double,
-        brightnessValue bv: Double
+        brightnessValue bv: Double,
+        isNightLook: Bool = false
     ) -> ShutterPolicyDecision {
         let fEff = max(13.0, f35)
         let highMotion = (gyroRadPerSec > 0.22) || (previewMotionScore > 0.060)
         let modMotion  = (gyroRadPerSec > 0.11) || (previewMotionScore > 0.028)
         let verySteady = (gyroRadPerSec < 0.06) && (previewMotionScore < 0.015)
+        let nightSteady = (gyroRadPerSec < 0.09) && (previewMotionScore < 0.022)
+        let nightRockSteady = (gyroRadPerSec < 0.045) && (previewMotionScore < 0.012)
 
         var baseMaxSec: Double
         var regime: String
@@ -324,12 +327,24 @@ final class CaptureQualityController {
             }
         }
 
-        // Permit strictly at most ONE-STOP relaxation ONLY when BOTH gyro and preview motion
-        // are demonstrably low AND the scene needs the light (BV < 0.0, e.g., dim interior/night).
+        // Dedicated night looks (AFTER HOURS / BLUE HOUR) with OIS-stabilized Main/UW lenses (< 42mm):
+        // when the camera & scene are demonstrably steady, relax handheld shutter smoothly to gather
+        // 1-2.5x more photons before climbing to ISO 3200-6400; immediately hold fast shutter on motion!
         var relaxed = false
-        if verySteady && bv < 0.0 {
+        if isNightLook && fEff < 42.0 && !highMotion && !modMotion {
+            if nightRockSteady && bv < -1.5 {
+                baseMaxSec = 1.0 / 10.0
+                relaxed = true
+                regime = "night_ois_steady_1_10s"
+            } else if nightSteady && bv < 0.5 {
+                baseMaxSec = 1.0 / 15.0
+                relaxed = true
+                regime = "night_ois_steady_1_15s"
+            }
+        }
+        // Standard one-stop relaxation when BOTH gyro and preview motion are demonstrably low AND BV < 0.0
+        if !relaxed && verySteady && bv < 0.0 {
             baseMaxSec *= 2.0
-            // Never relax slower than 1/30s on Main/UW, 1/60s on Tele, or 1/125s on 200mm
             let floorSec: Double = fEff >= 156.0 ? (1.0 / 125.0) : (fEff >= 85.0 ? (1.0 / 60.0) : (1.0 / 30.0))
             baseMaxSec = min(baseMaxSec, floorSec)
             relaxed = true
@@ -348,7 +363,12 @@ final class CaptureQualityController {
 
     /// Applies the motion-aware shutter ceiling onto `device.activeMaxExposureDuration`.
     @discardableResult
-    func applyShutterPolicy(on device: AVCaptureDevice, effectiveFocalMM f35: Double, force: Bool = false) -> ShutterPolicyDecision {
+    func applyShutterPolicy(
+        on device: AVCaptureDevice,
+        effectiveFocalMM f35: Double,
+        isNightLook: Bool = false,
+        force: Bool = false
+    ) -> ShutterPolicyDecision {
         let (gyro, prevMot) = currentMotionScores
         let expSec = max(1e-5, device.exposureDuration.seconds)
         let iso = max(25.0, Double(device.iso))
@@ -359,7 +379,8 @@ final class CaptureQualityController {
             effectiveFocalMM: f35,
             gyroRadPerSec: gyro,
             previewMotionScore: prevMot,
-            brightnessValue: bv
+            brightnessValue: bv,
+            isNightLook: isNightLook
         )
 
         let minD = device.activeFormat.minExposureDuration.seconds
@@ -478,7 +499,8 @@ final class CaptureQualityController {
         dims12: CMVideoDimensions?,
         dims48: CMVideoDimensions?,
         lensAssessment: LensCropAssessment,
-        device: AVCaptureDevice
+        device: AVCaptureDevice,
+        isNightLook: Bool = false
     ) -> ResolutionDecision {
         guard proRAWActive, let d48 = dims48 else {
             return ResolutionDecision(
@@ -518,6 +540,14 @@ final class CaptureQualityController {
         let iso = max(25.0, Double(device.iso))
         let fNum = max(1.4, Double(device.lensAperture))
         let bv = log2((fNum * fNum) / expSec) - log2(iso / 3.125)
+        if isNightLook && bv < 1.5 {
+            return ResolutionDecision(
+                use48MP: false,
+                modeTag: "12MP_stepdown_night_quadpixel",
+                reason: String(format: "night_look_quadpixel_snr_priority(BV=%.2f,ISO=%.0f)", bv, iso),
+                requestedDimensions: dims12
+            )
+        }
         if bv < 2.0 || iso > 320.0 {
             return ResolutionDecision(
                 use48MP: false,

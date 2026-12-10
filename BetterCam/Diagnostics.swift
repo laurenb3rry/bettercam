@@ -174,12 +174,28 @@ enum Diagnostics {
                 info["qualityGate"] = plain(gate.diagnosticDict)
             }
             info["renderer"] = ["description": Look.rendererDescription, "lookVersion": Look.version,
-                                "gradeRevision": Grade.revision, "recipeVersion": Recipe.current, "engine": Recipe.engine]
+                                "gradeRevision": Grade.revision, "recipeVersion": recipe.version, "engine": recipe.engine]
             info["stillRender"] = ["captureCorrectionEV": recipe.baseExposure, "userEV": recipe.exposure,
                                    "guide": "\(Int(guide.extent.width))x\(Int(guide.extent.height))"]
+            if let plan = recipe.gradingPlanV10, let json = try? JSONEncoder().encode(plan) {
+                info["gradingPlanV10"] = try? JSONSerialization.jsonObject(with: json)
+            }
+            if let frozen = recipe.frozenCapturePlan, let json = try? JSONEncoder().encode(frozen) {
+                info["frozenCapturePlanV10"] = try? JSONSerialization.jsonObject(with: json)
+            }
+            if let prov = recipe.captureProvenanceV9, let json = try? JSONEncoder().encode(prov) {
+                info["captureProvenanceV9"] = try? JSONSerialization.jsonObject(with: json)
+            }
+            if let v18State = recipe.v18GradingState, let json = try? JSONEncoder().encode(v18State) {
+                info["v18GradingState"] = try? JSONSerialization.jsonObject(with: json)
+            }
+            if let plan = recipe.gradePlan, let json = try? JSONEncoder().encode(plan) {
+                info["gradePlan"] = try? JSONSerialization.jsonObject(with: json)
+            }
             if let raw = CIRAWFilter(imageURL: source) {
                 info["stillDecode"] = ["nativeSize": "\(Int(raw.nativeSize.width))x\(Int(raw.nativeSize.height))",
                                        "asShotCCT": raw.neutralTemperature, "asShotTint": raw.neutralTint,
+                                       "baselineExposure": raw.baselineExposure,
                                        "neutralChromaticity": "\(raw.neutralChromaticity)"]
             }
             let frame = capture.frame
@@ -197,7 +213,13 @@ enum Diagnostics {
             }
             if let frame {
                 info["ispBuffer"] = try saveBuffer(frame.buffer, to: staging.appending(path: "isp-planes.bin"))
-                if let v5Look = recipe.v5Look {
+                if let v9Look = recipe.v9Look {
+                    info["previewAdapter"] = "BetterCam Definitive (\(DefinitiveEngine.version)) two-tier color-managed Metal viewfinder (\(v9Look.rawValue))"
+                    info["previewEncoding"] = VideoColorEncodingV9.provenance(frame.buffer)
+                } else if recipe.v6Look?.isPrint == true {
+                    info["previewAdapter"] = "SDR ISP to extended-linear Rec.2020, then the scene-referred print transform"
+                    info["previewEncoding"] = PhotographicPrint.VideoEncoding.provenance(frame.buffer)
+                } else if let v5Look = recipe.v5Look {
                     let cks = PhotoEngineV5.lutChecksums(for: v5Look)
                     info["previewAdapter"] = "PhotoEngineV5 calibrated 33^3 Display P3 -> Display P3 LUT (\(v5Look.viewfinderLUTFileName), sha256=\(cks.vfSHA256.prefix(16)))"
                 } else if PhotoEngineV4.isActive && !recipe.isSilver {
@@ -211,7 +233,36 @@ enum Diagnostics {
                     if let adapted { info["adaptedVideo"] = try saveLinear(adapted, name: "adapted-video", in: staging) }
                 }
             }
-            if let v5Look = recipe.v5Look {
+            if let v9Look = recipe.v9Look {
+                var v9Info: [String: Any] = [
+                    "engine": DefinitiveEngine.version,
+                    "engineID": DefinitiveEngine.engineID,
+                    "planVersion": DefinitiveEngine.planVersion,
+                    "v18SchemaVersion": BetterCamV18Weights.schemaVersion,
+                    "compiledDefinitiveBuild": DefinitiveEngine.compiledDefinitiveBuild,
+                    "lookID": v9Look.rawValue,
+                    "lookName": v9Look.fullName,
+                    "isMono": v9Look.isMono,
+                    "padTone": recipe.padTone,
+                    "padColor": recipe.padColor,
+                    "workingColorSpace": "extendedLinearITUR_2020",
+                    "workingPixelFormat": "RGBA16Float",
+                    "skySegModelAvailable": SkySegmentationEngine.shared.isModelAvailable,
+                    "skySegModelLoaded": SkySegmentationEngine.shared.isModelLoaded,
+                    "plannerTargetHz": LiveGradingPlanner.defaultTargetHz,
+                    "plannerEMAAlpha": LiveGradingPlanner.defaultEMAAlpha,
+                    "bcperfLines": BCPERFLogger.snapshotRecentLines(),
+                ]
+                if let v18State = recipe.v18GradingState, let json = try? JSONEncoder().encode(v18State) {
+                    v9Info["v18GradingState"] = try? JSONSerialization.jsonObject(with: json)
+                }
+                if let tel = DefinitiveGradingEngine.lastRenderTelemetry {
+                    v9Info["lutSource"] = tel.lutSource
+                    v9Info["tilesRendered"] = tel.tilesRendered
+                    v9Info["renderSeconds"] = tel.renderSeconds
+                }
+                info["v9Pipeline"] = v9Info
+            } else if let v5Look = recipe.v5Look {
                 let cks = PhotoEngineV5.lutChecksums(for: v5Look)
                 var v5Info: [String: Any] = [
                     "engine": PhotoEngineV5.isFinalMode ? "BetterCam_V5_Final" : "BetterCam_V5",
@@ -260,14 +311,15 @@ enum Diagnostics {
             //    - Display P3 10-bit HEIF (`bettercam-final.heic`) when V5 Final active
             //    - Separate diagnostic RAW render (`bettercam-raw-render.jpg`) if fallback was selected!
             let start = ProcessInfo.processInfo.systemUptime
-            let exportJPG = staging.appending(path: PhotoEngineV5.isFinalMode ? "bettercam-final.jpg" : "still.jpg")
+            let isModernMaster = DefinitiveEngine.isActive || PhotoEngineV5.isFinalMode
+            let exportJPG = staging.appending(path: isModernMaster ? "bettercam-final.jpg" : "still.jpg")
             let okJPG = Look.writeJPEG(source, recipe: recipe, to: exportJPG)
             let jpgSeconds = ProcessInfo.processInfo.systemUptime - start
 
             var okHEIF = false
             var heifSeconds = 0.0
             var heifMeta: [String: Any] = [:]
-            if PhotoEngineV5.isFinalMode {
+            if isModernMaster {
                 let hStart = ProcessInfo.processInfo.systemUptime
                 let exportHEIF = staging.appending(path: "bettercam-final.heic")
                 okHEIF = Look.writeHEIF10(source, recipe: recipe, to: exportHEIF)

@@ -1,6 +1,7 @@
 import CoreImage
 import CoreML
 import Foundation
+import Metal
 import os
 import Vision
 
@@ -36,6 +37,94 @@ enum DepthEngine {
             guard !patch.isEmpty else { return 2.0 }
             patch.sort()
             return max(0.15, patch[patch.count / 2])
+        }
+
+        /// Converts this metric depth map (meters, smaller = near, larger = far) into a normalized
+        /// `.r16Float` 2D `MTLTexture` with `0.0 = near` and `1.0 = far` using robust P2..P98
+        /// percentile normalization matching `DepthTextureConverter.normalizeDepthSamples`.
+        func makeNormalizedMTLTexture(device: MTLDevice) -> MTLTexture? {
+            let count = width * height
+            guard width > 0, height > 0, meters.count == count else { return nil }
+
+            let minValid: Float = 1e-4
+            let step = max(1, count / 4096)
+            var validSub: [Float] = []
+            validSub.reserveCapacity(min(count, 4096))
+            var sampledTotal = 0
+            for i in stride(from: 0, to: count, by: step) {
+                sampledTotal += 1
+                let v = meters[i]
+                if v.isFinite && v > minValid {
+                    validSub.append(v)
+                }
+            }
+            guard sampledTotal > 0, Double(validSub.count) / Double(sampledTotal) >= 0.05 else {
+                return nil
+            }
+
+            validSub.sort()
+            let n = validSub.count
+            let nearM = validSub[min(n - 1, Int(Double(n - 1) * 0.02))]
+            let farM = validSub[min(n - 1, Int(Double(n - 1) * 0.98))]
+            guard farM.isFinite && farM > minValid else { return nil }
+
+            let span = max(farM - nearM, 0.25)
+            let invSpan = 1.0 / span
+
+            var halfBits = [UInt16](repeating: 0, count: count)
+            for i in 0..<count {
+                let v = meters[i]
+                let norm: Float
+                if v.isFinite && v > minValid {
+                    norm = min(1.0, max(0.0, (v - nearM) * invSpan))
+                } else {
+                    norm = 0.0
+                }
+                halfBits[i] = Self.float32ToFloat16Bits(norm)
+            }
+
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r16Float,
+                width: width,
+                height: height,
+                mipmapped: false
+            )
+            desc.usage = [.shaderRead]
+            desc.storageMode = .shared
+            guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+            halfBits.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                texture.replace(
+                    region: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: width * MemoryLayout<UInt16>.size
+                )
+            }
+            return texture
+        }
+
+        @inline(__always)
+        private static func float32ToFloat16Bits(_ value: Float) -> UInt16 {
+            guard value.isFinite else {
+                return value.isNaN ? 0x7E00 : (value.sign == .minus ? 0xFC00 : 0x7C00)
+            }
+            let bits = value.bitPattern
+            let sign = UInt16((bits >> 16) & 0x8000)
+            let exp = Int((bits >> 23) & 0xFF) - 127
+            let frac = bits & 0x007FFFFF
+            if exp > 15 { return sign | 0x7C00 }
+            if exp < -14 {
+                if exp < -24 { return sign }
+                let mant = (0x00800000 | frac) >> UInt32(-14 - exp + 13)
+                return sign | UInt16(mant)
+            }
+            let hExp = UInt16(exp + 15) << 10
+            let hFrac = UInt16((frac + 0x00001000) >> 13)
+            if hFrac == 0x0400 {
+                return sign | (UInt16(exp + 16) << 10)
+            }
+            return sign | hExp | hFrac
         }
     }
 

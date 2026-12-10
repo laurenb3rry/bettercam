@@ -20,6 +20,8 @@ struct CameraView: View {
     @StateObject private var orientation = OrientationMonitor()
     @ObservedObject private var diagStatus = DiagnosticsStatus.shared
     @ObservedObject private var v5Status = PhotoEngineV5Status.shared
+    @ObservedObject private var v6Status = PhotoEngineV6Status.shared
+    @ObservedObject private var v9Status = DefinitiveEngineStatus.shared
     @AppStorage("lastLens") private var lastLens = ""
     @AppStorage("cameraFilter") private var filterID = Filter.all[0].id
     @State private var showGallery = false
@@ -29,6 +31,9 @@ struct CameraView: View {
     @AppStorage("rawModeV3") private var rawMode = Camera.Mode.standard.rawValue
     @State private var ev = 0.0
     @State private var evStart = 0.0
+    @State private var showToneColorPad = false
+    @State private var padTone: Float = 0
+    @State private var padColor: Float = 0
     @State private var blink = false
     @State private var pinchStartFocal: Double?
     @State private var lastDetentMM: Int = 35
@@ -61,83 +66,99 @@ struct CameraView: View {
                         .padding(.horizontal, 16)
                         .frame(height: 40)
 
-                    // 2. Pristine Architectural 3:4 Viewfinder Frame (ZERO icons/dials on the photo)
+                    // 2. Pristine Architectural 3:4 Viewfinder Frame (optional floating 2D Tone × Color pad when toggled)
                     GeometryReader { _ in
-                        PreviewView(camera: camera) { sensorPt in
-                            camera.focus(at: sensorPt)
-                        }
-                        .simultaneousGesture(
-                            SpatialTapGesture()
-                                .onEnded { value in
-                                    showFocusReticle(at: value.location)
+                        ZStack(alignment: .bottom) {
+                            PreviewView(camera: camera) { sensorPt in
+                                camera.focus(at: sensorPt)
+                            }
+                            .simultaneousGesture(
+                                SpatialTapGesture()
+                                    .onEnded { value in
+                                        showFocusReticle(at: value.location)
+                                    }
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay {
+                                if grid {
+                                    ThirdsGrid()
+                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                                 }
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay {
-                            if grid {
-                                ThirdsGrid()
+                            }
+                            .overlay {
+                                if let pt = focusPoint {
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .stroke(StudioTheme.amber, lineWidth: 1.2)
+                                        .frame(width: 58, height: 58)
+                                        .position(pt)
+                                        .allowsHitTesting(false)
+                                        .transition(.scale(scale: 1.3).combined(with: .opacity))
+                                }
+                            }
+                            .overlay {
+                                Color.black.opacity(blink ? 0.45 : 0)
                                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                        }
-                        .overlay {
-                            if let pt = focusPoint {
-                                RoundedRectangle(cornerRadius: 4)
-                                    .stroke(StudioTheme.amber, lineWidth: 1.2)
-                                    .frame(width: 58, height: 58)
-                                    .position(pt)
                                     .allowsHitTesting(false)
-                                    .transition(.scale(scale: 1.3).combined(with: .opacity))
+                            }
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(
+                                        camera.isRecording ? StudioTheme.recordRed.opacity(0.80)
+                                            : (camera.sportMode ? StudioTheme.amber.opacity(0.45) : StudioTheme.hairline),
+                                        lineWidth: camera.isRecording ? 1.5 : (camera.sportMode ? 1.0 : 0.7)
+                                    )
+                                    .allowsHitTesting(false)
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 28)
+                                    .onChanged { g in
+                                        guard abs(g.translation.height) > abs(g.translation.width) else { return }
+                                        ev = min(max(evStart - g.translation.height / 240, Recipe.exposureRange.lowerBound), Recipe.exposureRange.upperBound)
+                                        ev = (ev * 10).rounded() / 10
+                                    }
+                                    .onEnded { g in
+                                        evStart = ev
+                                        guard abs(g.translation.width) > abs(g.translation.height) else { return }
+                                        let activeID = Filter.migrated(filterID)
+                                        let all = Filter.all, i = all.firstIndex { $0.id == activeID } ?? 0
+                                        let next = g.translation.width < 0 ? min(i + 1, all.count - 1) : max(i - 1, 0)
+                                        if next != i {
+                                            selectHaptic.selectionChanged()
+                                            filterID = all[next].id
+                                        }
+                                    }
+                            )
+                            .simultaneousGesture(
+                                MagnificationGesture()
+                                    .onChanged { scale in
+                                        guard !camera.isFrontActive else { return }
+                                        if pinchStartFocal == nil {
+                                            pinchStartFocal = camera.focalMM
+                                            selectHaptic.prepare()
+                                        }
+                                        if let base = pinchStartFocal {
+                                            updateFocal(base * Double(scale))
+                                        }
+                                    }
+                                    .onEnded { _ in
+                                        pinchStartFocal = nil
+                                        camera.finishFocalDrag()
+                                    }
+                            )
+
+                            if DefinitiveEngine.isActive && showToneColorPad && !camera.isRecording {
+                                ToneColorPadView(
+                                    tone: $padTone,
+                                    color: $padColor,
+                                    isMono: Filter.named(filterID).id == DefinitiveLookID.silver.rawValue,
+                                    size: 156,
+                                    compact: false
+                                )
+                                .padding(.bottom, 12)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                                .zIndex(2)
                             }
                         }
-                        .overlay {
-                            Color.black.opacity(blink ? 0.45 : 0)
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .allowsHitTesting(false)
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(
-                                    camera.isRecording ? StudioTheme.recordRed.opacity(0.80)
-                                        : (camera.sportMode ? StudioTheme.amber.opacity(0.45) : StudioTheme.hairline),
-                                    lineWidth: camera.isRecording ? 1.5 : (camera.sportMode ? 1.0 : 0.7)
-                                )
-                                .allowsHitTesting(false)
-                        }
-                        .gesture(
-                            DragGesture(minimumDistance: 28)
-                                .onChanged { g in
-                                    guard abs(g.translation.height) > abs(g.translation.width) else { return }
-                                    ev = min(max(evStart - g.translation.height / 240, Recipe.exposureRange.lowerBound), Recipe.exposureRange.upperBound)
-                                    ev = (ev * 10).rounded() / 10
-                                }
-                                .onEnded { g in
-                                    evStart = ev
-                                    guard abs(g.translation.width) > abs(g.translation.height) else { return }
-                                    let all = Filter.all, i = all.firstIndex { $0.id == filterID } ?? 0
-                                    let next = g.translation.width < 0 ? min(i + 1, all.count - 1) : max(i - 1, 0)
-                                    if next != i {
-                                        selectHaptic.selectionChanged()
-                                        filterID = all[next].id
-                                    }
-                                }
-                        )
-                        .simultaneousGesture(
-                            MagnificationGesture()
-                                .onChanged { scale in
-                                    guard !camera.isFrontActive else { return }
-                                    if pinchStartFocal == nil {
-                                        pinchStartFocal = camera.focalMM
-                                        selectHaptic.prepare()
-                                    }
-                                    if let base = pinchStartFocal {
-                                        updateFocal(base * Double(scale))
-                                    }
-                                }
-                                .onEnded { _ in
-                                    pinchStartFocal = nil
-                                    camera.finishFocalDrag()
-                                }
-                        )
                     }
                     .aspectRatio(3 / 4, contentMode: .fit)
                     .padding(.horizontal, 8)
@@ -287,10 +308,16 @@ struct CameraView: View {
             }
         }
         .onChange(of: filterID, initial: true) { _, id in
-            if Filter.migrated(id) != id { filterID = Filter.migrated(id); return }
+            let migrated = Filter.migrated(id)
+            if migrated != id {
+                filterID = migrated
+                camera.filter = migrated
+                return
+            }
             guard Filter.all.contains(where: { $0.id == id }) else {
-                filterID = Filter.all[0].id
-                camera.filter = filterID
+                let fallback = Filter.all[0].id
+                filterID = fallback
+                camera.filter = fallback
                 return
             }
             camera.filter = id
@@ -301,12 +328,15 @@ struct CameraView: View {
             camera.start(preferred: lastLens, mode: Camera.Mode(rawValue: rawMode) ?? .standard)
         }
         .onChange(of: ev) { _, v in camera.exposure = v }
+        .onChange(of: padTone) { _, v in camera.padTone = v }
+        .onChange(of: padColor) { _, v in camera.padColor = v }
         .onChange(of: camera.shutterCount) {
             blink = true
             withAnimation(.easeOut(duration: 0.16).delay(0.02)) { blink = false }
         }
         .onChange(of: camera.isRecording) { _, rec in
             if rec {
+                if showToneColorPad { showToneColorPad = false }
                 withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) { recPulse = true }
             } else {
                 recPulse = false
@@ -379,7 +409,7 @@ struct CameraView: View {
                         ForEach(Camera.Mode.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         Text(camera.activeLensTag)
                             .foregroundStyle((camera.activeLensTag == "UW" || camera.isDigitalCropZone) ? StudioTheme.amber : StudioTheme.muted)
                         Text("\(Int(camera.focalMM.rounded()))MM")
@@ -398,7 +428,20 @@ struct CameraView: View {
                             Text(camera.format.uppercased())
                                 .foregroundStyle(StudioTheme.muted)
                         }
-                        if PhotoEngineV5.isActive {
+                        if DefinitiveEngine.isActive {
+                            Text("·")
+                                .foregroundStyle(StudioTheme.muted.opacity(0.7))
+                            Text(DefinitiveEngine.hudBadge)
+                                .foregroundStyle(StudioTheme.amber)
+                            Text("T\(v9Status.activePreviewTier)")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(StudioTheme.muted)
+                        } else if PhotoEngineV6.isActive {
+                            Text("·")
+                                .foregroundStyle(StudioTheme.muted.opacity(0.7))
+                            Text(PhotoEngineV6.hudBadge)
+                                .foregroundStyle(StudioTheme.amber)
+                        } else if PhotoEngineV5.isActive {
                             Text("·")
                                 .foregroundStyle(StudioTheme.muted.opacity(0.7))
                             Text(PhotoEngineV5.hudBadge)
@@ -409,10 +452,22 @@ struct CameraView: View {
                             Text(PhotoEngineV4.hudBadge)
                                 .foregroundStyle(StudioTheme.amber)
                         }
-                        if PhotoEngineV5.isActive, let err = v5Status.lastError {
+                        if DefinitiveEngine.isActive, v9Status.lastError != nil {
                             Text("·")
                                 .foregroundStyle(StudioTheme.muted.opacity(0.7))
-                            Text("V5 ERR")
+                            Text("V9 ERR")
+                                .foregroundStyle(StudioTheme.recordRed)
+                        } else if PhotoEngineV6.isActive, let err = v6Status.lastError {
+                            Text("·")
+                                .foregroundStyle(StudioTheme.muted.opacity(0.7))
+                            Text(PhotographicPrint.isActive ? "STUDIO ERR" : "V6 ERR")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(StudioTheme.recordRed)
+                                .accessibilityLabel(err)
+                        } else if PhotoEngineV5.isActive, let err = v5Status.lastError {
+                            Text("·")
+                                .foregroundStyle(StudioTheme.muted.opacity(0.7))
+                            Text(PhotoEngineV5.hudBadge + " ERR")
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                 .foregroundStyle(StudioTheme.recordRed)
                                 .accessibilityLabel(err)
@@ -425,8 +480,11 @@ struct CameraView: View {
                                 .foregroundStyle(StudioTheme.amber)
                         }
                     }
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .tracking(0.8)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .tracking(0.5)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .fixedSize(horizontal: true, vertical: false)
                     .contentShape(Rectangle())
                 }
             }
@@ -449,7 +507,30 @@ struct CameraView: View {
             }
 
             if !camera.isRecording {
-                HStack(spacing: 16) {
+                let padActive = showToneColorPad || padTone != 0 || padColor != 0
+                HStack(spacing: 12) {
+                    if DefinitiveEngine.isActive {
+                        Button {
+                            selectHaptic.selectionChanged()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                showToneColorPad.toggle()
+                            }
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(padActive ? StudioTheme.amber : StudioTheme.ivory.opacity(0.65))
+                                .rotationEffect(uiAngle)
+                                .frame(width: 28, height: 28)
+                                .background(
+                                    Circle().fill(showToneColorPad ? StudioTheme.amber.opacity(0.16) : .clear)
+                                )
+                                .overlay(
+                                    Circle().stroke(showToneColorPad ? StudioTheme.amber.opacity(0.38) : .clear, lineWidth: 0.6)
+                                )
+                        }
+                        .accessibilityLabel("Tone and Color Pad")
+                        .accessibilityAddTraits(showToneColorPad ? .isSelected : [])
+                    }
                     Button {
                         selectHaptic.selectionChanged()
                         camera.setSportMode(!camera.sportMode)
@@ -490,15 +571,16 @@ struct CameraView: View {
         .animation(.easeOut(duration: 0.2), value: camera.isRecording)
     }
 
-    // MARK: - Smooth Tactile 6-Filter Cinema Studio Strip
+    // MARK: - Smooth Tactile Studio Look Strip
 
     private func studioLookStrip() -> some View {
         let items = Filter.all
+        let activeID = Filter.migrated(filterID)
         return ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(items) { f in
-                        let active = f.id == filterID
+                        let active = f.id == activeID
                         Button {
                             guard !active else { return }
                             selectHaptic.selectionChanged()
@@ -531,11 +613,11 @@ struct CameraView: View {
             }
             .onChange(of: filterID) { _, newID in
                 withAnimation(.easeOut(duration: 0.22)) {
-                    proxy.scrollTo(newID, anchor: .center)
+                    proxy.scrollTo(Filter.migrated(newID), anchor: .center)
                 }
             }
             .onAppear {
-                proxy.scrollTo(filterID, anchor: .center)
+                proxy.scrollTo(activeID, anchor: .center)
             }
         }
     }

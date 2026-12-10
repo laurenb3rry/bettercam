@@ -20,6 +20,9 @@ import os
 ///     every Apple calibration tag, AND provides a pure-Metal 5x5 Malvar-He-Cutler + Dual-Illuminant
 ///     ForwardMatrix1/2 demosaicer straight to linear Rec.2020.
 enum BayerBurstEngine {
+    /// Canonical default frame count for 1x static/handheld Bayer RAW burst capture.
+    static let defaultBurstFrameCount: Int = 6
+
     struct RawFrame {
         let pixelBuffer: CVPixelBuffer
         let dngData: Data?
@@ -126,7 +129,7 @@ enum BayerBurstEngine {
     /// Merges a burst of 2..N raw Bayer frames in Metal and writes a clean uncompressed 16-bit Adobe DNG
     /// carrying 100% of frame 0's Apple sensor calibration & EXIF/GPS metadata.
     /// Falls back safely to frame 0's untouched DNG if only 1 frame is present or Metal fails.
-    static func merge(frames: [RawFrame]) -> Data? {
+    static func merge(frames: [RawFrame], iso: Float? = nil) -> Data? {
         guard let ref = frames.first, let refDNG = ref.dngData else { return nil }
         guard frames.count >= 2, let mtl = metalState else { return refDNG }
 
@@ -221,8 +224,16 @@ enum BayerBurstEngine {
 
             // Physical photon shot + read noise variance model (HDR+/Indigo calibrated) for Wiener ghost rejection.
             let dnSpan = max(whiteF - blackF, 1024.0)
-            let noiseShot = Float(0.00055) * dnSpan
-            let noiseRead = Float(0.0020) * dnSpan
+            let noiseShot: Float
+            let noiseRead: Float
+            if let iso, iso > 0 {
+                let cal = NoiseModel.bayerBurstWienerNoise(iso: iso, dnSpan: dnSpan)
+                noiseShot = cal.noiseShot
+                noiseRead = cal.noiseRead
+            } else {
+                noiseShot = Float(0.00055) * dnSpan
+                noiseRead = Float(0.0020) * dnSpan
+            }
 
             for altTex in altTextures {
                 // 1. Build 3-level Bayer quad luminance pyramid for alt frame
@@ -295,6 +306,11 @@ enum BayerBurstEngine {
             }
             cb.commit()
             cb.waitUntilCompleted()
+
+            guard cb.status == .completed, cb.error == nil else {
+                log.error("BayerBurst GPU merge failed (\(cb.error?.localizedDescription ?? "status=\(cb.status.rawValue)", privacy: .public)); falling back to frame 0")
+                return refDNG
+            }
 
             var merged = [UInt16](repeating: 0, count: w * h)
             merged.withUnsafeMutableBytes { dst in

@@ -1,5 +1,6 @@
 import AVFoundation
 import ImageIO
+import Metal
 import os
 import Photos
 import PhotosUI
@@ -110,7 +111,12 @@ struct GalleryView: View {
             }
 
             if selecting {
-                HStack(spacing: 16) {
+                let dngs = library.shots
+                    .filter { selected.contains($0.id) && !$0.isVideo }
+                    .map { library.raw($0.id) }
+                    .filter { $0.pathExtension.lowercased() == "dng" }
+
+                HStack(spacing: 10) {
                     Button { Task { await saveSelection() } } label: {
                         HStack(spacing: 6) {
                             if saving { ProgressView().tint(StudioTheme.ivory) }
@@ -124,21 +130,30 @@ struct GalleryView: View {
                     }
                     .disabled(selected.isEmpty || saving)
 
-                    Spacer()
-
-                    if let progress = saveProgress {
-                        Text("SAVING \(progress.done) / \(progress.total)")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .tracking(0.8)
-                            .foregroundStyle(StudioTheme.amber)
-                    } else {
-                        Text("\(selected.count) SELECTED")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .tracking(0.8)
-                            .foregroundStyle(StudioTheme.muted)
+                    ShareLink(items: dngs) {
+                        Text("Share RAW")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(dngs.isEmpty ? StudioTheme.muted : StudioTheme.ivory)
+                            .fixedSize()
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .disabled(dngs.isEmpty || saving)
 
-                    Spacer()
+                    Group {
+                        if let progress = saveProgress {
+                            Text("SAVING \(progress.done) / \(progress.total)")
+                                .foregroundStyle(StudioTheme.amber)
+                        } else {
+                            Text("\(selected.count) SELECTED")
+                                .foregroundStyle(StudioTheme.muted)
+                        }
+                    }
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .tracking(0.8)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity)
 
                     Button(role: .destructive) { confirmDelete = true } label: {
                         Image(systemName: "trash")
@@ -147,7 +162,7 @@ struct GalleryView: View {
                     }
                     .disabled(selected.isEmpty || saving)
                 }
-                .padding(.horizontal, 22)
+                .padding(.horizontal, 16)
                 .frame(height: 48)
                 .background(StudioTheme.glass.opacity(0.95), in: Capsule())
                 .overlay(Capsule().stroke(StudioTheme.hairline, lineWidth: 0.7))
@@ -297,7 +312,7 @@ struct GalleryView: View {
                     if shot.isVideo {
                         chunkVideos.append(library.raw(shot.id))
                     } else {
-                        let res = PhotoEngineV5.isFinalMode
+                        let res = (DefinitiveEngine.isActive || PhotoEngineV5.isFinalMode)
                             ? await library.ensureHEIF10ExportFile(for: shot.id)
                             : await library.ensureExportFile(for: shot.id)
                         guard let res else {
@@ -698,13 +713,33 @@ struct PhotoView: View {
     @State private var rendering = false
     @State private var missing = false
     @State private var shareURL: URL?
+    @State private var depthFallbackTriggered = false
+    @State private var depthGeneration = 0
+    @State private var depthTask: Task<Void, Never>?
 
-    enum Tool: String, CaseIterable { case film = "Look", light = "Light", optics = "Focus", tone = "Tone", color = "Color" }
+    enum Tool: String, CaseIterable {
+        case film = "Look"
+        case pad = "Pad"
+        case light = "Light"
+        case optics = "Focus"
+        case tone = "Tone"
+        case color = "Color"
+    }
     enum LightMask: String, CaseIterable { case sky = "SKY", subject = "SUBJECT", ground = "GROUND" }
     @State private var activeLightMask: LightMask = .sky
     @State private var previews: [String: UIImage] = [:]
     @State private var displayImage: UIImage?
     @State private var thumbnail: UIImage?
+
+    private var visibleTools: [Tool] {
+        recipe.v9Look != nil
+            ? [.film, .pad, .light, .optics, .tone, .color]
+            : [.film, .light, .optics, .tone, .color]
+    }
+
+    private var hasPadOffset: Bool {
+        abs(recipe.padTone) > 0.005 || (!recipe.isSilver && abs(recipe.padColor) > 0.005)
+    }
 
     private let selectHaptic = UISelectionFeedbackGenerator()
     private var shotVersion: Date? { library.shots.first { $0.id == id }?.version }
@@ -732,7 +767,19 @@ struct PhotoView: View {
             let mp = Int((s.width * s.height / 1_000_000).rounded())
             parts.append("\(mp)MP")
         }
-        if recipe.isSport == true {
+        if recipe.v9Look != nil {
+            if let prov = recipe.captureProvenanceV9 {
+                parts.append(prov.actualConstituent)
+                parts.append(prov.rawDelivered ? "V9 PRO" : "RAW FALLBACK")
+            } else {
+                parts.append(library.raw(id).pathExtension == "heic" ? "V9 · HEIC" : "V9 PRO")
+            }
+        } else if recipe.v6Look?.isPrint == true,
+           recipe.outputSource == FinalCaptureQualityGate.OutputSource.appleProcessedFallback.rawValue {
+            parts.append("APPLE FALLBACK")
+        } else if recipe.v6Look?.isPrint == true, recipe.fallbackReason == "raw_capture_not_delivered" {
+            parts.append("RAW UNAVAILABLE")
+        } else if recipe.isSport == true {
             parts.append("SPORT")
         } else {
             parts.append(library.raw(id).pathExtension == "heic" ? "HEIC" : "RAW")
@@ -761,6 +808,7 @@ struct PhotoView: View {
                             image: photo,
                             fullSize: displayedRecipe == nil ? nil : fullSize,
                             token: displayedRecipe,
+                            depthVersion: depthGeneration,
                             focusReticle: reticlePt,
                             onFocusTap: showReticle ? { normPt in
                                 selectHaptic.selectionChanged()
@@ -798,6 +846,19 @@ struct PhotoView: View {
                         switch tool {
                         case .film:
                             filterStrip
+                        case .pad:
+                            if recipe.profile == nil {
+                                Text("Choose a look to edit this photo.")
+                                    .font(.caption).foregroundStyle(StudioTheme.muted)
+                            } else {
+                                ToneColorPadView(
+                                    tone: $recipe.padTone,
+                                    color: $recipe.padColor,
+                                    isMono: recipe.isSilver,
+                                    size: 148,
+                                    compact: true
+                                )
+                            }
                         case .light:
                             lightControls
                                 .disabled(recipe.profile == nil)
@@ -826,7 +887,7 @@ struct PhotoView: View {
                             }
                         }
                     }
-                    .frame(height: 108, alignment: .center)
+                    .frame(height: tool == .pad ? 164 : 108, alignment: .center)
                     .disabled(!loaded || exporting)
 
                     // Custom Frosted-Glass Darkroom Tool Switcher (Look · Tone · Color)
@@ -892,6 +953,7 @@ struct PhotoView: View {
                 // Fast Apple-Photos path: crisp 1280-1600px P3 image is already visible!
                 // Skip 1280px ProRAW decode completely unless user edits; populate tiny 140px look tiles only if settled.
                 refreshFocusDistance()
+                triggerDepthFallbackIfNeeded(url: url)
                 diag.info("gallery instant open \((ProcessInfo.processInfo.systemUptime - start) * 1000) ms")
                 try? await Task.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled, !deleted else { return }
@@ -901,6 +963,7 @@ struct PhotoView: View {
                 // interactiveQueue (~60ms) and persist the 1280px preview JPEG so future opens are 0ms sharp!
                 await render()
                 refreshFocusDistance()
+                triggerDepthFallbackIfNeeded(url: url)
                 if let rendered = image {
                     library.cacheDisplayImage(rendered, for: id)
                 }
@@ -911,9 +974,13 @@ struct PhotoView: View {
         }
         .onChange(of: recipe) { old, new in
             guard loaded, !deleted else { return }
+            if tool == .pad, new.v9Look == nil {
+                tool = .film
+            }
             guard new.profile != nil else { return }
             if old.profile == nil
                 || old.developmentFamily != new.developmentFamily
+                || old.outputSource != new.outputSource
                 || old.effectiveOpticsAperture != new.effectiveOpticsAperture
                 || old.focusPoint != new.focusPoint {
                 base = nil
@@ -923,6 +990,9 @@ struct PhotoView: View {
                 return
             }
             refreshFocusDistance()
+            if new.v9Look != nil {
+                triggerDepthFallbackIfNeeded(url: library.raw(id))
+            }
             let start = ProcessInfo.processInfo.systemUptime
             let changed = recipe
             Task {
@@ -934,6 +1004,8 @@ struct PhotoView: View {
         }
         .sheet(item: $shareURL) { ShareSheet(url: $0) }
         .onDisappear {
+            depthTask?.cancel()
+            depthTask = nil
             base = nil
             guard loaded, !deleted else { return }
             Task { await library.refreshThumbnail(id) }
@@ -985,7 +1057,7 @@ struct PhotoView: View {
                         Label("Share edited JPEG (P3)…", systemImage: "square.and.arrow.up")
                     }
                     .disabled(!canExport)
-                    if PhotoEngineV5.isFinalMode {
+                    if DefinitiveEngine.isActive || PhotoEngineV6.isActive || PhotoEngineV5.isFinalMode {
                         Button { Task { await export(share: true, asHEIF10: true) } } label: {
                             Label("Share 10-bit HEIF Master (P3)…", systemImage: "photo.badge.checkmark")
                         }
@@ -1014,11 +1086,13 @@ struct PhotoView: View {
         }
     }
 
-    /// 3:4 Film-Frame Look Preview Strip (all 6 looks visible simultaneously across the full width).
+    /// 3:4 Film-Frame Look Preview Strip (all active catalog looks visible simultaneously: 4 v18 stocks in Definitive).
     private var filterStrip: some View {
-        HStack(spacing: 7) {
+        let activeFilterID = recipe.v9Look?.rawValue ?? recipe.filter
+        let compactCount = Filter.all.count <= 4
+        return HStack(spacing: compactCount ? 12 : 7) {
             ForEach(Filter.all) { f in
-                let on = recipe.profile != nil && recipe.filter == f.id
+                let on = recipe.profile != nil && activeFilterID == f.id
                 Button {
                     if !on {
                         selectHaptic.selectionChanged()
@@ -1027,12 +1101,7 @@ struct PhotoView: View {
                             updated = Recipe(filter: f.id, crop: recipe.crop)
                             updated.baseExposure = regradeExposure
                         } else {
-                            updated.filter = f.id
-                            if PhotoEngineV5.LookID(rawValue: f.id) != nil {
-                                updated.engine = PhotoEngineV5.recipeEngineID
-                            } else if V2.Profile(id: f.id) != nil {
-                                updated.engine = Recipe.engine
-                            }
+                            updated.selectLook(f.id)
                         }
                         recipe = updated
                     }
@@ -1063,7 +1132,7 @@ struct PhotoView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, compactCount ? 20 : 14)
     }
 
     /// Scene-linear local dynamic range controls:
@@ -1071,7 +1140,14 @@ struct PhotoView: View {
     ///   - V3: Upstream scene-linear spatial light shaping masks (Sky · Subject · Ground).
     private var lightControls: some View {
         Group {
-            if recipe.v5Look != nil {
+            if recipe.v9Look != nil {
+                VStack(spacing: 8) {
+                    DarkroomSlider(title: "HIGHLIGHTS", value: $recipe.skyLight, range: -1.0...1.0, defaultValue: 0)
+                    DarkroomSlider(title: "SHADOWS", value: $recipe.groundLight, range: -1.0...1.0, defaultValue: 0)
+                    DarkroomSlider(title: "SKY DENSITY", value: $recipe.subjectLight, range: -1.0...1.0, defaultValue: 0)
+                }
+                .padding(.horizontal, 20)
+            } else if recipe.v5Look != nil {
                 VStack(spacing: 12) {
                     DarkroomSlider(title: "STAGE 4 HIGHLIGHTS (LOCAL DR)", value: $recipe.skyLight, range: -1.0...1.0, defaultValue: 0)
                     DarkroomSlider(title: "STAGE 4 SHADOWS (LOCAL DR)", value: $recipe.groundLight, range: -1.0...1.0, defaultValue: 0)
@@ -1134,7 +1210,13 @@ struct PhotoView: View {
     /// Matched-focal-length optical aperture & tap-to-focus control tray.
     private var opticsControls: some View {
         Group {
-            if recipe.v5Look != nil {
+            if recipe.v9Look != nil {
+                Text("Synthetic depth blur is disabled in BetterCam Pro to preserve optical micro-contrast.")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.muted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 20)
+            } else if recipe.v5Look != nil {
                 Text("Synthetic depth blur is disabled by default in V5 for natural optical dimensionality.")
                     .font(.caption)
                     .foregroundStyle(StudioTheme.muted)
@@ -1204,9 +1286,12 @@ struct PhotoView: View {
     }
 
     private var darkroomToolPill: some View {
-        HStack(spacing: 4) {
-            ForEach(Tool.allCases, id: \.self) { t in
+        let tools = visibleTools
+        let compact = tools.count > 5
+        return HStack(spacing: compact ? 2 : 4) {
+            ForEach(tools, id: \.self) { t in
                 let active = (tool == t)
+                let padAccent = (t == .pad && hasPadOffset)
                 Button {
                     guard !active else { return }
                     selectHaptic.selectionChanged()
@@ -1214,17 +1299,24 @@ struct PhotoView: View {
                         tool = t
                     }
                 } label: {
-                    Text(t.rawValue)
-                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
-                        .foregroundStyle(active ? StudioTheme.ivory : StudioTheme.muted)
-                        .frame(width: 60, height: 32)
-                        .background {
-                            if active {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.14))
-                                    .matchedGeometryEffect(id: "toolPill", in: toolNamespace)
-                            }
+                    HStack(spacing: 3) {
+                        Text(t.rawValue)
+                        if padAccent && !active {
+                            Circle()
+                                .fill(StudioTheme.amber)
+                                .frame(width: 4, height: 4)
                         }
+                    }
+                    .font(.system(size: compact ? 12 : 12.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? (padAccent ? StudioTheme.amber : StudioTheme.ivory) : (padAccent ? StudioTheme.amber.opacity(0.9) : StudioTheme.muted))
+                    .frame(width: compact ? 52 : 60, height: 32)
+                    .background {
+                        if active {
+                            Capsule()
+                                .fill(Color.white.opacity(0.14))
+                                .matchedGeometryEffect(id: "toolPill", in: toolNamespace)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
             }
@@ -1249,6 +1341,10 @@ struct PhotoView: View {
     private static let editorContext = CIContext(options: [.workingColorSpace: Look.workingSpace])
     private static let tileContext = CIContext(options: [.workingColorSpace: Look.workingSpace, .cacheIntermediates: false])
 
+    private struct SendableTextureBox: @unchecked Sendable {
+        let texture: MTLTexture?
+    }
+
     /// Lightweight look-strip tile generator for instant-open photos: decodes RAW strictly at 180px (~8ms, <200KB)
     /// so pausing on a photo populates the 6 look tiles without ever triggering a full 1200px editor decode!
     private func renderPreviewsFast() async {
@@ -1256,7 +1352,7 @@ struct PhotoView: View {
         var template = recipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: recipe.crop) : recipe
         if recipe.profile == nil { template.baseExposure = regradeExposure }
         template.resetSliders()
-        template.filter = Filter.all[0].id
+        template.selectLook(Filter.all[0].id)
         let rTemplate = template
         let small: CIImage? = await withCheckedContinuation { cont in
             Self.previewTileQueue.async {
@@ -1275,7 +1371,7 @@ struct PhotoView: View {
         var template = recipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: recipe.crop) : recipe
         if recipe.profile == nil { template.baseExposure = regradeExposure }
         template.resetSliders()
-        template.filter = Filter.all[0].id
+        template.selectLook(Filter.all[0].id)
         var rawBase = await developed()
         if rawBase == nil { rawBase = await library.developed(url, recipe: template) }
         guard let rawBase else { return }
@@ -1284,17 +1380,15 @@ struct PhotoView: View {
     }
 
     private func renderTileBatch(from small: CIImage, template: Recipe) async {
+        let depthBox = SendableTextureBox(texture: library.depthTexture(for: id))
         for filter in Filter.all {
             guard !Task.isCancelled, !deleted else { return }
             var tileRecipe = template
-            tileRecipe.filter = filter.id
-            if PhotoEngineV5.LookID(rawValue: filter.id) != nil {
-                tileRecipe.engine = PhotoEngineV5.recipeEngineID
-            }
+                tileRecipe.selectLook(filter.id)
             let r = tileRecipe
             let img: UIImage? = await withCheckedContinuation { cont in
                 Self.previewTileQueue.async {
-                    let rendered = Look.applyFast(r, to: small).flatMap { out in
+                    let rendered = Look.applyFast(r, to: small, depthTexture: depthBox.texture).flatMap { out in
                         Self.tileContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: Look.outputSpace).map(UIImage.init)
                     }
                     cont.resume(returning: rendered)
@@ -1305,27 +1399,52 @@ struct PhotoView: View {
         }
     }
 
+    @MainActor
+    private func runDepthFallback(url: URL, proxyImage: CGImage?) async -> Bool {
+        await library.ensureDepthTextureFallback(for: id, rawURL: url, proxyImage: proxyImage) != nil
+    }
+
+    private func triggerDepthFallbackIfNeeded(url: URL) {
+        guard !depthFallbackTriggered,
+              recipe.v9Look != nil,
+              library.depthTexture(for: id) == nil else { return }
+        depthFallbackTriggered = true
+        let proxyCG = (image ?? displayImage ?? quickImage)?.cgImage
+        depthTask?.cancel()
+        depthTask = Task.detached(priority: .utility) {
+            let arrived = await runDepthFallback(url: url, proxyImage: proxyCG)
+            guard arrived, !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !deleted, recipe.v9Look != nil else { return }
+                depthGeneration += 1
+                Task { await render() }
+            }
+        }
+    }
+
     private func render() async {
         guard !rendering else { return }
         rendering = true
         defer { rendering = false }
         while !deleted {
             let r = recipe
+            let dg = depthGeneration
             var rendered: UIImage?
             if r.profile != nil, let base = await developed() {
-                guard r == recipe else { continue }
+                guard r == recipe && dg == depthGeneration else { continue }
                 let rawURL = library.raw(id)
+                let depthBox = SendableTextureBox(texture: library.depthTexture(for: id))
                 rendered = await withCheckedContinuation { cont in
                     Self.renderQueue.async {
                         let mask = Look.resolveSubjectMask(for: rawURL, linearBase: base, recipe: r)
-                        let ui = Look.apply(r, to: base, subjectMask: mask).flatMap { out in
+                        let ui = Look.apply(r, to: base, subjectMask: mask, depthTexture: depthBox.texture).flatMap { out in
                             Self.editorContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: Look.outputSpace).map(UIImage.init)
                         }
                         cont.resume(returning: ui)
                     }
                 }
             }
-            guard r == recipe else { continue }
+            guard r == recipe && dg == depthGeneration else { continue }
             guard !deleted else { return }
             image = rendered
             missing = rendered == nil
@@ -1360,10 +1479,11 @@ struct PhotoView: View {
             if let cropped { return cropped }
         }
         let url = library.raw(id)
+        let depthBox = SendableTextureBox(texture: library.depthTexture(for: id))
         let ci = CGRect(x: rect.minX, y: full.height - rect.maxY, width: rect.width, height: rect.height)
         return await withCheckedContinuation { cont in
             Self.renderQueue.async {
-                cont.resume(returning: Look.renderDetail(url, recipe: r, rect: ci, scale: scale).map { UIImage(cgImage: $0) })
+                cont.resume(returning: Look.renderDetail(url, recipe: r, rect: ci, scale: scale, depthTexture: depthBox.texture).map { UIImage(cgImage: $0) })
             }
         }
     }
@@ -1377,14 +1497,14 @@ struct PhotoView: View {
         }
     }
 
-    private func export(share: Bool, asHEIF10: Bool = PhotoEngineV5.isFinalMode) async {
+    private func export(share: Bool, asHEIF10: Bool = (DefinitiveEngine.isActive || PhotoEngineV5.isFinalMode)) async {
         guard canExport else { return }
         exporting = true
         defer { exporting = false }
         let r = recipe
         do {
             if !share { try await PhotoExport.authorize() }
-            let useHEIF = share ? asHEIF10 : PhotoEngineV5.isFinalMode
+            let useHEIF = share ? asHEIF10 : (DefinitiveEngine.isActive || PhotoEngineV5.isFinalMode)
             let res = useHEIF
                 ? await library.ensureHEIF10ExportFile(for: id, recipe: r)
                 : await library.ensureExportFile(for: id, recipe: r)
@@ -1493,6 +1613,7 @@ private struct ZoomableImage: UIViewRepresentable {
     let image: UIImage
     let fullSize: CGSize?
     let token: Recipe?
+    var depthVersion: Int = 0
     var focusReticle: CGPoint? = nil
     var onFocusTap: ((CGPoint) -> Void)? = nil
     let detail: (CGRect, CGFloat) async -> UIImage?
@@ -1505,7 +1626,7 @@ private struct ZoomableImage: UIViewRepresentable {
         v.swipe = swipe
         v.onFocusTap = onFocusTap
         v.focusReticle = focusReticle
-        v.show(image, token: token)
+        v.show(image, token: token, depthVersion: depthVersion)
     }
 
     final class ZoomView: UIScrollView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
@@ -1519,6 +1640,7 @@ private struct ZoomableImage: UIViewRepresentable {
             didSet { updateReticleFrame() }
         }
         private var token: Recipe?
+        private var depthVersion: Int = 0
         private var request: Task<Void, Never>?
         private var laidOut = CGSize.zero
 
@@ -1553,9 +1675,14 @@ private struct ZoomableImage: UIViewRepresentable {
         }
         required init?(coder: NSCoder) { fatalError() }
 
-        func show(_ image: UIImage, token: Recipe?) {
+        func show(_ image: UIImage, token: Recipe?, depthVersion: Int) {
             if base.image !== image { base.image = image; updateReticleFrame() }
-            if token != self.token { self.token = token; clearTile(); refreshDetail() }
+            if token != self.token || depthVersion != self.depthVersion {
+                self.token = token
+                self.depthVersion = depthVersion
+                clearTile()
+                refreshDetail()
+            }
         }
 
         override func layoutSubviews() {
@@ -1642,8 +1769,9 @@ private struct ZoomableImage: UIViewRepresentable {
                                 width: visible.width * k, height: visible.height * k)
             let scale = min(1, visible.width * zoomScale * screen / native.width)
             let token = self.token
+            let depthVer = self.depthVersion
             request = Task { @MainActor [weak self] in
-                guard let im = await detail(native, scale), !Task.isCancelled, let self, token == self.token else { return }
+                guard let im = await detail(native, scale), !Task.isCancelled, let self, token == self.token, depthVer == self.depthVersion else { return }
                 self.tile.image = im
                 self.tile.frame = visible
                 self.tile.isHidden = false

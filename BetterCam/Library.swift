@@ -2,6 +2,7 @@ import AVFoundation
 import CoreImage
 import Foundation
 import ImageIO
+import Metal
 import os
 import UIKit
 import UniformTypeIdentifiers
@@ -37,7 +38,7 @@ final class Library: ObservableObject {
     @Published var message: String?
     private let dir = URL.documentsDirectory.appending(path: "Shots")
     private let fm = FileManager.default
-    private static let log = Logger(subsystem: "bettercam", category: "library")
+    nonisolated private static let log = Logger(subsystem: "bettercam", category: "library")
     private static let thumbnailContext = CIContext(options: [
         .workingColorSpace: Look.workingSpace,
         .cacheIntermediates: false,
@@ -53,6 +54,136 @@ final class Library: ObservableObject {
     private var thumbTokens: [String: Int] = [:]
     private var exportTokens: [String: Int] = [:]
     private var videoMetaCache: [String: VideoMeta] = [:]
+    /// Bounded in-memory depth map cache per photo ID (`MTLTexture` `.r16Float`, NOT persisted in JSON `Recipe`).
+    private var depthTextureCache: [String: MTLTexture] = [:]
+    private var depthTextureOrder: [String] = []
+    /// Coalesced in-flight async MoGe-2 depth fallback tasks keyed by photo ID (runs at most once per shot).
+    private var depthFallbackTasks: [String: Task<SendableTextureBox, Never>] = [:]
+    private static let maxCachedDepthTextures = 16
+
+    private struct SendableTextureBox: @unchecked Sendable {
+        let texture: MTLTexture?
+    }
+
+    func depthTexture(for id: String) -> MTLTexture? {
+        depthTextureCache[id]
+    }
+
+    func storeDepthTexture(_ texture: MTLTexture?, for id: String) {
+        depthTextureOrder.removeAll { $0 == id }
+        guard let texture else {
+            depthTextureCache.removeValue(forKey: id)
+            return
+        }
+        depthTextureCache[id] = texture
+        depthTextureOrder.insert(id, at: 0)
+        if depthTextureOrder.count > Self.maxCachedDepthTextures {
+            for evicted in depthTextureOrder.dropFirst(Self.maxCachedDepthTextures) {
+                depthTextureCache.removeValue(forKey: evicted)
+            }
+            depthTextureOrder = Array(depthTextureOrder.prefix(Self.maxCachedDepthTextures))
+        }
+    }
+
+    /// Thermal-gated async MoGe-2 depth fallback for 1x `bayerBurst` / 48MP / reopened stills
+    /// where live `AVDepthData` (`depthTextureCache[id]`) is unavailable.
+    /// 1. Returns `depthTextureCache[id]` immediately if present.
+    /// 2. Checks `< 1ms` disk sidecar `DepthEngine.loadCached(for: rawURL)` -> `.r16Float` `MTLTexture`.
+    /// 3. Checks `ProcessInfo.processInfo.thermalState`: skips MoGe-2 under `.serious` / `.critical`.
+    /// 4. Coalesces concurrent requests per `id` so MoGe-2 runs at most once per shot off the main actor.
+    func ensureDepthTextureFallback(
+        for id: String,
+        rawURL: URL,
+        proxyImage: CGImage? = nil
+    ) async -> MTLTexture? {
+        guard !isVideo(id) else { return nil }
+        if let cached = depthTextureCache[id] {
+            return cached
+        }
+        if let inFlight = depthFallbackTasks[id] {
+            return await inFlight.value.texture
+        }
+        let thumbURL = thumb(id)
+        let currentThumbURL = currentThumb(id)
+        let shotRecipe = recipe(id)
+        let crop = shotRecipe.crop
+        let baseExposure = shotRecipe.baseExposure
+        let task = Task<SendableTextureBox, Never> { @MainActor [weak self] in
+            let box = await Task.detached(priority: .utility) { () -> SendableTextureBox in
+                autoreleasepool {
+                    guard let device = DefinitiveTechnicalIQEngine.sharedDevice else {
+                        return SendableTextureBox(texture: nil)
+                    }
+                    // Step 2: Fast <1ms disk sidecar check (works even under thermal throttling — zero ML work).
+                    if let cachedMap = DepthEngine.loadCached(for: rawURL),
+                       let tex = cachedMap.makeNormalizedMTLTexture(device: device) {
+                        return SendableTextureBox(texture: tex)
+                    }
+                    guard !Task.isCancelled else { return SendableTextureBox(texture: nil) }
+                    // Step 3: Thermal guard before invoking MoGe-2 ViT-S CoreML inference.
+                    let thermal = ProcessInfo.processInfo.thermalState
+                    if thermal == .serious || thermal == .critical {
+                        Self.log.info("Skipping MoGe-2 depth fallback for \(id, privacy: .public) (thermal=\(thermal.rawValue))")
+                        return SendableTextureBox(texture: nil)
+                    }
+                    // Step 4: Resolve upright display-referred proxy CIImage and run MoGe-2 once.
+                    guard let proxyCI = Self.resolveDepthProxyCIImage(
+                        proxyImage: proxyImage,
+                        currentThumbURL: currentThumbURL,
+                        thumbURL: thumbURL,
+                        rawURL: rawURL,
+                        crop: crop,
+                        baseExposure: baseExposure
+                    ) else {
+                        return SendableTextureBox(texture: nil)
+                    }
+                    guard !Task.isCancelled else { return SendableTextureBox(texture: nil) }
+                    guard let map = DepthEngine.ensureDepth(for: rawURL, rgbImage: proxyCI),
+                          let tex = map.makeNormalizedMTLTexture(device: device) else {
+                        return SendableTextureBox(texture: nil)
+                    }
+                    return SendableTextureBox(texture: tex)
+                }
+            }.value
+            if let self {
+                self.depthFallbackTasks.removeValue(forKey: id)
+                if let tex = box.texture, self.fm.fileExists(atPath: rawURL.path) {
+                    self.storeDepthTexture(tex, for: id)
+                }
+            }
+            return box
+        }
+        depthFallbackTasks[id] = task
+        return await task.value.texture
+    }
+
+    nonisolated private static func resolveDepthProxyCIImage(
+        proxyImage: CGImage?,
+        currentThumbURL: URL,
+        thumbURL: URL,
+        rawURL: URL,
+        crop: Double,
+        baseExposure: Double
+    ) -> CIImage? {
+        if let proxyImage {
+            return CIImage(cgImage: proxyImage)
+        }
+        let fm = FileManager.default
+        for candidate in [currentThumbURL, thumbURL] {
+            guard fm.fileExists(atPath: candidate.path),
+                  let src = CGImageSourceCreateWithURL(candidate as CFURL, nil) else { continue }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 768,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                return CIImage(cgImage: cg)
+            }
+        }
+        guard fm.fileExists(atPath: rawURL.path) else { return nil }
+        return Look.developBase(rawURL, crop: crop, exposure: baseExposure, maxSide: 768)
+    }
 
     /// Crisp 1280-1600px Display P3 RAM cache (~14 shots) fed by <3ms hardware ImageIO decodes
     /// from `<id>.v<N>.jpg` (1280px) or `<id>.export.v<N>.jpg` — makes gallery opens & swipes 0ms razor-sharp!
@@ -82,7 +213,14 @@ final class Library: ObservableObject {
         let crop: Double
         let exposure: Double
         let family: Int
-        init(_ url: URL, _ r: Recipe) { self.url = url; crop = r.crop; exposure = r.baseExposure; family = r.developmentFamily }
+        let outputSource: String?
+        init(_ url: URL, _ r: Recipe) {
+            self.url = url
+            crop = r.crop
+            exposure = r.baseExposure
+            family = r.developmentFamily
+            outputSource = r.outputSource
+        }
     }
 
     private struct DevelopmentKey: Hashable {
@@ -90,11 +228,13 @@ final class Library: ObservableObject {
         let crop: Double
         let exposure: Double
         let family: Int
+        let outputSource: String?
         let apertureKey: Int
         let focusXKey: Int
         let focusYKey: Int
         init(_ url: URL, _ r: Recipe) {
             self.url = url; crop = r.crop; exposure = r.baseExposure; family = r.developmentFamily
+            outputSource = r.outputSource
             apertureKey = Int((r.effectiveOpticsAperture * 100.0).rounded())
             let fp = r.focusPoint ?? [0.5, 0.46]
             focusXKey = Int(((fp.first ?? 0.5) * 1000.0).rounded())
@@ -323,8 +463,13 @@ final class Library: ObservableObject {
         guard fm.fileExists(atPath: src.path) else { return nil }
         let dst = exportCacheURL(id)
         let expectedToken = recipeTokens[id] ?? 0
+        var resolvedDepth = depthTexture(for: id)
+        if resolvedRecipe.v9Look != nil, resolvedDepth == nil {
+            resolvedDepth = await ensureDepthTextureFallback(for: id, rawURL: src)
+        }
+        let depthBox = SendableTextureBox(texture: resolvedDepth)
         let ok: Bool = await Task.detached(priority: .userInitiated) {
-            autoreleasepool { Self.writeExportCacheOffMain(source: src, recipe: resolvedRecipe, to: dst) }
+            autoreleasepool { Self.writeExportCacheOffMain(source: src, recipe: resolvedRecipe, depthTexture: depthBox.texture, to: dst) }
         }.value
         guard ok else { return nil }
         if (recipeTokens[id] ?? 0) == expectedToken {
@@ -347,18 +492,23 @@ final class Library: ObservableObject {
         let src = raw(id)
         guard fm.fileExists(atPath: src.path) else { return nil }
         let dst = exportHEIFCacheURL(id)
+        var resolvedDepth = depthTexture(for: id)
+        if resolvedRecipe.v9Look != nil, resolvedDepth == nil {
+            resolvedDepth = await ensureDepthTextureFallback(for: id, rawURL: src)
+        }
+        let depthBox = SendableTextureBox(texture: resolvedDepth)
         let ok: Bool = await Task.detached(priority: .userInitiated) {
-            autoreleasepool { Self.writeHEIF10ExportCacheOffMain(source: src, recipe: resolvedRecipe, to: dst) }
+            autoreleasepool { Self.writeHEIF10ExportCacheOffMain(source: src, recipe: resolvedRecipe, depthTexture: depthBox.texture, to: dst) }
         }.value
         guard ok else { return await ensureExportFile(for: id, recipe: resolvedRecipe) }
         return (dst, true)
     }
 
-    nonisolated private static func writeHEIF10ExportCacheOffMain(source: URL, recipe: Recipe, to dst: URL) -> Bool {
+    nonisolated private static func writeHEIF10ExportCacheOffMain(source: URL, recipe: Recipe, depthTexture: MTLTexture?, to dst: URL) -> Bool {
         let fm = FileManager.default
         let tmp = dst.deletingLastPathComponent().appending(path: ".\(dst.lastPathComponent).\(UUID().uuidString).tmp")
         defer { try? fm.removeItem(at: tmp) }
-        guard Look.writeHEIF10(source, recipe: recipe, to: tmp) else { return false }
+        guard Look.writeHEIF10(source, recipe: recipe, to: tmp, depthTexture: depthTexture) else { return false }
         do {
             if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
             try fm.moveItem(at: tmp, to: dst)
@@ -368,11 +518,11 @@ final class Library: ObservableObject {
         }
     }
 
-    nonisolated private static func writeExportCacheOffMain(source: URL, recipe: Recipe, to dst: URL) -> Bool {
+    nonisolated private static func writeExportCacheOffMain(source: URL, recipe: Recipe, depthTexture: MTLTexture?, to dst: URL) -> Bool {
         let fm = FileManager.default
         let tmp = dst.deletingLastPathComponent().appending(path: ".\(dst.lastPathComponent).\(UUID().uuidString).tmp")
         defer { try? fm.removeItem(at: tmp) }
-        guard Look.writeJPEG(source, recipe: recipe, to: tmp) else { return false }
+        guard Look.writeJPEG(source, recipe: recipe, to: tmp, depthTexture: depthTexture) else { return false }
         do {
             if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
             try fm.moveItem(at: tmp, to: dst)
@@ -448,7 +598,17 @@ final class Library: ObservableObject {
         }
         let persisted = ProcessInfo.processInfo.systemUptime
         Self.log.info("capture \(shot.captureID) delivery to disk \((persisted - shot.delivered) * 1000) ms sport=\(isSport)")
-        let provisional = shot.provisionalRecipe
+        var provisional = shot.provisionalRecipe
+        if provisional.v6Look?.isPrint == true, !isSport, shot.ext.lowercased() != "dng" {
+            provisional.outputSource = FinalCaptureQualityGate.OutputSource.processedCapture.rawValue
+            if shot.companionData != nil {
+                provisional.captureQuality = FinalCaptureQualityGate.CaptureQualityStatus.fallback.rawValue
+                provisional.fallbackReason = "raw_capture_not_delivered"
+            }
+        }
+        let captureRecipe = provisional
+        storeDepthTexture(shot.depthTexture, for: id)
+        let depthBox = SendableTextureBox(texture: shot.depthTexture)
         writeRecipe(provisional, id)
         let captureID = shot.captureID
         let sportMotion = shot.sportMotion
@@ -462,7 +622,7 @@ final class Library: ObservableObject {
             }
             let needsDiag = Diagnostics.enabled
             let result = await Self.develop(priority: .normal) {
-                var recipe = Look.normalizeCapture(provisional, source: rawWriteURL)
+                var recipe = Look.normalizeCapture(captureRecipe, source: rawWriteURL)
                 var finalSource = dst
                 if let sportMotion {
                     defer { try? FileManager.default.removeItem(at: rawWriteURL) }
@@ -485,10 +645,80 @@ final class Library: ObservableObject {
                         finalSource = fallbackURL
                     }
                 }
-                // V5 Final FinalCaptureQualityGate: objectively evaluate BetterCam RAW render against the
+                // V6 Adaptive / V5 Final FinalCaptureQualityGate: objectively evaluate BetterCam RAW render against the
                 // same-shutter Apple processed companion on matched full-resolution crops before committing recipe.
                 var gateDecision: FinalCaptureQualityGate.GateDecision? = nil
-                if sportMotion == nil, PhotoEngineV5.isFinalMode, let v5Look = recipe.v5Look,
+                var preRenderedV6Full: CGImage? = nil
+                if sportMotion == nil, let v9Look = recipe.v9Look,
+                   finalSource.pathExtension.lowercased() == "dng" {
+                    // Definitive (v18 Cinema Drama): ZERO full-48MP capture render & ZERO SDR-to-RAW reconciliation!
+                    // System B decodes & caches the 1600px Extended Linear Rec.2020 guide texture (zero-copy bypass);
+                    // System C runs pure-Metal v18 Cinema Drama with live 2D padTone/padColor + optional metric depth.
+                    let effCrop = recipe.captureProvenanceV9?.effectiveCropRatio ?? recipe.crop
+                    if let res = DefinitiveGradingEngine.renderGuideCGImage(
+                        url: finalSource, look: v9Look,
+                        captureBias: recipe.baseExposure, crop: recipe.crop, maxSide: 1600,
+                        effectiveCropRatio: effCrop,
+                        userEV: recipe.exposure, userWarmth: recipe.warmth, userContrast: recipe.contrast,
+                        userSaturation: recipe.saturation,
+                        userHighlights: recipe.skyLight, userShadows: recipe.groundLight, userSky: recipe.subjectLight,
+                        padTone: recipe.padTone, padColor: recipe.padColor,
+                        grainSeed: recipe.grainSeed ?? 1337,
+                        savedPlan: recipe.gradingPlanV10,
+                        savedV18State: recipe.v18GradingState,
+                        enableDetail: true, isSliderEdit: false,
+                        opticalPhysics: recipe.resolvedOpticalPhysics ?? .v18Bypass,
+                        depthTexture: depthBox.texture
+                    ) {
+                        recipe.gradingPlanV10 = res.plan
+                        recipe.v18GradingState = res.v18State
+                        recipe.outputSource = FinalCaptureQualityGate.OutputSource.bettercamRaw.rawValue
+                        recipe.captureQuality = recipe.captureProvenanceV9?.captureHealth ?? "ok"
+                        recipe.fallbackReason = recipe.captureProvenanceV9?.fallbackReason
+                        preRenderedV6Full = res.image
+                        BCPERFLogger.emit(
+                            stage: .shutterToThumb,
+                            ms: (ProcessInfo.processInfo.systemUptime - persisted) * 1000.0,
+                            width: res.image.width, height: res.image.height
+                        )
+                    }
+                } else if sportMotion == nil, let v6Look = recipe.v6Look,
+                   finalSource.pathExtension.lowercased() == "dng" {
+                    let rawFull = PhotoEngineV6.renderStillCGImage(
+                        url: finalSource, look: v6Look, captureBias: recipe.baseExposure, crop: recipe.crop, maxSide: 0,
+                        userEV: recipe.exposure, userWarmth: recipe.warmth, userContrast: recipe.contrast,
+                        userSaturation: recipe.saturation, userHighlights: recipe.skyLight, userShadows: recipe.groundLight, userSubject: recipe.subjectLight,
+                        grainSeed: recipe.grainSeed ?? 1337
+                    )
+                    if let plan = rawFull?.telemetry.plan {
+                        recipe.gradePlan = plan
+                    }
+                    let compFull: CGImage? = companionWriteURL.flatMap { PhotoEngineV5.loadUprightCGImage(url: $0, crop: recipe.crop) }
+                    let gateCtx = captureSnapshot.map { s in
+                        FinalCaptureQualityGate.CaptureContext(
+                            shutterSeconds: s.exposureDurationSeconds,
+                            shutterCeilingSeconds: s.shutterPolicy.ceilingSeconds,
+                            afSettled: s.afSettled,
+                            focusUncertainty: s.focusUncertainty,
+                            effectiveCropRatio: s.lensAssessment.effectiveCropRatio,
+                            constituentMismatch: s.lensAssessment.constituentMismatch,
+                            actualConstituent: s.lensAssessment.actualConstituentTag,
+                            rawNativeWidth: rawFull?.image.width ?? 0,
+                            rawNativeHeight: rawFull?.image.height ?? 0
+                        )
+                    } ?? .neutral
+                    let decision = FinalCaptureQualityGate.evaluate(
+                        rawImage: rawFull?.image, companionImage: compFull, context: gateCtx,
+                        preserveRenderedRaw: v6Look.isPrint
+                    )
+                    gateDecision = decision
+                    recipe.outputSource = decision.outputSource.rawValue
+                    recipe.captureQuality = decision.captureQuality.rawValue
+                    recipe.fallbackReason = decision.fallbackReason
+                    if decision.outputSource == .bettercamRaw {
+                        preRenderedV6Full = rawFull?.image
+                    }
+                } else if sportMotion == nil, PhotoEngineV5.isFinalMode, let v5Look = recipe.v5Look,
                    finalSource.pathExtension.lowercased() == "dng" {
                     let rawFull = PhotoEngineV5.renderStillCGImage(
                         url: finalSource, look: v5Look, captureBias: recipe.baseExposure, crop: recipe.crop, maxSide: 0,
@@ -519,35 +749,42 @@ final class Library: ObservableObject {
                     recipe.fallbackReason = decision.fallbackReason
                 }
                 // One 1600px JPEG serves BOTH 380px grid tiles and razor-sharp frame-0 full-screen gallery display.
-                let baseOpt: CIImage?
-                if sportMotion == nil {
-                    let (updatedRecipe, preparedBase) = Look.prepareCaptureBase(recipe, source: finalSource, maxSide: 1600)
-                    recipe = updatedRecipe
-                    baseOpt = preparedBase
+                // Reuse the already-rendered V6 full-res CGImage when available (eliminates redundant second decode/render!).
+                let finalDisplayImage: CIImage?
+                if let v6CG = preRenderedV6Full {
+                    finalDisplayImage = Look.fit(CIImage(cgImage: v6CG), 1600)
                 } else {
-                    baseOpt = Look.base(finalSource, recipe, maxSide: 1600)
+                    let baseOpt: CIImage?
+                    if sportMotion == nil {
+                        let (updatedRecipe, preparedBase) = Look.prepareCaptureBase(recipe, source: finalSource, maxSide: 1600)
+                        recipe = updatedRecipe
+                        baseOpt = preparedBase
+                    } else {
+                        baseOpt = Look.base(finalSource, recipe, maxSide: 1600)
+                    }
+                    finalDisplayImage = baseOpt.flatMap { Look.apply(recipe, to: $0) }
                 }
-                guard let base = baseOpt,
-                      let image = Look.apply(recipe, to: base),
-                      let jpeg = Look.jpeg(image, quality: 0.90, renderer: Self.thumbnailContext) else {
-                    return nil as (Recipe, URL, FinalCaptureQualityGate.GateDecision?, CIImage?, Data, Date?, UIImage?, UIImage?)?
-                }
+                let jpeg = finalDisplayImage.flatMap { Look.jpeg($0, quality: 0.90, renderer: Self.thumbnailContext) }
                 // Write native 1600px preview atomically off-main and decode both grid (380px) & display (1600px) images.
-                let writtenDate = Self.writeThumbnailOffMain(jpeg, to: thumbDst)
-                let diagGuide: CIImage? = needsDiag ? Look.photo(finalSource, recipe: recipe) : nil
-                let gridThumb = Thumb.decodeData(jpeg, maxPixelSize: 380)
-                let displayImg = Self.decodeDisplayJPEG(data: jpeg, maxPixelSize: 1600)
+                let writtenDate = jpeg.flatMap { Self.writeThumbnailOffMain($0, to: thumbDst) }
+                let diagGuide: CIImage? = needsDiag && jpeg != nil ? Look.photo(finalSource, recipe: recipe) : nil
+                let gridThumb = jpeg.flatMap { Thumb.decodeData($0, maxPixelSize: 380) }
+                let displayImg = jpeg.flatMap { Self.decodeDisplayJPEG(data: $0, maxPixelSize: 1600) }
                 return (recipe, finalSource, gateDecision, diagGuide, jpeg, writtenDate, gridThumb, displayImg)
             }
-            guard let (recipe, finalSource, gateDecision, diagGuide, jpeg, writtenDate, prepared, displayImg) = result else {
-                if fm.fileExists(atPath: dst.path) || fm.fileExists(atPath: fallbackURL.path) {
-                    message = "The original was saved, but its thumbnail couldn't be rendered."
-                }
-                return provisional
-            }
+            let (recipe, finalSource, gateDecision, diagGuide, jpeg, writtenDate, prepared, displayImg) = result
             guard fm.fileExists(atPath: finalSource.path) else { return provisional }
             guard writeRecipe(recipe, id) else { return provisional }
-            if let diagnostic = shot.diagnostic, let diagGuide {
+            if recipe.v6Look?.isPrint == true {
+                if recipe.outputSource == FinalCaptureQualityGate.OutputSource.appleProcessedFallback.rawValue {
+                    message = "RAW development failed. This photo uses the graded Apple companion."
+                } else if recipe.fallbackReason == "raw_capture_not_delivered" {
+                    message = "The camera did not deliver RAW. This photo uses the graded Apple capture."
+                } else if recipe.captureQuality == FinalCaptureQualityGate.CaptureQualityStatus.failed.rawValue {
+                    message = "The original was saved. Focus or motion limited detail."
+                }
+            }
+            if let diagnostic = shot.diagnostic, let diagGuide, let jpeg {
                 Diagnostics.save(
                     diagnostic, source: finalSource, companionURL: companionWriteURL,
                     gateDecision: gateDecision, captureSnapshot: captureSnapshot,
@@ -559,7 +796,10 @@ final class Library: ObservableObject {
                 Self.log.info("capture \(captureID) disk to 1600px preview published \((ProcessInfo.processInfo.systemUptime - persisted) * 1000) ms")
                 savingIDs.remove(id)
             } else {
-                message = "The original was saved, but its thumbnail couldn't be saved."
+                Self.displayCache.removeObject(forKey: displayCacheKey(for: id))
+                message = jpeg == nil
+                    ? "The original was saved, but the photo couldn’t be rendered."
+                    : "The original was saved, but its thumbnail couldn’t be saved."
             }
             return recipe
         }
@@ -784,6 +1024,8 @@ final class Library: ObservableObject {
 
     func delete(_ ids: Set<String>) -> Set<String> {
         var failed: Set<String> = []
+        let dirEntries = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        let engineCleanupVersions = Array(Set([Look.version, 84, 83, 82]))
         for id in ids {
             let original = raw(id)
             do {
@@ -801,6 +1043,8 @@ final class Library: ObservableObject {
             thumbTokens.removeValue(forKey: id)
             exportTokens.removeValue(forKey: id)
             videoMetaCache.removeValue(forKey: id)
+            depthFallbackTasks.removeValue(forKey: id)?.cancel()
+            storeDepthTexture(nil, for: id)
             if let existingThumb = thumbMap.removeValue(forKey: id) {
                 try? fm.removeItem(at: existingThumb)
             }
@@ -817,10 +1061,23 @@ final class Library: ObservableObject {
             }
             try? fm.removeItem(at: dir.appending(path: "\(id).v\(Look.version).jpg"))
             try? fm.removeItem(at: dir.appending(path: "\(id).export.v\(Look.version).jpg"))
-            for eng in ["c2", "a42", "a4", "a0", "v5", "v5final"] {
-                try? fm.removeItem(at: dir.appending(path: "\(id).v\(Look.version)-\(eng).jpg"))
-                try? fm.removeItem(at: dir.appending(path: "\(id).export.v\(Look.version)-\(eng).jpg"))
-                try? fm.removeItem(at: dir.appending(path: "\(id).export.v\(Look.version)-\(eng).heic"))
+            for eng in ["c2", "a42", "a4", "a0", "v5", "v5final", "v6adaptive", "photographic", "studio", "definitive", "v18drama"] {
+                for ver in engineCleanupVersions {
+                    try? fm.removeItem(at: dir.appending(path: "\(id).v\(ver)-\(eng).jpg"))
+                    try? fm.removeItem(at: dir.appending(path: "\(id).export.v\(ver)-\(eng).jpg"))
+                    try? fm.removeItem(at: dir.appending(path: "\(id).export.v\(ver)-\(eng).heic"))
+                }
+            }
+            let idPrefix = "\(id)."
+            let currentTagSegment = ".\(Look.cacheVersionTag)."
+            for entry in dirEntries {
+                let name = entry.lastPathComponent
+                guard name.hasPrefix(idPrefix) else { continue }
+                let ext = entry.pathExtension.lowercased()
+                guard ext == "jpg" || ext == "heic" else { continue }
+                if name.contains("-definitive.") || name.contains("-v18drama.") || name.contains(currentTagSegment) {
+                    try? fm.removeItem(at: entry)
+                }
             }
             try? fm.removeItem(at: dir.appending(path: "\(id).export.jpg"))
             try? fm.removeItem(at: Look.shutterURL(for: original))
@@ -994,11 +1251,12 @@ final class Library: ObservableObject {
         let src = raw(id)
         guard fm.fileExists(atPath: src.path), !Task.isCancelled else { return false }
         let thumbDst = currentThumb(id)
+        let depthBox = SendableTextureBox(texture: depthTexture(for: id))
         // Fast native 1600px (1:1 3x Retina) decode + atomic disk write off-main (serves BOTH 380px grid & 0ms razor-sharp PhotoView!).
         let result: (Date, UIImage?, UIImage?)? = await Self.develop(priority: .low) {
             guard let base = Look.base(src, recipe, maxSide: 1600) else { return nil }
             let mask = Look.resolveSubjectMask(for: src, linearBase: base, recipe: recipe)
-            guard let graded = Look.apply(recipe, to: base, subjectMask: mask),
+            guard let graded = Look.apply(recipe, to: base, subjectMask: mask, depthTexture: depthBox.texture),
                   let data = Look.jpeg(graded, quality: 0.90, renderer: Self.thumbnailContext),
                   let date = Self.writeThumbnailOffMain(data, to: thumbDst) else { return nil }
             let gridThumb = Thumb.decodeData(data, maxPixelSize: 380)

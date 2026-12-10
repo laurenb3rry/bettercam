@@ -51,7 +51,7 @@ final class PhotoEngineV5Status: ObservableObject {
 ///   - Viewfinder: Zero-copy CVMetalTextureCache async single-pass 33^3 Display P3 LUT directly into
 ///                 CAMetalDrawable with ZERO cb.waitUntilCompleted() stalls and exact 0->0 black point.
 enum PhotoEngineV5 {
-    static var version: String { isFinalMode ? "5.1-final" : "5.0" }
+    static var version: String { isFinalMode ? "5.3-reference" : "5.0" }
     static let recipeEngineID = 6
     private static let log = Logger(subsystem: "bettercam", category: "v5")
 
@@ -118,53 +118,115 @@ enum PhotoEngineV5 {
         return .conservativeAcutance
     }
 
-    // MARK: - Five Genuine V5 Photographic Looks
+    // MARK: - Seven Reference-Driven V5.3 Photographic Looks (+ Preserved Historical V5/V5.2 IDs)
 
     enum LookID: String, CaseIterable, Identifiable {
-        case hncs   = "v5.hncs"
-        case chrome = "v5.chrome"
-        case velvia = "v5.velvia"
-        case c800t  = "v5.800t"
-        case mono   = "v5.mono"
+        // Active V5.3 Reference-Driven 7-Look Production Suite (AZURE default!)
+        case azure      = "v5r.azure"
+        case rChrome    = "v5r.chrome"
+        case riviera    = "v5r.riviera"
+        case chroma     = "v5r.chroma"
+        case afterHours = "v5r.afterhours"
+        case blueHour   = "v5r.bluehour"
+        case silver     = "v5r.silver"
+
+        // Preserved Historical V5 / V5.2 Look IDs (never silently alter existing saved gallery photos!)
+        case hncs       = "v5.hncs"
+        case chrome     = "v5.chrome"
+        case velvia     = "v5.velvia"
+        case c800t      = "v5.800t"
+        case mono       = "v5.mono"
+
+        /// Active look catalog displayed in the camera & editor selector.
+        /// V5 Final exposes the 7 reference-driven looks (AZURE first as default);
+        /// legacy V5 Trial exposes the 5 original V5 looks.
+        static var catalogCases: [LookID] {
+            if PhotoEngineV5.isFinalMode {
+                return [.azure, .rChrome, .riviera, .chroma, .afterHours, .blueHour, .silver]
+            }
+            return [.hncs, .chrome, .velvia, .c800t, .mono]
+        }
+
+        static var defaultLook: LookID {
+            PhotoEngineV5.isFinalMode ? .azure : .hncs
+        }
 
         var id: String { rawValue }
 
+        var isReferenceSuite: Bool {
+            switch self {
+            case .azure, .rChrome, .riviera, .chroma, .afterHours, .blueHour, .silver:
+                return true
+            case .hncs, .chrome, .velvia, .c800t, .mono:
+                return false
+            }
+        }
+
+        /// Dedicated low-light / twilight looks that opt into OIS-guided steady night shutter
+        /// relaxation and 12MP quad-pixel low-light priority in CaptureQualityController.
+        var isNightLook: Bool {
+            self == .afterHours || self == .blueHour || self == .c800t
+        }
+
         var name: String {
             switch self {
-            case .hncs:   return "HNCS"
-            case .chrome: return "Chrome"
-            case .velvia: return "Velvia"
-            case .c800t:  return "800T"
-            case .mono:   return "Mono"
+            case .azure:      return "Azure"
+            case .rChrome:    return "Chrome"
+            case .riviera:    return "Riviera"
+            case .chroma:     return "Chroma"
+            case .afterHours: return "After Hours"
+            case .blueHour:   return "Blue Hour"
+            case .silver:     return "Silver"
+            case .hncs:       return "HNCS"
+            case .chrome:     return "Chrome"
+            case .velvia:     return "Velvia"
+            case .c800t:      return "800T"
+            case .mono:       return "Mono"
             }
         }
 
         var shortKey: String {
             switch self {
-            case .hncs:   return "hncs"
-            case .chrome: return "chrome"
-            case .velvia: return "velvia"
-            case .c800t:  return "800t"
-            case .mono:   return "mono"
+            case .azure:      return "azure"
+            case .rChrome:    return "chrome"
+            case .riviera:    return "riviera"
+            case .chroma:     return "chroma"
+            case .afterHours: return "afterhours"
+            case .blueHour:   return "bluehour"
+            case .silver:     return "silver"
+            case .hncs:       return "hncs"
+            case .chrome:     return "chrome"
+            case .velvia:     return "velvia"
+            case .c800t:      return "800t"
+            case .mono:       return "mono"
             }
         }
 
         var fullName: String {
             switch self {
-            case .hncs:   return "HNCS Natural"
-            case .chrome: return "Classic Chrome"
-            case .velvia: return "Velvia Jewel"
-            case .c800t:  return "CineStill 800T"
-            case .mono:   return PhotoEngineV5.isFinalMode ? "Print Silver Mono" : "Silver Mono"
+            case .azure:      return "Azure Editorial"
+            case .rChrome:    return "Mineral Chrome"
+            case .riviera:    return "Riviera Sunlit"
+            case .chroma:     return "Chroma Jewel"
+            case .afterHours: return "After Hours Cinema"
+            case .blueHour:   return "Blue Hour Twilight"
+            case .silver:     return "Silver Mono"
+            case .hncs:       return PhotoEngineV5.isFinalMode ? "HNCS Editorial" : "HNCS Natural"
+            case .chrome:     return "Classic Chrome"
+            case .velvia:     return "Velvia Jewel"
+            case .c800t:      return "CineStill 800T"
+            case .mono:       return "Silver Mono"
             }
         }
 
         var stillLUTFileName: String {
+            if isReferenceSuite { return "v5r_\(shortKey)_lut65_r20_to_p3" }
             let prefix = PhotoEngineV5.isFinalMode ? "v5f" : "v5"
             return "\(prefix)_\(shortKey)_lut65_r20_to_p3"
         }
 
         var viewfinderLUTFileName: String {
+            if isReferenceSuite { return "v5r_\(shortKey)_vf33_p3" }
             let prefix = PhotoEngineV5.isFinalMode ? "v5f" : "v5"
             return "\(prefix)_\(shortKey)_vf33_p3"
         }
@@ -172,87 +234,123 @@ enum PhotoEngineV5 {
         /// Separate calibrated Display-P3 -> Display-P3 LUT for `appleProcessedFallback` stills
         /// (never runs scene-linear RAW operations on display-rendered pixels).
         var fallbackLUTFileName: String {
-            "v5f_\(shortKey)_fb33_p3"
+            if isReferenceSuite { return "v5r_\(shortKey)_fb33_p3" }
+            return "v5f_\(shortKey)_fb33_p3"
         }
 
-        var isMono: Bool { self == .mono }
-        var enablesHalation: Bool { self == .c800t }
+        var isMono: Bool { self == .silver || self == .mono }
+        var enablesHalation: Bool { self == .afterHours || self == .c800t }
 
-        /// Scene-linear Rec.2020 Stage 4B bounded specular prominence lift (EV, <= +0.28 EV).
+        /// Scene-linear Rec.2020 Stage 4B bounded specular prominence lift (EV, <= +0.34 EV).
         var specLiftEV: Float {
             guard PhotoEngineV5.isFinalMode else { return 0.0 }
             switch self {
-            case .hncs:   return 0.24
-            case .chrome: return 0.20
-            case .velvia: return 0.28
-            case .c800t:  return 0.22
-            case .mono:   return 0.26
+            case .azure:      return 0.26
+            case .rChrome:    return 0.22
+            case .riviera:    return 0.22
+            case .chroma:     return 0.32
+            case .afterHours: return 0.28
+            case .blueHour:   return 0.24
+            case .silver:     return 0.30
+            case .hncs:       return 0.28
+            case .chrome:     return 0.22
+            case .velvia:     return 0.34
+            case .c800t:      return 0.28
+            case .mono:       return 0.32
             }
         }
 
-        /// Conservative fine-scale OKLab L acutance gain (V5 Final Stage 6).
+        /// Conservative fine-scale OKLab L acutance gain (Stage 6, noise-gated by detailNoiseScale).
         var fineAcutanceAmount: Float {
             guard PhotoEngineV5.isFinalMode else { return 0.0 }
             switch self {
-            case .hncs:   return 0.14
-            case .chrome: return 0.15
-            case .velvia: return 0.16
-            case .c800t:  return 0.12
-            case .mono:   return 0.18
+            case .azure:      return 0.22
+            case .rChrome:    return 0.23
+            case .riviera:    return 0.20
+            case .chroma:     return 0.24
+            case .afterHours: return 0.18
+            case .blueHour:   return 0.18
+            case .silver:     return 0.25
+            case .hncs:       return 0.22
+            case .chrome:     return 0.23
+            case .velvia:     return 0.24
+            case .c800t:      return 0.20
+            case .mono:       return 0.26
             }
         }
 
         var microAmount: Float {
             if PhotoEngineV5.isFinalMode {
                 switch self {
-                case .hncs:   return 0.16
-                case .chrome: return 0.18
-                case .velvia: return 0.18
-                case .c800t:  return 0.16
-                case .mono:   return 0.22
+                case .azure:      return 0.18
+                case .rChrome:    return 0.21
+                case .riviera:    return 0.16
+                case .chroma:     return 0.20
+                case .afterHours: return 0.16
+                case .blueHour:   return 0.16
+                case .silver:     return 0.23
+                case .hncs:       return 0.18
+                case .chrome:     return 0.20
+                case .velvia:     return 0.20
+                case .c800t:      return 0.18
+                case .mono:       return 0.24
                 }
             }
             switch self {
-            case .hncs:   return 0.20
-            case .chrome: return 0.20
-            case .velvia: return 0.23
-            case .c800t:  return 0.18
-            case .mono:   return 0.26
+            case .azure, .hncs:   return 0.20
+            case .rChrome, .chrome: return 0.20
+            case .riviera:        return 0.18
+            case .chroma, .velvia: return 0.23
+            case .afterHours, .blueHour, .c800t: return 0.18
+            case .silver, .mono:  return 0.26
             }
         }
 
         var grainAmount: Float {
             if PhotoEngineV5.isFinalMode {
                 switch self {
-                case .hncs, .chrome, .velvia: return 0.0
-                case .c800t: return 0.010
-                case .mono:  return 0.012
+                case .azure, .rChrome, .riviera, .chroma, .hncs, .chrome, .velvia: return 0.0
+                case .afterHours: return 0.007
+                case .blueHour:   return 0.004
+                case .silver:     return 0.008
+                case .c800t:      return 0.008
+                case .mono:       return 0.010
                 }
             }
             switch self {
-            case .hncs, .chrome, .velvia: return 0.0
-            case .c800t: return 0.011
-            case .mono:  return 0.013
+            case .azure, .rChrome, .riviera, .chroma, .hncs, .chrome, .velvia: return 0.0
+            case .afterHours, .blueHour, .c800t: return 0.011
+            case .silver, .mono:  return 0.013
             }
         }
 
         /// Resolve a filter identifier to a V5 look.
-        /// Note: returns nil for legacy `v3.koda` when `strict == true` so historical Koda photos
-        /// are never silently overwritten; maps cleanly when user picks a V5 look.
+        /// Exact rawValue matches (including preserved historical `v5.*` IDs) always resolve identically
+        /// so saved gallery recipes never silently change appearance.
         static func resolve(_ id: String, strict: Bool = false) -> LookID? {
             if let exact = LookID(rawValue: id) { return exact }
             if strict { return nil }
-            switch id.lowercased() {
+            let low = id.lowercased()
+            if PhotoEngineV5.isFinalMode {
+                if low.hasSuffix("mono") || low.hasSuffix("silver") || low.hasSuffix("noir") { return .silver }
+                if low.hasSuffix("bluehour") || low.hasSuffix("twilight") { return .blueHour }
+                if low.hasSuffix("afterhours") || low.hasSuffix("800t") || low.hasSuffix("neon") { return .afterHours }
+                if low.hasSuffix("chroma") || low.hasSuffix("velvia") || low.hasSuffix("jewel") { return .chroma }
+                if low.hasSuffix("riviera") || low.hasSuffix("koda") { return .riviera }
+                if low.hasSuffix("chrome") || low.hasSuffix("slate") { return .rChrome }
+                return .azure
+            }
+            switch low {
             case "v3.hncs", "hncs": return .hncs
             case "v3.chrome", "chrome": return .chrome
             case "v3.velvia", "velvia": return .velvia
             case "v3.800t", "800t": return .c800t
             case "v3.mono", "mono": return .mono
             default:
-                if id.hasSuffix("mono") || id.hasSuffix("silver") || id.hasSuffix("noir") { return .mono }
-                if id.hasSuffix("800t") || id.hasSuffix("neon") { return .c800t }
-                if id.hasSuffix("velvia") || id.hasSuffix("jewel") { return .velvia }
-                if id.hasSuffix("chrome") || id.hasSuffix("slate") { return .chrome }
+                if low.hasSuffix("mono") || low.hasSuffix("silver") || low.hasSuffix("noir") { return .mono }
+                if low.hasSuffix("800t") || low.hasSuffix("neon") || low.hasSuffix("afterhours") { return .c800t }
+                if low.hasSuffix("velvia") || low.hasSuffix("jewel") || low.hasSuffix("chroma") { return .velvia }
+                if low.hasSuffix("chrome") || low.hasSuffix("slate") { return .chrome }
                 return .hncs
             }
         }
@@ -300,6 +398,14 @@ enum PhotoEngineV5 {
         let supportedDecoderVersions: [String]
         let halationPeak: Float
         let isFinalPipeline: Bool
+        // Node F bounded scene-aware secondary grading telemetry (V5.2 Creative)
+        let noiseRisk: Float
+        let greenCastFix: Float
+        let c800tTungstenW: Float
+        let shadowChromaGuard: Float
+        let detailNoiseScale: Float
+        let neutralTemperature: Float
+        let neutralTint: Float
 
         var diagnosticDict: [String: Any] {
             [
@@ -341,6 +447,13 @@ enum PhotoEngineV5 {
                 "activeDecoderVersion": activeDecoderVersion,
                 "supportedDecoderVersions": supportedDecoderVersions,
                 "halationPeak": halationPeak,
+                "noiseRisk": noiseRisk,
+                "greenCastFix": greenCastFix,
+                "c800tTungstenW": c800tTungstenW,
+                "shadowChromaGuard": shadowChromaGuard,
+                "detailNoiseScale": detailNoiseScale,
+                "neutralTemperature": neutralTemperature,
+                "neutralTint": neutralTint,
             ]
         }
     }
@@ -453,6 +566,8 @@ enum PhotoEngineV5 {
         let appliedCaptureBias: Float
         let activeDecoderVersion: String
         let supportedDecoderVersions: [String]
+        let neutralTemperature: Float
+        let neutralTint: Float
     }
 
     /// Configures a clean, neutral `CIRAWFilter` with zero Apple local tone mapping, zero boost,
@@ -501,27 +616,33 @@ enum PhotoEngineV5 {
             filter.localToneMapAmount = 0.0
         }
 
-        // Research-validated luminance NR policy:
-        // ProRAW already performs multi-frame Deep Fusion denoising -> keep lumaNR = 0 through ISO 800
-        // (avoiding the -29% high-frequency texture loss measured in Experiment 4!), gently ramping above ISO 800.
-        // Single-frame Bayer RAW disables lumaNR through ISO 200 and ramps smoothly above ISO 200.
+        // Research-validated luminance & chroma NR policy (updated with 12.7morn low-light evidence):
+        // ProRAW keeps lumaNR = 0 through ISO 800 (preserving 100% fine daylight/portrait texture),
+        // then ramps smoothly above ISO 800 up to 0.34 (and colorNR up to 0.65 above ISO 1200) to prevent
+        // muddy low-light chroma blotches on high-ISO night frames like bad1/bad2.
         if isProRAW {
             if isoNum <= 800.0 {
                 filter.luminanceNoiseReductionAmount = 0.0
             } else {
-                filter.luminanceNoiseReductionAmount = min(0.18, log2(isoNum / 800.0) * 0.07)
+                filter.luminanceNoiseReductionAmount = min(0.34, log2(isoNum / 800.0) * 0.095)
             }
-            filter.colorNoiseReductionAmount = 0.30
+            if isoNum <= 1200.0 {
+                filter.colorNoiseReductionAmount = 0.30
+            } else {
+                filter.colorNoiseReductionAmount = min(0.65, 0.30 + log2(isoNum / 1200.0) * 0.12)
+            }
         } else {
             if isoNum <= 200.0 {
                 filter.luminanceNoiseReductionAmount = 0.0
             } else {
-                filter.luminanceNoiseReductionAmount = min(0.28, log2(isoNum / 200.0) * 0.08)
+                filter.luminanceNoiseReductionAmount = min(0.32, log2(isoNum / 200.0) * 0.09)
             }
-            filter.colorNoiseReductionAmount = 0.40
+            filter.colorNoiseReductionAmount = isoNum <= 800.0 ? 0.40 : min(0.68, 0.40 + log2(isoNum / 800.0) * 0.10)
         }
 
         // Single-application exposure normalization (empirically verified: CIRAWFilter scales by 2^(BL + exposure)):
+        let neutralTemp = filter.neutralTemperature
+        let neutralTint = filter.neutralTint
         filter.baselineExposure = 0.0
         filter.exposure = savedBL + Float(captureBias)
         filter.scaleFactor = max(0.02, min(1.0, scaleFactor))
@@ -536,7 +657,9 @@ enum PhotoEngineV5 {
             exifExposureBias: exifBias,
             appliedCaptureBias: Float(captureBias),
             activeDecoderVersion: filter.decoderVersion.rawValue,
-            supportedDecoderVersions: supported.map { $0.rawValue }
+            supportedDecoderVersions: supported.map { $0.rawValue },
+            neutralTemperature: neutralTemp,
+            neutralTint: neutralTint
         )
         return (filter, meta)
     }
@@ -709,8 +832,18 @@ enum PhotoEngineV5 {
         let logKCtr = cntCtr > 16 ? sumCtr / Double(cntCtr) : logKAll
         let key = Float(exp(0.40 * logKAll + 0.60 * logKCtr))
 
-        // Smooth continuous dual-regime night weight (zero discontinuity!)
-        let wNight = smoothstep(0.015, 0.004, p50) * smoothstep(0.085, 0.030, p95)
+        // Smooth continuous dual-regime night/twilight weight (V5.2 widens slightly to catch twilight water/skies!)
+        let wNight = finalPipeline
+            ? smoothstep(0.038, 0.008, p50) * smoothstep(0.140, 0.040, p95)
+            : smoothstep(0.015, 0.004, p50) * smoothstep(0.085, 0.030, p95)
+
+        // Noise risk (combines ISO + extreme baseline push + low signal floor; catches ultra-wide night frames like bad1/bad2)
+        let isoRisk = smoothstep(640.0, 3200.0, meta.iso)
+        let blRisk = smoothstep(3.0, 5.2, meta.savedBaselineExposure)
+        let lowSigRisk = smoothstep(0.045, 0.010, p95)
+        let noiseRisk = finalPipeline
+            ? max(0.0, min(1.0, 0.55 * isoRisk + 0.45 * isoRisk * max(blRisk, lowSigRisk)))
+            : 0.0
 
         let autoEV: Float
         let wHK: Float
@@ -791,13 +924,17 @@ enum PhotoEngineV5 {
                     ? (evDayAfterKnee >= hardCapPos - 0.02 ? "proRAW_hardCap_1.90" : "proRAW_softKnee")
                     : (evDayAfterKnee >= hardCapPos - 0.02 ? "bayer_hardCap_0.85" : "bayer_softKnee")
             } else if evTarget < -0.50 {
-                evDayAfterKnee = -0.50 + 0.30 * tanh((evTarget + 0.50) / 0.30)
-                controllingCap = "negative_knee"
+                // V5.2 High-DR highlight protection (fixes bad9/bad10 sunlit-facade blowout while preserving normal scenes!)
+                let hiDrNegSpan = 0.30 + 1.05 * smoothstep(1.30, 4.50, p95)
+                evDayAfterKnee = -0.50 + hiDrNegSpan * tanh((evTarget + 0.50) / hiDrNegSpan)
+                controllingCap = hiDrNegSpan > 0.35 ? "highDR_negative_knee" : "negative_knee"
             } else {
                 evDayAfterKnee = evTarget
             }
 
-            evNight = max(0.0, min(3.4, log2(0.46 / max(p95, 1e-4))))
+            // V5.2 Disciplined night exposure cap (prevents +3.4 EV noise blowup on ultra-low-SNR shots like bad1!)
+            let nightCap = 2.65 - 0.80 * smoothstep(0.035, 0.009, p95) * smoothstep(800.0, 3200.0, meta.iso)
+            evNight = max(0.0, min(nightCap, log2(0.30 / max(p95, 1e-4))))
             autoEV = (1.0 - wNight) * evDayAfterKnee + wNight * evNight
             if wNight > 0.35 { controllingCap = "night_regime" }
         } else {
@@ -841,9 +978,12 @@ enum PhotoEngineV5 {
         let hiKappa: Float
         let shKappa: Float
         if finalPipeline {
-            // Stage 4A High-Headroom-Only Local DR: NEVER darkens ceilings, white walls, or ordinary skies!
-            hiKappa = 0.52 * smoothstep(4.2, 7.0, drEff) * smoothstep(1.45, 2.60, p95Exp)
-            shKappa = 0.55 * smoothstep(5.0, 7.2, drEff) * (1.0 - wNight) * smoothstep(1.40, 2.40, p95Exp)
+            // Stage 4A High-DR Local Highlight Recovery (V5.2):
+            //   - Stays ZERO on normal scenes & high-key white interiors (p95Exp < 1.18, p99Exp < 1.90)
+            //   - Engages smoothly on backlit interiors (bad3) and extreme sun/shade scenes (bad4, bad9, bad10)
+            let hiGate = max(smoothstep(1.18, 2.35, p95Exp), 0.90 * smoothstep(1.90, 4.00, p99Exp))
+            hiKappa = 0.82 * smoothstep(3.0, 5.6, drEff) * hiGate
+            shKappa = 0.36 * smoothstep(4.4, 6.4, drEff) * (1.0 - wNight) * (1.0 - noiseRisk) * hiGate
         } else {
             hiKappa = smoothstep(3.2, 6.4, drEff) * smoothstep(0.55, 1.25, p95Exp)
             shKappa = smoothstep(4.6, 6.6, drEff) * (1.0 - wNight) * smoothstep(0.75, 1.40, p95Exp)
@@ -895,10 +1035,10 @@ enum PhotoEngineV5 {
                 if hiKappa > 1e-5 || abs(shKappa) > 1e-5 {
                     let base4a = meanA[i] * logY[i] + meanB[i]
                     let rel = base4a - medBase
-                    let eHi = max(rel - 2.35, 0.0)
-                    let dHi = hiKappa * (eHi - log1p(0.75 * eHi) / 0.75)
-                    let eSh = max(-1.90 - rel, 0.0)
-                    let dSh = 0.14 * shKappa * (log1p(0.65 * eSh) / 0.65)
+                    let eHi = max(rel - 1.45, 0.0)
+                    let dHi = hiKappa * (eHi - log1p(0.80 * eHi) / 0.80)
+                    let eSh = max(-1.75 - rel, 0.0)
+                    let dSh = 0.16 * shKappa * (log1p(0.65 * eSh) / 0.65)
                     gain4a = exp2(-dHi + dSh)
                 }
                 let ys = log2(max(y0 * gain4a, 0.0) + 0.005)
@@ -921,6 +1061,13 @@ enum PhotoEngineV5 {
             specB = boxBlur2D(sbArr, width: w, height: h, radius: rSpec)
         }
 
+        // Node F: Bounded scene-aware secondary grading scalars (V5.2 Creative)
+        let greenCastFix: Float = finalPipeline ? (smoothstep(-16.0, -45.0, meta.neutralTint) * 0.0085) : 0.0
+        let tungstenW: Float = smoothstep(4800.0, 3200.0, meta.neutralTemperature)
+        let c800tTungstenW: Float = finalPipeline ? max(0.35, min(1.0, 0.35 + 0.65 * max(wNight, tungstenW * 0.85))) : 0.35
+        let shadowChromaGuard: Float = finalPipeline ? max(0.0, min(0.90, noiseRisk * 0.85 + wNight * 0.25)) : 0.0
+        let detailNoiseScale: Float = finalPipeline ? (1.0 - 0.82 * noiseRisk) : 1.0
+
         let ana = SceneAnalysis(
             autoEV: autoEV, dr99To50: dr99, dr95To50: dr95, drEff: drEff, nightWeight: wNight,
             p10: p10, p18: p18, p50: p50, p68: p68, p90: p90, p95: p95, p98: p98, p99: p99,
@@ -938,7 +1085,14 @@ enum PhotoEngineV5 {
             activeDecoderVersion: meta.activeDecoderVersion,
             supportedDecoderVersions: meta.supportedDecoderVersions,
             halationPeak: 0.0,
-            isFinalPipeline: finalPipeline
+            isFinalPipeline: finalPipeline,
+            noiseRisk: noiseRisk,
+            greenCastFix: greenCastFix,
+            c800tTungstenW: c800tTungstenW,
+            shadowChromaGuard: shadowChromaGuard,
+            detailNoiseScale: detailNoiseScale,
+            neutralTemperature: meta.neutralTemperature,
+            neutralTint: meta.neutralTint
         )
         return GlobalPreparedScene(analysis: ana, proxyWidth: w, proxyHeight: h,
                                    meanA: meanA, meanB: meanB, specA: specA, specB: specB,
@@ -956,12 +1110,12 @@ enum PhotoEngineV5 {
         let w = prepared.proxyWidth, h = prepared.proxyHeight, n = w * h
         let ana = prepared.analysis
         let isFinal = ana.isFinalPipeline
-        let kappaHi = max(0.0, min(isFinal ? 0.85 : 1.35, ana.hiCompressKappa - 0.45 * userHighlights))
+        let kappaHi = max(0.0, min(isFinal ? 0.90 : 1.35, ana.hiCompressKappa - 0.45 * userHighlights))
         let kappaSh = max(-0.35, min(isFinal ? 0.85 : 1.20, ana.shLiftKappa + 0.55 * userShadows))
-        let betaHi: Float = isFinal ? 0.75 : 0.85
-        let hiKnee: Float = isFinal ? 2.35 : 1.25
-        let shKnee: Float = isFinal ? -1.90 : -1.60
-        let shScale: Float = isFinal ? 0.14 : 0.16
+        let betaHi: Float = isFinal ? 0.80 : 0.85
+        let hiKnee: Float = isFinal ? 1.45 : 1.25
+        let shKnee: Float = isFinal ? -1.75 : -1.60
+        let shScale: Float = isFinal ? 0.16 : 0.16
         let shBeta: Float = isFinal ? 0.65 : 0.70
 
         var Ys4 = [Float](repeating: 0, count: n)
@@ -988,7 +1142,7 @@ enum PhotoEngineV5 {
             Bs4[i] = max(b * gain, 0.0)
         }
 
-        let tauY = isFinal ? (3.20 - 1.90 * ana.nightWeight) : (2.80 - 1.75 * ana.nightWeight)
+        let tauY = isFinal ? (2.80 - 1.70 * ana.nightWeight) : (2.80 - 1.75 * ana.nightWeight)
         let rBg = max(8, Int((Double(min(h, w)) * 0.060).rounded()))
         let yBg1 = boxBlur2D(Ys4, width: w, height: h, radius: rBg)
         let yBg = boxBlur2D(yBg1, width: w, height: h, radius: max(4, rBg / 2))
@@ -1002,10 +1156,10 @@ enum PhotoEngineV5 {
                 let promStops = log2(max(y, 1e-4) / max(yBg[i], 0.05))
                 if isFinal {
                     // Strict warm/red emitter & compactness gate: excludes white walls, TVs, faces & daytime windows!
-                    let gProm = smoothstep(0.90, 2.10, promStops)
+                    let gProm = smoothstep(0.85, 2.00, promStops)
                     let warmRatio = Rs4[i] / max(Bs4[i], 0.05)
-                    let gWarm = smoothstep(1.10, 1.75, warmRatio)
-                    let gIntenseNight = smoothstep(0.35, 0.80, ana.nightWeight) * smoothstep(3.8, 7.0, y)
+                    let gWarm = smoothstep(1.08, 1.70, warmRatio)
+                    let gIntenseNight = smoothstep(0.30, 0.75, ana.nightWeight) * smoothstep(3.2, 6.5, y)
                     let gSpectral = max(gWarm, gIntenseNight)
                     // Suppress broad daylight windows where local background is already bright
                     let gNotWindow = 1.0 - 0.90 * smoothstep(0.70, 1.50, yBg[i])
@@ -1027,7 +1181,7 @@ enum PhotoEngineV5 {
         let r2 = max(6, Int((Double(min(h, w)) * 0.030).rounded()))
         let h1 = boxBlur2D(boxBlur2D(emitter, width: w, height: h, radius: r1), width: w, height: h, radius: max(1, r1 / 2))
         let h2 = boxBlur2D(boxBlur2D(emitter, width: w, height: h, radius: r2), width: w, height: h, radius: max(2, r2 / 2))
-        let strength = isFinal ? (0.08 + 0.36 * ana.nightWeight) : (0.12 + 0.40 * ana.nightWeight)
+        let strength = isFinal ? (0.09 + 0.38 * ana.nightWeight) : (0.12 + 0.40 * ana.nightWeight)
         var out = [Float](repeating: 0, count: n)
         var peak: Float = 0
         for i in 0..<n {
@@ -1459,6 +1613,14 @@ enum PhotoEngineV5 {
         float fineAcutance;
         int fineRadius;
         float noiseFloorL;
+        float greenCastFix;
+        float nightShiftA;
+        float nightShiftB;
+        float nightHiA;
+        float nightHiB;
+        float shadowChromaGuard;
+        float shadowFloorHi;
+        float chromaSmoothAmt;
     };
     kernel void v5MicrotextureAndGrainFinish(
         texture2d<float, access::read>  inP3   [[texture(0)]],
@@ -1472,8 +1634,60 @@ enum PhotoEngineV5 {
         float3 dispIn = inP3.read(gid).rgb;
         float3 ok = p3ToOKLab(srgbEOTF(dispIn));
         float L = ok.x;
+        float a = ok.y;
+        float b = ok.z;
         int x = int(gid.x), y = int(gid.y);
         int xm = p.tileW - 1, ym = p.tileH - 1;
+
+        // Node F: Bounded scene-aware secondary grading & noise-gated chroma cleanup in OKLab (V5.3)
+        if (p.isMono == 0) {
+            // F1: Green-cast contamination correction for severely negative DNG tint
+            if (p.greenCastFix > 1e-5f) {
+                float gcW = smoothstep(0.03f, 0.14f, L) * (1.0f - smoothstep(0.55f, 0.85f, L));
+                a += p.greenCastFix * gcW;
+            }
+            // F2: Bounded illuminant/night ambient depth boost (AFTER HOURS petrol-cyan, BLUE HOUR cobalt, legacy 800T)
+            if (abs(p.nightShiftA) + abs(p.nightShiftB) + abs(p.nightHiA) + abs(p.nightHiB) > 1e-6f) {
+                float Ccur = sqrt(a * a + b * b + 1e-10f);
+                float Hcur = fmod(atan2(b, a) * 57.2957795f + 360.0f, 360.0f);
+                float dhSkin = abs(fmod(Hcur - 49.0f + 180.0f, 360.0f) - 180.0f);
+                float skinG = exp(-0.5f * (dhSkin / 16.0f) * (dhSkin / 16.0f))
+                    * smoothstep(0.015f, 0.035f, Ccur)
+                    * (1.0f - smoothstep(0.115f, 0.165f, Ccur))
+                    * smoothstep(0.18f, 0.30f, L);
+                float wSh = (1.0f - smoothstep(0.22f, 0.62f, L)) * smoothstep(0.03f, 0.12f, L) * (1.0f - 0.90f * skinG);
+                float wHi = smoothstep(0.54f, 0.86f, L) * (1.0f - smoothstep(0.93f, 0.99f, L));
+                a += p.nightShiftA * wSh + p.nightHiA * wHi;
+                b += p.nightShiftB * wSh + p.nightHiB * wHi;
+            }
+            // F3: High-ISO chroma-only smoothing in noisy night shadows (preserves OKLab L sharpness 100%!)
+            if (p.chromaSmoothAmt > 1e-4f) {
+                float smW = p.chromaSmoothAmt * (1.0f - smoothstep(0.24f, 0.50f, L));
+                if (smW > 1e-4f) {
+                    float sumA = 0.0f, sumB = 0.0f;
+                    for (int dy = -2; dy <= 2; ++dy) {
+                        int sy = clamp(y + dy, 0, ym);
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            int sx = clamp(x + dx, 0, xm);
+                            float3 nOk = p3ToOKLab(srgbEOTF(inP3.read(uint2(sx, sy)).rgb));
+                            sumA += nOk.y;
+                            sumB += nOk.z;
+                        }
+                    }
+                    float avgA = sumA * 0.04f;
+                    float avgB = sumB * 0.04f;
+                    a += smW * (avgA - a);
+                    b += smW * (avgB - b);
+                }
+            }
+            // F4: High-ISO near-black shadow floor chroma guard (preserves twilight blue skies & water!)
+            if (p.shadowChromaGuard > 1e-4f) {
+                float shNoiseZone = 1.0f - smoothstep(0.025f, max(0.08f, p.shadowFloorHi), L);
+                float chromaKeep = 1.0f - 0.60f * p.shadowChromaGuard * shNoiseZone;
+                a *= chromaKeep;
+                b *= chromaKeep;
+            }
+        }
 
         if (p.microAmount > 1e-5f || p.fineAcutance > 1e-5f) {
             int d = p.gradStride;
@@ -1491,12 +1705,7 @@ enum PhotoEngineV5 {
                 deltaTotal += p.microAmount * detail * edgeDamp * Lenv;
             }
 
-            // V5 Final conservative edge-aware OKLab L acutance:
-            //   - Luminance/lightness only (zero RGB channel independent sharpening)
-            //   - Resolution-normalized radius (fineRadius 1..2)
-            //   - ISO-scaled flat-region noise suppression
-            //   - High-contrast halo suppression (prevents text & slanted-edge overshoot)
-            //   - Skin-pore protection in OKLab hue/chroma space
+            // V5.2 conservative edge-aware OKLab L acutance (noise-gated, halo-suppressed, skin-protected)
             if (p.fineAcutance > 1e-5f) {
                 int rf = clamp(p.fineRadius, 1, 2);
                 float sumL = 0.0f, sumL2 = 0.0f, wSum = 0.0f;
@@ -1515,21 +1724,21 @@ enum PhotoEngineV5 {
                 float varF = max(sumL2 / max(wSum, 1e-5f) - meanF * meanF, 0.0f);
                 float stdF = sqrt(varF);
                 float flatGate = smoothstep(p.noiseFloorL, 2.5f * p.noiseFloorL, stdF);
-                float haloSuppress = 1.0f / (1.0f + pow(gEdge / 0.032f, 2.5f));
+                float haloSuppress = 1.0f / (1.0f + pow(gEdge / 0.035f, 2.5f));
 
                 float skinSuppress = 1.0f;
                 if (p.isMono == 0) {
-                    float C = sqrt(ok.y * ok.y + ok.z * ok.z + 1e-10f);
-                    float Hdeg = fmod(atan2(ok.z, ok.y) * 57.2957795f + 360.0f, 360.0f);
-                    float dh = abs(fmod(Hdeg - 46.0f + 180.0f, 360.0f) - 180.0f);
-                    float skinW = exp(-0.5f * (dh / 19.0f) * (dh / 19.0f))
-                        * clamp((C - 0.012f) / 0.025f, 0.0f, 1.0f)
-                        * clamp((0.185f - C) / 0.060f, 0.0f, 1.0f)
+                    float C = sqrt(a * a + b * b + 1e-10f);
+                    float Hdeg = fmod(atan2(b, a) * 57.2957795f + 360.0f, 360.0f);
+                    float dh = abs(fmod(Hdeg - 49.0f + 180.0f, 360.0f) - 180.0f);
+                    float skinW = exp(-0.5f * (dh / 17.0f) * (dh / 17.0f))
+                        * clamp((C - 0.015f) / 0.020f, 0.0f, 1.0f)
+                        * clamp((0.170f - C) / 0.050f, 0.0f, 1.0f)
                         * clamp((L - 0.16f) / 0.12f, 0.0f, 1.0f);
                     skinSuppress = 1.0f - 0.65f * skinW;
                 }
 
-                float fineDetail = 0.018f * tanh((L - meanF) / 0.018f);
+                float fineDetail = 0.020f * tanh((L - meanF) / 0.020f);
                 deltaTotal += p.fineAcutance * fineDetail * flatGate * haloSuppress * skinSuppress * Lenv;
             }
             L = clamp(L + deltaTotal, 0.0f, 1.0f);
@@ -1548,8 +1757,7 @@ enum PhotoEngineV5 {
             float o = srgbOETF1(L * L * L);
             p3Out = float3(o);
         } else {
-            ok.x = L;
-            p3Out = srgbOETF(softGamutContainP3(okLabToP3(ok)));
+            p3Out = srgbOETF(softGamutContainP3(okLabToP3(float3(L, a, b))));
         }
         outP3.write(float4(p3Out, 1.0f), gid);
     }
@@ -1885,13 +2093,14 @@ enum PhotoEngineV5 {
         MetalRuntime.externalLUTSearchDir = url
     }
 
-    /// Pre-compile Metal shaders and load default HNCS 65^3 + 33^3 LUTs on background launch.
+    /// Pre-compile Metal shaders and load default 65^3 + 33^3 LUTs on background launch.
     static func warm() {
         DispatchQueue.global(qos: .utility).async {
             guard let rt = runtime else { return }
-            _ = rt.stillLUT(for: .hncs)
-            _ = rt.viewfinderLUT(for: .hncs)
-            log.info("PhotoEngineV5 warmed (HNCS 65^3 + 33^3 ready)")
+            let def = LookID.defaultLook
+            _ = rt.stillLUT(for: def)
+            _ = rt.viewfinderLUT(for: def)
+            log.info("PhotoEngineV5 warmed (\(def.name, privacy: .public) 65^3 + 33^3 ready)")
         }
     }
 
@@ -1939,6 +2148,9 @@ enum PhotoEngineV5 {
         var gradStride: Int32; var isMono: Int32
         var microAmount: Float; var grainAmount: Float
         var fineAcutance: Float; var fineRadius: Int32; var noiseFloorL: Float
+        var greenCastFix: Float
+        var nightShiftA: Float; var nightShiftB: Float; var nightHiA: Float; var nightHiB: Float
+        var shadowChromaGuard: Float; var shadowFloorHi: Float; var chromaSmoothAmt: Float
     }
 
     private static func dispatch(_ enc: MTLComputeCommandEncoder, _ pipe: MTLComputePipelineState, _ w: Int, _ h: Int) {
@@ -1982,14 +2194,24 @@ enum PhotoEngineV5 {
         let rlClamp: Float = (detailMode == .calibratedRL) ? 0.20 : (analysis.isProRAW ? 0.28 : 0.32)
 
         let (rMicro, dMicro) = microRadiusAndStride(fullWidth: fullW, fullHeight: fullH)
-        let kappaHi = max(0.0, min(isFinal ? 0.85 : 1.35, analysis.hiCompressKappa - 0.45 * userHighlights))
+        let kappaHi = max(0.0, min(isFinal ? 0.90 : 1.35, analysis.hiCompressKappa - 0.45 * userHighlights))
         let kappaSh = max(-0.35, min(isFinal ? 0.85 : 1.20, analysis.shLiftKappa + 0.55 * userShadows))
         var dims = SIMD2<Int32>(Int32(tileW), Int32(tileH))
 
         guard let enc = cb.makeComputeCommandEncoder() else { return }
 
+        // V5.3 Open-midtone night development boost for weakly lit twilight/night scenes
+        // (protects bright neon/lamps via p99Exp gate; 0.0 for historical V5/V5.2 looks)
+        var nightBoostEV: Float = 0.0
+        if isFinal && look.isReferenceSuite && analysis.nightWeight > 0.15 {
+            let p99Exp = analysis.p99 * exp2(analysis.autoEV)
+            let lowPeakGate = smoothstep(0.65, 0.18, p99Exp)
+            let lookNightGain: Float = (look == .blueHour) ? 0.55 : (look == .afterHours ? 0.45 : 0.30)
+            nightBoostEV = lookNightGain * analysis.nightWeight * lowPeakGate
+        }
+
         // 1. Expose & extract positive Rec.2020 Y
-        var ep = ExposeParamsCPU(gain: exp2(analysis.autoEV + userEV), warmth: warmth, tileW: Int32(tileW), tileH: Int32(tileH))
+        var ep = ExposeParamsCPU(gain: exp2(analysis.autoEV + nightBoostEV + userEV), warmth: warmth, tileW: Int32(tileW), tileH: Int32(tileH))
         enc.setTexture(pool.inRGBA, index: 0)
         enc.setTexture(pool.workRGBA, index: 1)
         enc.setTexture(pool.origY, index: 2)
@@ -2044,11 +2266,11 @@ enum PhotoEngineV5 {
             tileX0: Int32(tileX0), tileY0: Int32(tileY0),
             rlEnabled: runRL ? 1 : 0,
             rlTau: rlTau, rlClampFrac: rlClamp,
-            kappaHi: kappaHi, kappaSh: kappaSh, medBaseLog2: analysis.medBaseLog2,
-            betaHi: isFinal ? 0.75 : 0.85,
-            hiKnee: isFinal ? 2.35 : 1.25,
-            shKnee: isFinal ? -1.90 : -1.60,
-            shScale: isFinal ? 0.14 : 0.16,
+            kappaHi: kappaHi, kappaSh: kappaSh, medBaseLog2: analysis.medBaseLog2 + nightBoostEV,
+            betaHi: isFinal ? 0.80 : 0.85,
+            hiKnee: isFinal ? 1.45 : 1.25,
+            shKnee: isFinal ? -1.75 : -1.60,
+            shScale: isFinal ? 0.16 : 0.16,
             shBeta: isFinal ? 0.65 : 0.70,
             specLiftEV: specLift,
             hasHalation: halTex != nil ? 1 : 0,
@@ -2066,10 +2288,11 @@ enum PhotoEngineV5 {
         enc.setBytes(&s45, length: MemoryLayout<Stage45ParamsCPU>.stride, index: 0)
         dispatch(enc, rt.pStage45, tileW, tileH)
 
-        // 4. Stage 6: Conservative Edge-Aware Multiscale OKLab L Acutance + Global-Coord Organic Grain -> writes pool.workRGBA
-        let microAmt: Float = (enableMicro && detailMode != .none) ? look.microAmount : 0.0
-        let fineAmt: Float = (enableMicro && isFinal && detailMode == .conservativeAcutance) ? look.fineAcutanceAmount : 0.0
-        let grainAmt: Float = enableGrain ? look.grainAmount : 0.0
+        // 4. Node F (Scene-Aware Secondary Grading) + Stage 6 (Noise-Gated Multiscale OKLab L Acutance + Grain) -> writes pool.workRGBA
+        let detailScale: Float = isFinal ? analysis.detailNoiseScale : 1.0
+        let microAmt: Float = (enableMicro && detailMode != .none) ? (look.microAmount * (isFinal ? (0.45 + 0.55 * detailScale) : 1.0)) : 0.0
+        let fineAmt: Float = (enableMicro && isFinal && detailMode == .conservativeAcutance) ? (look.fineAcutanceAmount * detailScale) : 0.0
+        let grainAmt: Float = enableGrain ? (look.grainAmount * detailScale) : 0.0
 
         if microAmt > 1e-5 || fineAmt > 1e-5 {
             enc.setTexture(pool.inRGBA, index: 0)
@@ -2104,12 +2327,40 @@ enum PhotoEngineV5 {
 
         let fineRad = Int32(max(1, min(2, Int((Double(min(fullW, fullH)) / 1800.0).rounded()))))
         let noiseFloorL = Float(0.0045 * sqrt(Double(max(analysis.iso, 100.0)) / 100.0))
+        var nShA: Float = 0.0, nShB: Float = 0.0, nHiA: Float = 0.0, nHiB: Float = 0.0
+        if isFinal {
+            if look == .afterHours || look == .blueHour {
+                let nightAmp = max(0.0, min(1.0, analysis.nightWeight * 0.85 + smoothstep(4600.0, 3200.0, analysis.neutralTemperature) * 0.50))
+                if nightAmp > 0.05 {
+                    if look == .afterHours {
+                        nShA = -0.0085 * nightAmp; nShB = -0.0110 * nightAmp
+                        nHiA = +0.0045 * nightAmp; nHiB = +0.0105 * nightAmp
+                    } else {
+                        nShA = -0.0010 * nightAmp; nShB = -0.0160 * nightAmp
+                        nHiA = +0.0030 * nightAmp; nHiB = +0.0105 * nightAmp
+                    }
+                }
+            } else if look == .c800t {
+                let c800tExtra = max(0.0, (analysis.c800tTungstenW - 0.42) / 0.58)
+                nShA = -0.0065 * c800tExtra; nShB = -0.0155 * c800tExtra
+                nHiA = +0.0050 * c800tExtra; nHiB = +0.0110 * c800tExtra
+            }
+        }
+        let chromaSmoothAmt: Float = (isFinal && look.isReferenceSuite && !look.isMono && analysis.noiseRisk > 0.45)
+            ? (0.62 * smoothstep(0.45, 0.92, analysis.noiseRisk)) : 0.0
+        let shadowFloorHi: Float = look.isReferenceSuite
+            ? (0.12 + 0.04 * smoothstep(0.45, 0.90, analysis.noiseRisk)) : 0.16
         var fp = FinishParamsCPU(
             tileW: Int32(tileW), tileH: Int32(tileH),
             tileX0: Int32(tileX0), tileY0: Int32(tileY0),
             gradStride: Int32(dMicro), isMono: look.isMono ? 1 : 0,
             microAmount: microAmt, grainAmount: grainAmt,
-            fineAcutance: fineAmt, fineRadius: fineRad, noiseFloorL: noiseFloorL
+            fineAcutance: fineAmt, fineRadius: fineRad, noiseFloorL: noiseFloorL,
+            greenCastFix: isFinal ? analysis.greenCastFix : 0.0,
+            nightShiftA: nShA, nightShiftB: nShB, nightHiA: nHiA, nightHiB: nHiB,
+            shadowChromaGuard: isFinal ? analysis.shadowChromaGuard : 0.0,
+            shadowFloorHi: shadowFloorHi,
+            chromaSmoothAmt: chromaSmoothAmt
         )
         enc.setTexture(pool.inRGBA, index: 0)
         enc.setTexture(pool.origY, index: 1)
@@ -2291,7 +2542,8 @@ enum PhotoEngineV5 {
         let meta = DecoderMetadata(
             isProRAW: isProRAW, iso: iso, nativeWidth: fullW, nativeHeight: fullH,
             savedBaselineExposure: 0, exifExposureBias: 0, appliedCaptureBias: 0,
-            activeDecoderVersion: "synthetic_f32", supportedDecoderVersions: ["synthetic_f32"]
+            activeDecoderVersion: "synthetic_f32", supportedDecoderVersions: ["synthetic_f32"],
+            neutralTemperature: 5500.0, neutralTint: 0.0
         )
         let prepared: GlobalPreparedScene
         if longSide > 512 {
@@ -2547,7 +2799,14 @@ enum PhotoEngineV5 {
             activeDecoderVersion: a0.activeDecoderVersion,
             supportedDecoderVersions: a0.supportedDecoderVersions,
             halationPeak: halPeak,
-            isFinalPipeline: a0.isFinalPipeline
+            isFinalPipeline: a0.isFinalPipeline,
+            noiseRisk: a0.noiseRisk,
+            greenCastFix: a0.greenCastFix,
+            c800tTungstenW: a0.c800tTungstenW,
+            shadowChromaGuard: a0.shadowChromaGuard,
+            detailNoiseScale: a0.detailNoiseScale,
+            neutralTemperature: a0.neutralTemperature,
+            neutralTint: a0.neutralTint
         )
         let tel = RenderTelemetry(
             lookID: look, lutFile: look.stillLUTFileName, lutSHA256: lutEntry.sha256,

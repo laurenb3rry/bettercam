@@ -1,12 +1,49 @@
+# Local research, benchmarks, and check scripts
 research/
 checks/
+
+# Large binary LUTs (unused by v18; kept local)
+BetterCam/LUTs/
+*.rgba16f
+*.cube
+
+# Sample photos, RAW captures, depth sidecars, and exports
+*.dng
+*.DNG
+*.heic
+*.HEIC
+*.heif
+*.HEIF
+*.mov
+*.MOV
+*.mp4
+*.MP4
+*.depth
+
+# Xcode / Swift / Core ML build outputs & user state
 .DS_Store
+._*
 xcuserdata/
 DerivedData/
 build/
+.build/
 *.xcuserstate
+*.xcarchive
+*.ipa
+*.dSYM/
+*.dSYM.zip
+*.mlmodelc/
 
+# Python / local tooling / agent caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
 .claude/
 .tokensave/
 .serena/
 .headroom*
+.gemini/
+.agents/
+.cursor/
+.vscode/

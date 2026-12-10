@@ -21,6 +21,7 @@ enum FinalCaptureQualityGate {
     enum OutputSource: String, Codable {
         case bettercamRaw = "bettercamRaw"
         case appleProcessedFallback = "appleProcessedFallback"
+        case processedCapture = "processedCapture"
     }
 
     enum CaptureQualityStatus: String, Codable {
@@ -115,7 +116,8 @@ enum FinalCaptureQualityGate {
     static func evaluate(
         rawImage: CGImage?,
         companionImage: CGImage?,
-        context: CaptureContext = .neutral
+        context: CaptureContext = .neutral,
+        preserveRenderedRaw: Bool = false
     ) -> GateDecision {
         guard let rawImg = rawImage else {
             if let compImg = companionImage {
@@ -199,13 +201,17 @@ enum FinalCaptureQualityGate {
         }
 
         // Trigger B: Substantially less real (noise-compensated) high-frequency structure + softer edges
-        // Guard: reject companion if companion's "sharpness" is merely severe halo ringing (overshootScore >= 0.16)
+        // Guard 1: reject companion if companion's "sharpness" is merely severe halo ringing (overshootScore >= 0.16)
+        // Guard 2 (12.7morn field audit fix): require objective optical softness in the RAW render itself
+        // (blurScore > 1.42 or edgeAcutance < 0.040) so razor-sharp natural-acutance ProRAW captures never
+        // falsely fall back to Apple's heavily oversharpened Smart-HDR HEIC companion!
         let companionClean = cm.overshootScore < 0.16 && cm.highlightClipPct < 0.18
-        let severeStructureGap = (hfRatio >= 1.75 && acutRatio >= 1.30 && blurRatio >= 1.18)
+        let rawActuallySoft = rm.blurScore > 1.42 || rm.edgeAcutance < 0.040
+        let severeStructureGap = (rawActuallySoft && hfRatio >= 2.25 && acutRatio >= 1.38 && blurRatio >= 1.24)
         let riskCorroboratedGap = ((captureRisk || context.constituentMismatch || context.effectiveCropRatio > 1.6)
-            && hfRatio >= 1.45 && acutRatio >= 1.20 && blurRatio >= 1.12)
+            && rawActuallySoft && hfRatio >= 1.65 && acutRatio >= 1.24 && blurRatio >= 1.15)
         if companionClean && (severeStructureGap || riskCorroboratedGap) {
-            reasons.append(String(format: "raw_structure_degraded(hf=%.2fx,acut=%.2fx,blur=%.2fx)", hfRatio, acutRatio, blurRatio))
+            reasons.append(String(format: "raw_structure_degraded(hf=%.2fx,acut=%.2fx,blur=%.2fx,rawBlur=%.2f)", hfRatio, acutRatio, blurRatio, rm.blurScore))
         }
 
         // Trigger C: Severe RAW clipping / exposure collapse where companion preserved highlights cleanly
@@ -215,8 +221,8 @@ enum FinalCaptureQualityGate {
 
         if !reasons.isEmpty {
             return GateDecision(
-                outputSource: .appleProcessedFallback,
-                captureQuality: .fallback,
+                outputSource: preserveRenderedRaw ? .bettercamRaw : .appleProcessedFallback,
+                captureQuality: preserveRenderedRaw ? .failed : .fallback,
                 fallbackReason: reasons.joined(separator: "; "),
                 rawMetrics: rm,
                 companionMetrics: cm,
