@@ -315,6 +315,22 @@ public struct V18ProxyMasks: Sendable {
         depthWidth > 0 && depthHeight > 0 && depthDisparity.count == depthWidth * depthHeight
     }
 
+    private static let depthReadbackQueueLock = NSLock()
+    private static var cachedDepthReadbackDeviceID: UInt64 = 0
+    private static var cachedDepthReadbackQueue: MTLCommandQueue?
+
+    private static func sharedDepthReadbackQueue(for device: MTLDevice) -> MTLCommandQueue? {
+        depthReadbackQueueLock.withLock {
+            if let q = cachedDepthReadbackQueue, cachedDepthReadbackDeviceID == device.registryID {
+                return q
+            }
+            guard let q = device.makeCommandQueue() else { return nil }
+            cachedDepthReadbackDeviceID = device.registryID
+            cachedDepthReadbackQueue = q
+            return q
+        }
+    }
+
     /// Reads a normalized `.r16Float` (or `.r32Float`) depth `MTLTexture` (`0.0 = near`, `1.0 = far`
     /// from `DepthTextureConverter` or `DepthEngine.DepthMap.makeNormalizedMTLTexture`), resizes
     /// bilinearly to `targetWidth x targetHeight`, converts to disparity `1.0 - val`, and applies
@@ -339,7 +355,7 @@ public struct V18ProxyMasks: Sendable {
             desc.usage = [.shaderRead]
             desc.storageMode = .shared
             guard let staging = texture.device.makeTexture(descriptor: desc),
-                  let queue = texture.device.makeCommandQueue(),
+                  let queue = sharedDepthReadbackQueue(for: texture.device),
                   let cb = queue.makeCommandBuffer(),
                   let blit = cb.makeBlitCommandEncoder() else {
                 return nil
@@ -575,21 +591,26 @@ public final class SkySegmentationEngine: @unchecked Sendable {
     private static let log = Logger(subsystem: "bettercam", category: "skyseg")
     #endif
 
+    private let stateLock = NSLock()
     private let loadLock = NSLock()
     private let inferLock = NSLock()
     private let explicitModelURL: URL?
 
     #if canImport(CoreML)
     private var cachedModel: MLModel?
+    /// Reusable `[1, 3, 256, 256]` float32 input buffer (768 KB) protected by `inferLock`
+    /// to eliminate per-inference heap allocation & zeroing churn.
+    private var reusableInputArray: MLMultiArray?
     #endif
     private var loadAttempted: Bool = false
+    private var hasTriggeredPostFirstFrameWarmup: Bool = false
 
     public init(explicitModelURL: URL? = nil) {
         self.explicitModelURL = explicitModelURL
     }
 
     public var isModelLoaded: Bool {
-        loadLock.withLock {
+        stateLock.withLock {
             #if canImport(CoreML)
             return cachedModel != nil
             #else
@@ -605,7 +626,23 @@ public final class SkySegmentationEngine: @unchecked Sendable {
 
     public func warm() {
         #if canImport(CoreML)
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        DispatchQueue.global(qos: .background).async { [weak self] in
+            _ = self?.loadModelIfNeeded()
+        }
+        #endif
+    }
+
+    /// One-shot post-first-viewfinder-frame warmup trigger so `BetterCamSkySeg` never
+    /// competes with app launch or frame-0 Metal rendering.
+    public func markFirstViewfinderFrameRendered() {
+        let shouldTrigger: Bool = stateLock.withLock {
+            if hasTriggeredPostFirstFrameWarmup { return false }
+            hasTriggeredPostFirstFrameWarmup = true
+            return true
+        }
+        guard shouldTrigger else { return }
+        #if canImport(CoreML)
+        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 0.3) { [weak self] in
             _ = self?.loadModelIfNeeded()
         }
         #endif
@@ -633,18 +670,29 @@ public final class SkySegmentationEngine: @unchecked Sendable {
 
     #if canImport(CoreML)
     private func loadModelIfNeeded() -> MLModel? {
+        if let existing = stateLock.withLock({ cachedModel }) {
+            return existing
+        }
         loadLock.lock()
         defer { loadLock.unlock() }
-        if let model = cachedModel { return model }
-        if loadAttempted { return nil }
-        loadAttempted = true
+        let alreadyAttempted: Bool = stateLock.withLock {
+            if cachedModel != nil { return true }
+            if loadAttempted { return true }
+            loadAttempted = true
+            return false
+        }
+        if let existing = stateLock.withLock({ cachedModel }) {
+            return existing
+        }
+        if alreadyAttempted { return nil }
 
         guard let sourceURL = resolveModelURL() else {
             return nil
         }
 
+        // Use `.cpuAndGPU` (matching DepthEngine) to avoid 30-90s cold ANE MIL compilation stalls on launch.
         let config = MLModelConfiguration()
-        config.computeUnits = .all
+        config.computeUnits = .cpuAndGPU
 
         do {
             let compiledURL: URL
@@ -654,9 +702,11 @@ public final class SkySegmentationEngine: @unchecked Sendable {
                 compiledURL = sourceURL
             }
             let model = try MLModel(contentsOf: compiledURL, configuration: config)
-            cachedModel = model
+            stateLock.withLock {
+                cachedModel = model
+            }
             #if canImport(os)
-            Self.log.info("Loaded BetterCamSkySeg from \(sourceURL.lastPathComponent, privacy: .public)")
+            Self.log.info("Loaded BetterCamSkySeg from \(sourceURL.lastPathComponent, privacy: .public) (.cpuAndGPU)")
             #endif
             return model
         } catch {
@@ -667,6 +717,26 @@ public final class SkySegmentationEngine: @unchecked Sendable {
         }
     }
     #endif
+
+    /// Non-blocking viewfinder sky mask prediction: returns `nil` immediately in 0 ms if
+    /// `BetterCamSkySeg` has not finished warming yet, avoiding any CoreML load stall on frames 0..N.
+    public func predictSkyMaskIfReady(
+        fromLinearSRGBRGBA32F pixels: [Float],
+        width: Int,
+        height: Int
+    ) -> (mask: [Float], width: Int, height: Int)? {
+        guard width > 0, height > 0, pixels.count >= width * height * 4 else {
+            return nil
+        }
+        #if canImport(CoreML)
+        guard let model = stateLock.withLock({ cachedModel }) else {
+            return nil
+        }
+        return runInference(model: model, fromLinearSRGBRGBA32F: pixels, width: width, height: height)
+        #else
+        return nil
+        #endif
+    }
 
     /// Predicts a `64x64` `[0, 1]` sky probability map from a linear-sRGB RGBA32F proxy.
     /// Returns a graceful `64x64` zero mask if the model is unavailable or inference fails.
@@ -687,68 +757,91 @@ public final class SkySegmentationEngine: @unchecked Sendable {
         guard let model = loadModelIfNeeded() else {
             return zeroFallback
         }
+        return runInference(model: model, fromLinearSRGBRGBA32F: pixels, width: width, height: height)
+        #else
+        return zeroFallback
+        #endif
+    }
+
+    #if canImport(CoreML)
+    private func runInference(
+        model: MLModel,
+        fromLinearSRGBRGBA32F pixels: [Float],
+        width: Int,
+        height: Int
+    ) -> (mask: [Float], width: Int, height: Int) {
+        let outW = Self.outputSize
+        let outH = Self.outputSize
+        let zeroFallback = ([Float](repeating: 0.0, count: outW * outH), outW, outH)
 
         let inW = Self.inputSize
         let inH = Self.inputSize
         let planeSize = inW * inH
-        guard let inputArray = try? MLMultiArray(
-            shape: [1, 3, NSNumber(value: inH), NSNumber(value: inW)],
-            dataType: .float32
-        ) else {
-            return zeroFallback
-        }
-
-        let dstPtr = inputArray.dataPointer.assumingMemoryBound(to: Float.self)
-        let invOutW = inW > 1 ? Float(width - 1) / Float(inW - 1) : 0.0
-        let invOutH = inH > 1 ? Float(height - 1) / Float(inH - 1) : 0.0
-
-        pixels.withUnsafeBufferPointer { srcBuf in
-            guard let src = srcBuf.baseAddress else { return }
-            for y in 0..<inH {
-                let fy = Float(y) * invOutH
-                let y0 = Int(fy)
-                let y1 = min(height - 1, y0 + 1)
-                let ty = fy - Float(y0)
-                let row0 = y0 * width * 4
-                let row1 = y1 * width * 4
-                let dstRow = y * inW
-
-                for x in 0..<inW {
-                    let fx = Float(x) * invOutW
-                    let x0 = Int(fx)
-                    let x1 = min(width - 1, x0 + 1)
-                    let tx = fx - Float(x0)
-
-                    let i00 = row0 + x0 * 4
-                    let i10 = row0 + x1 * 4
-                    let i01 = row1 + x0 * 4
-                    let i11 = row1 + x1 * 4
-
-                    let w00 = (1.0 - tx) * (1.0 - ty)
-                    let w10 = tx * (1.0 - ty)
-                    let w01 = (1.0 - tx) * ty
-                    let w11 = tx * ty
-
-                    let linR = src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11
-                    let linG = src[i00 + 1] * w00 + src[i10 + 1] * w10 + src[i01 + 1] * w01 + src[i11 + 1] * w11
-                    let linB = src[i00 + 2] * w00 + src[i10 + 2] * w10 + src[i01 + 2] * w01 + src[i11 + 2] * w11
-
-                    let c = V18Math.containNonNegativeLinearSRGB(SIMD3<Float>(linR, linG, linB))
-                    let idx = dstRow + x
-                    dstPtr[idx]                 = V18Math.clamp(V18Math.linearToSRGBScalar(c.x), 0.0, 1.0)
-                    dstPtr[planeSize + idx]     = V18Math.clamp(V18Math.linearToSRGBScalar(c.y), 0.0, 1.0)
-                    dstPtr[planeSize * 2 + idx] = V18Math.clamp(V18Math.linearToSRGBScalar(c.z), 0.0, 1.0)
-                }
-            }
-        }
 
         let output: MLFeatureProvider
         do {
+            inferLock.lock()
+            defer { inferLock.unlock() }
+
+            let inputArray: MLMultiArray
+            if let existing = reusableInputArray {
+                inputArray = existing
+            } else {
+                let created = try MLMultiArray(
+                    shape: [1, 3, NSNumber(value: inH), NSNumber(value: inW)],
+                    dataType: .float32
+                )
+                reusableInputArray = created
+                inputArray = created
+            }
+
+            let dstPtr = inputArray.dataPointer.assumingMemoryBound(to: Float.self)
+            let invOutW = inW > 1 ? Float(width - 1) / Float(inW - 1) : 0.0
+            let invOutH = inH > 1 ? Float(height - 1) / Float(inH - 1) : 0.0
+
+            pixels.withUnsafeBufferPointer { srcBuf in
+                guard let src = srcBuf.baseAddress else { return }
+                for y in 0..<inH {
+                    let fy = Float(y) * invOutH
+                    let y0 = Int(fy)
+                    let y1 = min(height - 1, y0 + 1)
+                    let ty = fy - Float(y0)
+                    let row0 = y0 * width * 4
+                    let row1 = y1 * width * 4
+                    let dstRow = y * inW
+
+                    for x in 0..<inW {
+                        let fx = Float(x) * invOutW
+                        let x0 = Int(fx)
+                        let x1 = min(width - 1, x0 + 1)
+                        let tx = fx - Float(x0)
+
+                        let i00 = row0 + x0 * 4
+                        let i10 = row0 + x1 * 4
+                        let i01 = row1 + x0 * 4
+                        let i11 = row1 + x1 * 4
+
+                        let w00 = (1.0 - tx) * (1.0 - ty)
+                        let w10 = tx * (1.0 - ty)
+                        let w01 = (1.0 - tx) * ty
+                        let w11 = tx * ty
+
+                        let linR = src[i00] * w00 + src[i10] * w10 + src[i01] * w01 + src[i11] * w11
+                        let linG = src[i00 + 1] * w00 + src[i10 + 1] * w10 + src[i01 + 1] * w01 + src[i11 + 1] * w11
+                        let linB = src[i00 + 2] * w00 + src[i10 + 2] * w10 + src[i01 + 2] * w01 + src[i11 + 2] * w11
+
+                        let c = V18Math.containNonNegativeLinearSRGB(SIMD3<Float>(linR, linG, linB))
+                        let idx = dstRow + x
+                        dstPtr[idx]                 = V18Math.clamp(V18Math.linearToSRGBScalar(c.x), 0.0, 1.0)
+                        dstPtr[planeSize + idx]     = V18Math.clamp(V18Math.linearToSRGBScalar(c.y), 0.0, 1.0)
+                        dstPtr[planeSize * 2 + idx] = V18Math.clamp(V18Math.linearToSRGBScalar(c.z), 0.0, 1.0)
+                    }
+                }
+            }
+
             let provider = try MLDictionaryFeatureProvider(dictionary: [
                 "srgbProxy": MLFeatureValue(multiArray: inputArray)
             ])
-            inferLock.lock()
-            defer { inferLock.unlock() }
             output = try model.prediction(from: provider)
         } catch {
             #if canImport(os)
@@ -816,10 +909,8 @@ public final class SkySegmentationEngine: @unchecked Sendable {
             }
         }
         return (resized, outW, outH)
-        #else
-        return zeroFallback
-        #endif
     }
+    #endif
 
     #if canImport(CoreML)
     @inline(__always)
@@ -1695,16 +1786,100 @@ public enum V18SceneAnalyzer {
     }
 }
 
-// MARK: - Live ~12 Hz Viewfinder Grading Planner
+// MARK: - Lens-Switch Exposure & White-Balance Convergence Gate
+
+/// Pure-Swift convergence gate that holds the outgoing clean viewfinder frame across physical
+/// lens switches until the cold-started incoming sensor has delivered at least
+/// `minIncomingFrames` frames and either AE/AWB has converged or incoming median luma is within
+/// `±maxLumaDeviationEV` of the outgoing lens (capped at `maxHoldDurationSeconds`).
+public struct LensSwitchConvergenceGate: Equatable, Sendable {
+    /// Minimum incoming frames from the new device before opening the gate (1 valid incoming frame enters 100ms GPU crossfade immediately).
+    public static let minIncomingFrames: Int = 1
+    /// Hard 180 ms safety ceiling with >= 1 incoming frame so lens switching never stalls.
+    public static let maxHoldDurationSeconds: TimeInterval = 0.180
+    /// Unconditional 220 ms hard safety ceiling so the viewfinder can never remain held indefinitely.
+    public static let unconditionalCapSeconds: TimeInterval = 0.220
+    /// Acceptable median luma deviation (`±1.5 EV`) relative to the outgoing lens's settled luma.
+    public static let maxLumaDeviationEV: Double = 1.5
+
+    public private(set) var isActive: Bool = false
+    public private(set) var startedAt: TimeInterval = 0.0
+    public private(set) var incomingFrameCount: Int = 0
+    public private(set) var outgoingExpectedLuma: Double? = nil
+
+    public init() {}
+
+    public mutating func begin(at now: TimeInterval, outgoingLuma: Double?) {
+        self.isActive = true
+        self.startedAt = now
+        self.incomingFrameCount = 0
+        self.outgoingExpectedLuma = outgoingLuma
+    }
+
+    public mutating func reset() {
+        self.isActive = false
+        self.startedAt = 0.0
+        self.incomingFrameCount = 0
+        self.outgoingExpectedLuma = nil
+    }
+
+    /// Evaluates an incoming frame from the switched device.
+    /// Returns `true` when the gate opens (safe to enter GPU shader crossfade and unfreeze `LiveGradingPlanner`),
+    /// or `false` while continuing to run the 120Hz GPU zoom-bridge on the outgoing clean frame.
+    public mutating func evaluateIncomingFrame(
+        at now: TimeInterval,
+        isAdjustingExposure: Bool,
+        isAdjustingWhiteBalance: Bool,
+        incomingMedianLuma: Double?
+    ) -> Bool {
+        guard isActive else { return true }
+
+        incomingFrameCount += 1
+        let elapsed = max(0.0, now - startedAt)
+
+        // Hard safety ceiling (180 ms with >= 1 incoming frame, or 220 ms unconditional).
+        if (elapsed >= Self.maxHoldDurationSeconds && incomingFrameCount >= 1)
+            || elapsed >= Self.unconditionalCapSeconds {
+            isActive = false
+            return true
+        }
+
+        // Requirement 1: at least `minIncomingFrames` valid incoming frames from the new sensor.
+        guard incomingFrameCount >= Self.minIncomingFrames else {
+            return false
+        }
+
+        // Requirement 2a: hardware AE & AWB both settled.
+        let sensorsSettled = !isAdjustingWhiteBalance && !isAdjustingExposure
+
+        // Requirement 2b: incoming median luma is within ±1.5 EV of the outgoing lens's expected luma.
+        let lumaWithinTolerance: Bool
+        if let incoming = incomingMedianLuma, incoming.isFinite, incoming > 0.005,
+           let expected = outgoingExpectedLuma, expected.isFinite, expected > 0.005 {
+            lumaWithinTolerance = abs(log2(incoming / expected)) <= Self.maxLumaDeviationEV
+        } else {
+            lumaWithinTolerance = false
+        }
+
+        if sensorsSettled || lumaWithinTolerance {
+            isActive = false
+            return true
+        }
+        return false
+    }
+}
+
+// MARK: - Live ~4 Hz Viewfinder Grading Planner
 
 /// Thread-safe async viewfinder planner running sky segmentation, `.fast` person segmentation,
-/// 32-scope extraction, vDSP MLP, smoothstep-gated triggers, and post-print `darkK` at ~12 Hz
-/// (`Task(priority: .utility)`) with `alpha = 0.25` EMA smoothing, scene-cut snap, lens-switch
-/// state hold, and epoch-guarded look-switch staleness rejection.
+/// 32-scope extraction, vDSP MLP, smoothstep-gated triggers, and post-print `darkK` at ~4 Hz
+/// (`Task(priority: .utility)`) with `alpha = 0.38` EMA smoothing (same ~0.6s convergence at 3x lower ANE/CPU load),
+/// immediate look-switch/cold-start solve, scene-cut snap, lens-switch state hold, and epoch-guarded staleness rejection.
 public final class LiveGradingPlanner: @unchecked Sendable {
 
-    public static let defaultTargetHz: Double = 12.0
-    public static let defaultEMAAlpha: Float = 0.25
+    public static let defaultTargetHz: Double = 4.0
+    public static let defaultEMAAlpha: Float = 0.38
+    public static let zoomFreezeCooldownSeconds: CFTimeInterval = 0.250
 
     public let emaAlpha: Float
     public let minUpdateIntervalSeconds: TimeInterval
@@ -1714,12 +1889,17 @@ public final class LiveGradingPlanner: @unchecked Sendable {
     private var currentState: V18GradingState = V18GradingState.neutral(for: .defaultLook)
     private var currentSolvedUserEV: Float = 0.0
     private var currentMasks: V18ProxyMasks = .empty
+    private var maskEpoch: UInt64 = 0
     private var hasSampleForLook: Bool = false
     private var lastSampleLook: DefinitiveLookID? = nil
     private var isBusy: Bool = false
     private var lastDispatchTimestamp: CFTimeInterval = 0.0
     private var epoch: UInt64 = 0
     private var lastGeneration: Int = -1
+    private var isZoomActive: Bool = false
+    private var lastZoomActivityTime: CFTimeInterval = -1e9
+    private var isLensSwitchFrozen: Bool = false
+    private var lensSwitchUnfreezeEpoch: UInt64 = 0
 
     public init(
         targetHz: Double = LiveGradingPlanner.defaultTargetHz,
@@ -1765,8 +1945,59 @@ public final class LiveGradingPlanner: @unchecked Sendable {
         }
     }
 
+    /// Freezes or releases live viewfinder grading updates while the user is actively pinching or scrubbing zoom.
+    public func setZoomActive(_ active: Bool, now: CFTimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock {
+            isZoomActive = active
+            lastZoomActivityTime = now
+        }
+    }
+
+    /// Extends the post-zoom grading freeze cooldown window during continuous focal scrubbing.
+    public func noteZoomScrub(now: CFTimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock {
+            lastZoomActivityTime = now
+        }
+    }
+
+    /// True while a zoom gesture is active or within `zoomFreezeCooldownSeconds` (250 ms) after release.
+    public func isZoomFrozen(now: CFTimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.withLock {
+            isZoomFrozenLocked(now: now)
+        }
+    }
+
+    private func isZoomFrozenLocked(now: CFTimeInterval) -> Bool {
+        isZoomActive || (now - lastZoomActivityTime) < Self.zoomFreezeCooldownSeconds
+    }
+
+    /// Freezes or unfreezes live viewfinder grading ingestion across physical lens switches so cold,
+    /// un-converged startup frames never trigger dark/night adaptive grading tints.
+    public func setLensSwitchFrozen(_ frozen: Bool, now: CFTimeInterval = ProcessInfo.processInfo.systemUptime) {
+        _ = now
+        lock.withLock {
+            if frozen {
+                isLensSwitchFrozen = true
+                epoch &+= 1
+            } else {
+                isLensSwitchFrozen = false
+                lastDispatchTimestamp = 0.0
+                lensSwitchUnfreezeEpoch &+= 1
+            }
+        }
+    }
+
+    /// True while a physical lens switch convergence hold is freezing live grading ingestion.
+    public func isLensSwitchFreezeActive() -> Bool {
+        lock.withLock { isLensSwitchFrozen }
+    }
+
+    internal func currentLensSwitchUnfreezeEpoch() -> UInt64 {
+        lock.withLock { lensSwitchUnfreezeEpoch }
+    }
+
     /// Thread-safe O(1) snapshot for the 60fps Metal viewfinder render pass.
-    public func snapshotState(for look: DefinitiveLookID) -> (state: V18GradingState, solvedUserEV: Float, masks: V18ProxyMasks) {
+    public func snapshotState(for look: DefinitiveLookID) -> (state: V18GradingState, solvedUserEV: Float, masks: V18ProxyMasks, maskEpoch: UInt64) {
         lock.withLock {
             if activeLook != look {
                 activeLook = look
@@ -1781,7 +2012,7 @@ public final class LiveGradingPlanner: @unchecked Sendable {
                 )
                 currentSolvedUserEV = 0.0
             }
-            return (currentState, currentSolvedUserEV, currentMasks)
+            return (currentState, currentSolvedUserEV, currentMasks, maskEpoch)
         }
     }
 
@@ -1809,6 +2040,9 @@ public final class LiveGradingPlanner: @unchecked Sendable {
         let safeUserEV: Float = userEV.isFinite ? userEV : 0.0
 
         let (shouldRun, capturedEpoch): (Bool, UInt64) = lock.withLock {
+            if isLensSwitchFrozen {
+                return (false, epoch)
+            }
             let switchedLook = (activeLook != look)
             if switchedLook {
                 activeLook = look
@@ -1820,6 +2054,9 @@ public final class LiveGradingPlanner: @unchecked Sendable {
                 currentSolvedUserEV = 0.0
             }
             let needsFirst = switchedLook || !hasSampleForLook || (lastSampleLook != look)
+            if !switchedLook && !needsFirst && !forceImmediate && isZoomFrozenLocked(now: timestamp) {
+                return (false, epoch)
+            }
             guard !isBusy else { return (false, epoch) }
             guard forceImmediate || needsFirst || (timestamp - lastDispatchTimestamp >= minUpdateIntervalSeconds) else {
                 return (false, epoch)
@@ -1834,7 +2071,7 @@ public final class LiveGradingPlanner: @unchecked Sendable {
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
 
-            let sky = SkySegmentationEngine.shared.predictSkyMask(
+            let sky = SkySegmentationEngine.shared.predictSkyMaskIfReady(
                 fromLinearSRGBRGBA32F: linearSRGBProxy,
                 width: width,
                 height: height
@@ -1849,9 +2086,9 @@ public final class LiveGradingPlanner: @unchecked Sendable {
             )
 
             let masks = V18ProxyMasks(
-                skyMask: sky.mask,
-                skyWidth: sky.width,
-                skyHeight: sky.height,
+                skyMask: sky?.mask ?? [],
+                skyWidth: sky?.width ?? 0,
+                skyHeight: sky?.height ?? 0,
                 personMask: person.mask,
                 personWidth: person.width,
                 personHeight: person.height,
@@ -1874,16 +2111,20 @@ public final class LiveGradingPlanner: @unchecked Sendable {
 
             self.lock.withLock {
                 self.isBusy = false
-                // Discard stale result if look or epoch changed mid-flight.
-                guard self.epoch == capturedEpoch, self.activeLook == look else {
+                // Discard stale result if lens-switch frozen, look, or epoch changed mid-flight.
+                guard !self.isLensSwitchFrozen, self.epoch == capturedEpoch, self.activeLook == look else {
                     return
                 }
 
                 let snapNow = (!self.hasSampleForLook || self.lastSampleLook != look)
+                if !snapNow && self.isZoomFrozenLocked(now: ProcessInfo.processInfo.systemUptime) {
+                    return
+                }
                 if snapNow {
                     self.currentState = solved
                     self.currentSolvedUserEV = safeUserEV
                     self.currentMasks = masks
+                    self.maskEpoch &+= 1
                 } else {
                     let prev = self.currentState
                     let sceneCut = abs(solved.p55L - prev.p55L) > 0.22
@@ -1892,6 +2133,7 @@ public final class LiveGradingPlanner: @unchecked Sendable {
                     self.currentState = Self.blendState(previous: prev, next: solved, alpha: a)
                     self.currentSolvedUserEV = V18Math.mix(self.currentSolvedUserEV, safeUserEV, a)
                     self.currentMasks = Self.blendMasks(previous: self.currentMasks, next: masks, alpha: sceneCut ? 1.0 : max(a, 0.35))
+                    self.maskEpoch &+= 1
                 }
                 self.hasSampleForLook = true
                 self.lastSampleLook = look

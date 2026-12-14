@@ -550,6 +550,7 @@ enum DefinitiveEngine {
     static func warm() {
         DefinitiveTechnicalIQEngine.warm()
         DefinitiveGradingEngine.warm()
+        BayerBurstEngine.warmAsync()
     }
 
     static func purgeMemory() {

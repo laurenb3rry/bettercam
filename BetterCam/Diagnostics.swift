@@ -25,14 +25,8 @@ final class DiagnosticsStatus: ObservableObject {
 /// Off by default; enable with the launch argument `-diagnostic-capture YES` (Xcode scheme). Writes only to
 /// Documents/Diagnostics/, never read by the gallery, editor or export. Keeps the newest `limit` captures.
 enum Diagnostics {
-    static let enabled = PhotoEngineV5.compiledTrialBuild
-        || PhotoEngineV4.compiledTrialBuild
-        || UserDefaults.standard.bool(forKey: "diagnostic-capture")
-        || UserDefaults.standard.bool(forKey: "v4-retain-raw")
-        || UserDefaults.standard.bool(forKey: "v5-retain-raw")
-    static let limit = (PhotoEngineV5.compiledTrialBuild || PhotoEngineV4.compiledTrialBuild
-        || UserDefaults.standard.bool(forKey: "v4-retain-raw")
-        || UserDefaults.standard.bool(forKey: "v5-retain-raw")) ? 200 : 20
+    static let enabled = UserDefaults.standard.bool(forKey: "diagnostic-capture")
+    static let limit = 20
     static let minimumFreeMB = 1500
     static let directory = URL.documentsDirectory.appending(path: "Diagnostics")
     private static let log = Logger(subsystem: "bettercam", category: "diagnostics")
@@ -73,8 +67,6 @@ enum Diagnostics {
         _ capture: Capture,
         source: URL,
         companionURL: URL? = nil,
-        gateDecision: FinalCaptureQualityGate.GateDecision? = nil,
-        captureSnapshot: CaptureQualityController.CaptureSnapshot? = nil,
         libraryID: String,
         recipe: Recipe,
         guide: CIImage,
@@ -93,7 +85,6 @@ enum Diagnostics {
             queue.async {
                 let ok = writeAtomically(
                     capture, source: source, companionURL: companionURL,
-                    gateDecision: gateDecision, captureSnapshot: captureSnapshot,
                     libraryID: libraryID, recipe: recipe, guide: guide, thumbnail: thumbnail
                 )
                 Task { @MainActor in
@@ -109,7 +100,6 @@ enum Diagnostics {
         queue.async {
             _ = writeAtomically(
                 capture, source: source, companionURL: companionURL,
-                gateDecision: gateDecision, captureSnapshot: captureSnapshot,
                 libraryID: libraryID, recipe: recipe, guide: guide, thumbnail: thumbnail
             )
         }
@@ -120,8 +110,6 @@ enum Diagnostics {
         _ capture: Capture,
         source: URL,
         companionURL: URL?,
-        gateDecision: FinalCaptureQualityGate.GateDecision?,
-        captureSnapshot: CaptureQualityController.CaptureSnapshot?,
         libraryID: String,
         recipe: Recipe,
         guide: CIImage,
@@ -165,16 +153,10 @@ enum Diagnostics {
             info["captureQuality"] = recipe.captureQuality ?? "ok"
             info["fallbackReason"] = recipe.fallbackReason ?? NSNull()
             info["companionProvenance"] = companionProvenance
-            info["thermalStateAtDiagnostics"] = CaptureQualityController.thermalName(ProcessInfo.processInfo.thermalState)
+            info["thermalStateAtDiagnostics"] = ThermalCondition.current().rawValue
             info["peakFootprintMB"] = Look.footprintMB()
-            if let snap = captureSnapshot {
-                info["captureQualityController"] = plain(snap.diagnosticDict)
-            }
-            if let gate = gateDecision {
-                info["qualityGate"] = plain(gate.diagnosticDict)
-            }
             info["renderer"] = ["description": Look.rendererDescription, "lookVersion": Look.version,
-                                "gradeRevision": Grade.revision, "recipeVersion": recipe.version, "engine": recipe.engine]
+                                "gradeRevision": 6, "recipeVersion": recipe.version, "engine": recipe.engine]
             info["stillRender"] = ["captureCorrectionEV": recipe.baseExposure, "userEV": recipe.exposure,
                                    "guide": "\(Int(guide.extent.width))x\(Int(guide.extent.height))"]
             if let plan = recipe.gradingPlanV10, let json = try? JSONEncoder().encode(plan) {
@@ -188,9 +170,6 @@ enum Diagnostics {
             }
             if let v18State = recipe.v18GradingState, let json = try? JSONEncoder().encode(v18State) {
                 info["v18GradingState"] = try? JSONSerialization.jsonObject(with: json)
-            }
-            if let plan = recipe.gradePlan, let json = try? JSONEncoder().encode(plan) {
-                info["gradePlan"] = try? JSONSerialization.jsonObject(with: json)
             }
             if let raw = CIRAWFilter(imageURL: source) {
                 info["stillDecode"] = ["nativeSize": "\(Int(raw.nativeSize.width))x\(Int(raw.nativeSize.height))",
@@ -216,21 +195,6 @@ enum Diagnostics {
                 if let v9Look = recipe.v9Look {
                     info["previewAdapter"] = "BetterCam Definitive (\(DefinitiveEngine.version)) two-tier color-managed Metal viewfinder (\(v9Look.rawValue))"
                     info["previewEncoding"] = VideoColorEncodingV9.provenance(frame.buffer)
-                } else if recipe.v6Look?.isPrint == true {
-                    info["previewAdapter"] = "SDR ISP to extended-linear Rec.2020, then the scene-referred print transform"
-                    info["previewEncoding"] = PhotographicPrint.VideoEncoding.provenance(frame.buffer)
-                } else if let v5Look = recipe.v5Look {
-                    let cks = PhotoEngineV5.lutChecksums(for: v5Look)
-                    info["previewAdapter"] = "PhotoEngineV5 calibrated 33^3 Display P3 -> Display P3 LUT (\(v5Look.viewfinderLUTFileName), sha256=\(cks.vfSHA256.prefix(16)))"
-                } else if PhotoEngineV4.isActive && !recipe.isSilver {
-                    if PhotoEngineV4.activeEngine == .experimentalC2 {
-                        info["previewAdapter"] = "PhotoEngineV4 C2 power-rational inverse (0.68325*(y+0.0275)^0.925 / (1 - 0.94*y^5.2))"
-                    } else {
-                        info["previewAdapter"] = "PhotoEngineV4 power-rational inverse (0.50245*y^0.65 / (1 - 0.94*y^1.6))"
-                    }
-                } else {
-                    let adapted = recipe.v2 == nil ? Look.adaptPreview(frame.preLook) : V2.diagnosticAdaptedVideo(frame.preLook)
-                    if let adapted { info["adaptedVideo"] = try saveLinear(adapted, name: "adapted-video", in: staging) }
                 }
             }
             if let v9Look = recipe.v9Look {
@@ -262,91 +226,29 @@ enum Diagnostics {
                     v9Info["renderSeconds"] = tel.renderSeconds
                 }
                 info["v9Pipeline"] = v9Info
-            } else if let v5Look = recipe.v5Look {
-                let cks = PhotoEngineV5.lutChecksums(for: v5Look)
-                var v5Info: [String: Any] = [
-                    "engine": PhotoEngineV5.isFinalMode ? "BetterCam_V5_Final" : "BetterCam_V5",
-                    "engineVersion": PhotoEngineV5.version,
-                    "compiledTrialBuild": PhotoEngineV5.compiledTrialBuild,
-                    "compiledFinalTrialBuild": PhotoEngineV5.compiledFinalTrialBuild,
-                    "lookID": v5Look.rawValue,
-                    "lookName": v5Look.fullName,
-                    "stillLUT": v5Look.stillLUTFileName,
-                    "stillLUTSHA256": cks.stillSHA256,
-                    "vfLUT": v5Look.viewfinderLUTFileName,
-                    "vfLUTSHA256": cks.vfSHA256,
-                    "fallbackLUT": v5Look.fallbackLUTFileName,
-                    "fallbackLUTSHA256": cks.fbSHA256,
-                    "detailStageMode": PhotoEngineV5.defaultDetailMode.rawValue,
-                    "workingColorSpace": "extendedLinearITUR_2020",
-                    "workingPixelFormat": "RGBA16Float",
-                ]
-                if let prep = PhotoEngineV5.prepareGlobal(url: source, captureBias: recipe.baseExposure, crop: recipe.crop, userEV: recipe.exposure) {
-                    v5Info["sceneAnalysis"] = prep.analysis.diagnosticDict
-                }
-                info["v5Pipeline"] = v5Info
-            } else if PhotoEngineV4.isActive && !recipe.isSilver {
-                let ana = PhotoEngineV4.analyze(source, captureBias: recipe.baseExposure, crop: recipe.crop, vfAnchor: recipe.vfAnchor)
-                info["v4Analysis"] = [
-                    "engine": PhotoEngineV4.activeEngine.rawValue,
-                    "lut": PhotoEngineV4.activeLUTFileName,
-                    "compiledTrialBuild": PhotoEngineV4.compiledTrialBuild,
-                    "proRAWLTM": PhotoEngineV4.AcquisitionConfig.proRAWLocalToneMap,
-                    "disableProRAWAdaptiveBias": PhotoEngineV4.AcquisitionConfig.disableProRAWAdaptiveBias,
-                    "exposureEV": ana.exposureEV, "shadowRecovery": ana.shadowRecovery,
-                    "iso": ana.iso, "isProRAW": ana.isProRAW,
-                    "baselineExposure": ana.baselineExposure, "midKey": ana.midKey,
-                    "p50": ana.p50, "p90": ana.p90, "p95": ana.p95, "p98": ana.p98,
-                ]
-            } else if recipe.v2 != nil, let raw = V2.makeDecoder(source, captureBias: recipe.baseExposure) {
-                raw.scaleFactor = Float(min(1, 1000 / max(raw.nativeSize.width, raw.nativeSize.height)))
-                info["rawPlacementEV"] = V2.analyze(source, captureBias: recipe.baseExposure, crop: recipe.crop, vfAnchor: recipe.vfAnchor).exposureEV
-                if let decoded = raw.outputImage {
-                    info["decodedRaw"] = try saveLinear(decoded, name: "decoded-raw", in: staging)
-                }
-                info["placedRaw"] = try saveLinear(Look.fit(guide, 1000), name: "placed-raw", in: staging)
             }
             // 3. The finished full-resolution photograph(s), through the production export path:
             //    - Display P3 JPEG (`bettercam-final.jpg`)
-            //    - Display P3 10-bit HEIF (`bettercam-final.heic`) when V5 Final active
-            //    - Separate diagnostic RAW render (`bettercam-raw-render.jpg`) if fallback was selected!
+            //    - Display P3 10-bit HEIF (`bettercam-final.heic`)
             let start = ProcessInfo.processInfo.systemUptime
-            let isModernMaster = DefinitiveEngine.isActive || PhotoEngineV5.isFinalMode
-            let exportJPG = staging.appending(path: isModernMaster ? "bettercam-final.jpg" : "still.jpg")
+            let exportJPG = staging.appending(path: "bettercam-final.jpg")
             let okJPG = Look.writeJPEG(source, recipe: recipe, to: exportJPG)
             let jpgSeconds = ProcessInfo.processInfo.systemUptime - start
 
-            var okHEIF = false
-            var heifSeconds = 0.0
+            let hStart = ProcessInfo.processInfo.systemUptime
+            let exportHEIF = staging.appending(path: "bettercam-final.heic")
+            let okHEIF = Look.writeHEIF10(source, recipe: recipe, to: exportHEIF)
+            let heifSeconds = ProcessInfo.processInfo.systemUptime - hStart
             var heifMeta: [String: Any] = [:]
-            if isModernMaster {
-                let hStart = ProcessInfo.processInfo.systemUptime
-                let exportHEIF = staging.appending(path: "bettercam-final.heic")
-                okHEIF = Look.writeHEIF10(source, recipe: recipe, to: exportHEIF)
-                heifSeconds = ProcessInfo.processInfo.systemUptime - hStart
-                if let hSrc = CGImageSourceCreateWithURL(exportHEIF as CFURL, nil),
-                   let hProps = CGImageSourceCopyPropertiesAtIndex(hSrc, 0, nil) as? [String: Any] {
-                    heifMeta = [
-                        "ok": okHEIF, "seconds": heifSeconds,
-                        "profileName": plain(hProps[kCGImagePropertyProfileName as String]),
-                        "depth": plain(hProps[kCGImagePropertyDepth as String]),
-                        "width": plain(hProps[kCGImagePropertyPixelWidth as String]),
-                        "height": plain(hProps[kCGImagePropertyPixelHeight as String]),
-                    ]
-                }
-            }
-
-            if recipe.outputSource == FinalCaptureQualityGate.OutputSource.appleProcessedFallback.rawValue,
-               let v5Look = recipe.v5Look {
-                var rawDiagRecipe = recipe
-                rawDiagRecipe.outputSource = FinalCaptureQualityGate.OutputSource.bettercamRaw.rawValue
-                _ = Look.writeJPEG(source, recipe: rawDiagRecipe, to: staging.appending(path: "bettercam-raw-render.jpg"))
-                info["fallbackRawDiagnosticSaved"] = true
-                info["fallbackLook"] = v5Look.rawValue
-            }
-
-            if recipe.v5Look != nil, let tel = PhotoEngineV5.lastRenderTelemetry {
-                info["v5ExportTelemetry"] = tel.diagnosticDict
+            if let hSrc = CGImageSourceCreateWithURL(exportHEIF as CFURL, nil),
+               let hProps = CGImageSourceCopyPropertiesAtIndex(hSrc, 0, nil) as? [String: Any] {
+                heifMeta = [
+                    "ok": okHEIF, "seconds": heifSeconds,
+                    "profileName": plain(hProps[kCGImagePropertyProfileName as String]),
+                    "depth": plain(hProps[kCGImagePropertyDepth as String]),
+                    "width": plain(hProps[kCGImagePropertyPixelWidth as String]),
+                    "height": plain(hProps[kCGImagePropertyPixelHeight as String]),
+                ]
             }
             let imageSource = CGImageSourceCreateWithURL(exportJPG as CFURL, nil)
             let properties = imageSource.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [String: Any] }
@@ -393,19 +295,6 @@ enum Diagnostics {
         }
         try data.write(to: url)
         return ["planes": planes, "pixelFormatCode": CVPixelBufferGetPixelFormatType(buffer)]
-    }
-
-    private static func saveLinear(_ image: CIImage, name: String, in folder: URL) throws -> [String: Any] {
-        let bounds = image.extent.integral
-        let width = Int(bounds.width), height = Int(bounds.height)
-        var bytes = Data(count: width * height * 16)
-        bytes.withUnsafeMutableBytes {
-            Look.context.render(image, toBitmap: $0.baseAddress!, rowBytes: width * 16, bounds: bounds,
-                                format: .RGBAf, colorSpace: Look.workingSpace)
-        }
-        try bytes.write(to: folder.appending(path: name + ".rgba32f"))
-        return ["width": width, "height": height, "rowBytes": width * 16,
-                "format": "little-endian RGBA float32, extended linear sRGB"]
     }
 
     private static func prune() {

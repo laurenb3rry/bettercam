@@ -37,6 +37,15 @@ final class OrientationMonitor: ObservableObject {
     private let motion = CMMotionManager()
     private let queue = OperationQueue()
 
+    // Hysteresis + 2-sample debounce state (mutated exclusively on the serial `queue`).
+    private var lastCommitted: DeviceOrientation = .portrait
+    private var pendingOrientation: DeviceOrientation?
+    private var pendingSamples: Int = 0
+
+    private static let engageThreshold: Double = 0.66
+    private static let releaseThreshold: Double = 0.48
+    private static let debounceSamplesRequired: Int = 2
+
     init() {
         queue.name = "bettercam.orientation"
         queue.maxConcurrentOperationCount = 1
@@ -49,30 +58,80 @@ final class OrientationMonitor: ObservableObject {
 
     func start() {
         guard motion.isAccelerometerAvailable, !motion.isAccelerometerActive else { return }
-        motion.accelerometerUpdateInterval = 0.12
+        motion.accelerometerUpdateInterval = 0.08
         motion.startAccelerometerUpdates(to: queue) { [weak self] data, _ in
             guard let self, let a = data?.acceleration else { return }
             // Ignore when device is laid nearly flat (keep last upright orientation).
-            guard abs(a.z) < 0.85 else { return }
-            let threshold = 0.60
-            let next: DeviceOrientation?
-            if a.x < -threshold {
-                next = .landscapeLeft
-            } else if a.x > threshold {
-                next = .landscapeRight
-            } else if a.y < -threshold {
-                next = .portrait
-            } else if a.y > threshold {
-                next = .portraitUpsideDown
-            } else {
-                next = nil
+            guard abs(a.z) < 0.85 else {
+                self.pendingOrientation = nil
+                self.pendingSamples = 0
+                return
             }
-            guard let next else { return }
-            DispatchQueue.main.async {
-                if self.current != next {
-                    self.current = next
+
+            // Release hysteresis: if the current orientation is still supported above `releaseThreshold`,
+            // hold steady so handheld tilt around 45° never chatters orientation.
+            if Self.isSupported(self.lastCommitted, acceleration: a, threshold: Self.releaseThreshold) {
+                self.pendingOrientation = nil
+                self.pendingSamples = 0
+                return
+            }
+
+            // Engage hysteresis: require the new dominant axis to exceed `engageThreshold`.
+            let candidate: DeviceOrientation?
+            if abs(a.x) >= abs(a.y) {
+                if a.x < -Self.engageThreshold {
+                    candidate = .landscapeLeft
+                } else if a.x > Self.engageThreshold {
+                    candidate = .landscapeRight
+                } else {
+                    candidate = nil
+                }
+            } else {
+                if a.y < -Self.engageThreshold {
+                    candidate = .portrait
+                } else if a.y > Self.engageThreshold {
+                    candidate = .portraitUpsideDown
+                } else {
+                    candidate = nil
                 }
             }
+
+            guard let candidate, candidate != self.lastCommitted else {
+                self.pendingOrientation = nil
+                self.pendingSamples = 0
+                return
+            }
+
+            if self.pendingOrientation == candidate {
+                self.pendingSamples += 1
+            } else {
+                self.pendingOrientation = candidate
+                self.pendingSamples = 1
+            }
+
+            guard self.pendingSamples >= Self.debounceSamplesRequired else { return }
+            self.lastCommitted = candidate
+            self.pendingOrientation = nil
+            self.pendingSamples = 0
+
+            DispatchQueue.main.async {
+                if self.current != candidate {
+                    self.current = candidate
+                }
+            }
+        }
+    }
+
+    private static func isSupported(
+        _ orientation: DeviceOrientation,
+        acceleration a: CMAcceleration,
+        threshold: Double
+    ) -> Bool {
+        switch orientation {
+        case .landscapeLeft:      return a.x < -threshold
+        case .landscapeRight:     return a.x > threshold
+        case .portrait:           return a.y < -threshold
+        case .portraitUpsideDown: return a.y > threshold
         }
     }
 }

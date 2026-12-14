@@ -96,6 +96,12 @@ public struct CaptureProvenanceV9: Codable, Equatable, Sendable {
     public var rawDelivered: Bool
     public var captureHealth: String              // "ok" | "motionWarn" | "afWarn" | "rawFallback"
     public var fallbackReason: String?            // Strictly nil unless RAW delivery/decode hard-failed
+    public var burstFramesCaptured: Int? = nil
+    public var burstFramesMerged: Int? = nil
+    public var referenceFrameIndex: Int? = nil
+    public var highlightBiasEV: Double? = nil
+    public var baselineExposureEV: Double? = nil
+    public var softwareTag: String? = nil
 
     public init(
         schemaVersion: Int = 2,
@@ -129,7 +135,13 @@ public struct CaptureProvenanceV9: Codable, Equatable, Sendable {
         previewTier: Int,
         rawDelivered: Bool,
         captureHealth: String,
-        fallbackReason: String?
+        fallbackReason: String?,
+        burstFramesCaptured: Int? = nil,
+        burstFramesMerged: Int? = nil,
+        referenceFrameIndex: Int? = nil,
+        highlightBiasEV: Double? = nil,
+        baselineExposureEV: Double? = nil,
+        softwareTag: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.executionMode = executionMode
@@ -163,6 +175,12 @@ public struct CaptureProvenanceV9: Codable, Equatable, Sendable {
         self.rawDelivered = rawDelivered
         self.captureHealth = captureHealth
         self.fallbackReason = fallbackReason
+        self.burstFramesCaptured = burstFramesCaptured
+        self.burstFramesMerged = burstFramesMerged
+        self.referenceFrameIndex = referenceFrameIndex
+        self.highlightBiasEV = highlightBiasEV
+        self.baselineExposureEV = baselineExposureEV
+        self.softwareTag = softwareTag
     }
 }
 
@@ -174,22 +192,22 @@ public enum ConstituentTag: String, Codable, Sendable {
     case tele = "TELE"
     case front = "FRONT"
 
-    /// Honest soft/hard ISO ceilings per iPhone 17 Pro sensor module (no ISO 12,500 mush).
+    /// Strict Leica-grade soft/hard night ISO ceilings per iPhone 17 Pro sensor module (no ISO 12,500 mush).
     public var softISOCeiling: Float {
         switch self {
-        case .main:  return 3200
-        case .tele:  return 1600
-        case .uw:    return 1250
-        case .front: return 1600
+        case .main:  return 1250
+        case .tele:  return 800
+        case .uw:    return 640
+        case .front: return 800
         }
     }
 
     public var hardISOCeiling: Float {
         switch self {
-        case .main:  return 6400
-        case .tele:  return 3200
-        case .uw:    return 2500
-        case .front: return 3200
+        case .main:  return 1600
+        case .tele:  return 1000
+        case .uw:    return 800
+        case .front: return 1000
         }
     }
 
@@ -598,31 +616,69 @@ public final class SubjectAndSceneMotionTracker {
             return currentEstimates(now: timestamp)
         }
 
-        // 3. Convert gyro angular delta into expected global pixel shift on 64x48 grid
+        // 3. Convert 60 Hz gyro angular delta into sub-pixel global shift on 64x48 grid.
+        //    Using continuous bilinear sampling eliminates +-0.5 small-pixel (+-31.5 full-px) rounding jitter!
         let scaleSmallToFull = 4032.0 / Double(Self.lumaW) // 63.0 px per small pixel
         let fPxSmall = fPxFull / scaleSmallToFull
-        let gyroShiftX = Int((-fPxSmall * gyroDeltaRad.dyRad).rounded())
-        let gyroShiftY = Int(( fPxSmall * gyroDeltaRad.dxRad).rounded())
+        let gyroShiftXf = -fPxSmall * gyroDeltaRad.dyRad
+        let gyroShiftYf =  fPxSmall * gyroDeltaRad.dxRad
 
-        // 4. 16x12 local 4x4 block matching around gyro-predicted shift (radius +-3 small px)
+        let w = Self.lumaW
+        let h = Self.lumaH
+        let bs = Self.blockSize
+        let r = Self.searchRadius
+        let gridSpan = 2 * r + 1
+
+        @inline(__always)
+        func samplePrevBilinear(_ fx: Double, _ fy: Double) -> Float {
+            let cx = max(0.0, min(Double(w - 1), fx))
+            let cy = max(0.0, min(Double(h - 1), fy))
+            let x0 = Int(floor(cx))
+            let y0 = Int(floor(cy))
+            let x1 = min(w - 1, x0 + 1)
+            let y1 = min(h - 1, y0 + 1)
+            let tx = Float(cx - Double(x0))
+            let ty = Float(cy - Double(y0))
+            let row0 = y0 * w
+            let row1 = y1 * w
+            let v00 = prevNormLuma[row0 + x0]
+            let v10 = prevNormLuma[row0 + x1]
+            let v01 = prevNormLuma[row1 + x0]
+            let v11 = prevNormLuma[row1 + x1]
+            let top = v00 + (v10 - v00) * tx
+            let bot = v01 + (v11 - v01) * tx
+            return top + (bot - top) * ty
+        }
+
+        @inline(__always)
+        func blockSAD(x0: Int, y0: Int, offsetX: Double, offsetY: Double) -> Float {
+            var sad: Float = 0
+            for dy in 0..<bs {
+                let cRow = (y0 + dy) * w + x0
+                let py = Double(y0 + dy) - offsetY
+                for dx in 0..<bs {
+                    let px = Double(x0 + dx) - offsetX
+                    sad += abs(norm[cRow + dx] - samplePrevBilinear(px, py))
+                }
+            }
+            return sad
+        }
+
+        // 4. 16x12 local 4x4 block matching around sub-pixel gyro-predicted shift with parabolic
+        //    sub-pixel refinement + quantization noise gate (eliminates 63 px / 0.08 s = 787 px/s explosion!).
         var blockFlowsFull: [Double] = []
         var centralFlowsFull: [Double] = []
         blockFlowsFull.reserveCapacity(Self.gridW * Self.gridH)
         var activeBlocks = 0
         var totalEvaluated = 0
+        var sadGrid = [Float](repeating: Float.greatestFiniteMagnitude, count: gridSpan * gridSpan)
 
-        let r = Self.searchRadius
-        let bs = Self.blockSize
-        let w = Self.lumaW
-        let h = Self.lumaH
-
-        // Noise floor in normalized units: ignore pure flat-noise blocks where zero-shift SAD is tiny and texture is absent
         for by in 1..<(Self.gridH - 1) {
             for bx in 1..<(Self.gridW - 1) {
                 let x0 = bx * bs
                 let y0 = by * bs
 
-                // Compute block local contrast (skip featureless dark sky/wall noise blocks)
+                // Skip featureless dark sky/wall noise blocks
                 var bMin: Float = 1e9, bMax: Float = -1e9
                 for dy in 0..<bs {
                     let row = (y0 + dy) * w + x0
@@ -632,48 +688,40 @@ public final class SubjectAndSceneMotionTracker {
                         if val > bMax { bMax = val }
                     }
                 }
-                if (bMax - bMin) < 0.22 {
+                if (bMax - bMin) < 0.28 {
                     blockFlowsFull.append(0.0)
                     totalEvaluated += 1
                     continue
                 }
 
-                // Baseline SAD at zero residual shift (pure gyro prediction)
-                let basePx = max(0, min(w - bs, x0 - gyroShiftX))
-                let basePy = max(0, min(h - bs, y0 - gyroShiftY))
-                var zeroSAD: Float = 0
-                for dy in 0..<bs {
-                    let cRow = (y0 + dy) * w + x0
-                    let pRow = (basePy + dy) * w + basePx
-                    for dx in 0..<bs {
-                        zeroSAD += abs(norm[cRow + dx] - prevNormLuma[pRow + dx])
-                    }
-                }
+                // Baseline SAD at exact sub-pixel gyro prediction (zero residual subject motion)
+                let zeroSAD = blockSAD(x0: x0, y0: y0, offsetX: gyroShiftXf, offsetY: gyroShiftYf)
                 let meanZeroDiff = zeroSAD / Float(bs * bs)
 
-                // If block matches gyro prediction tightly (< 0.14 norm units), residual motion is 0
-                var bestSAD = zeroSAD
+                var bestRawSAD = zeroSAD
+                var bestPenSAD = zeroSAD
                 var bestDx = 0
                 var bestDy = 0
-                if meanZeroDiff > 0.14 {
+
+                if meanZeroDiff > 0.22 {
+                    for i in 0..<sadGrid.count { sadGrid[i] = Float.greatestFiniteMagnitude }
                     for sy in -r...r {
-                        let py0 = y0 - gyroShiftY - sy
-                        if py0 < 0 || py0 + bs > h { continue }
+                        let pyMin = Double(y0) - gyroShiftYf - Double(sy)
+                        let pyMax = pyMin + Double(bs - 1)
+                        if pyMin < 0.0 || pyMax > Double(h - 1) { continue }
                         for sx in -r...r {
-                            let px0 = x0 - gyroShiftX - sx
-                            if px0 < 0 || px0 + bs > w { continue }
-                            var sad: Float = 0
-                            for dy in 0..<bs {
-                                let cRow = (y0 + dy) * w + x0
-                                let pRow = (py0 + dy) * w + px0
-                                for dx in 0..<bs {
-                                    sad += abs(norm[cRow + dx] - prevNormLuma[pRow + dx])
-                                }
-                            }
-                            // Slight regularization penalty favors smaller shifts on ambiguous edges
-                            let pen = sad + Float(abs(sx) + abs(sy)) * 0.08 * Float(bs * bs)
-                            if pen < bestSAD {
-                                bestSAD = pen
+                            let pxMin = Double(x0) - gyroShiftXf - Double(sx)
+                            let pxMax = pxMin + Double(bs - 1)
+                            if pxMin < 0.0 || pxMax > Double(w - 1) { continue }
+                            let sad = (sx == 0 && sy == 0)
+                                ? zeroSAD
+                                : blockSAD(x0: x0, y0: y0, offsetX: gyroShiftXf + Double(sx), offsetY: gyroShiftYf + Double(sy))
+                            sadGrid[(sy + r) * gridSpan + (sx + r)] = sad
+                            // Regularization penalty favors zero/small shifts on ambiguous edges
+                            let pen = sad + Float(abs(sx) + abs(sy)) * 0.12 * Float(bs * bs)
+                            if pen < bestPenSAD {
+                                bestPenSAD = pen
+                                bestRawSAD = sad
                                 bestDx = sx
                                 bestDy = sy
                             }
@@ -681,12 +729,46 @@ public final class SubjectAndSceneMotionTracker {
                     }
                 }
 
-                // Sub-pixel / appearance-change residual: if large unexplained change even after best match
-                // (e.g., fast-moving object jumping > radius), preserve strong velocity signal
-                var dispSmall = sqrt(Double(bestDx * bestDx + bestDy * bestDy))
-                let residualMean = bestSAD / Float(bs * bs)
-                if dispSmall == 0 && meanZeroDiff > 0.42 && residualMean > 0.35 {
-                    dispSmall = min(Double(r), Double(meanZeroDiff) * 2.2)
+                // Noise gate: accept a non-zero shift ONLY when SAD drops significantly over zero-shift,
+                // and refine to sub-pixel precision via 1D parabolic interpolation so 1-grid-pixel edge
+                // noise cannot explode to 63 px / 0.08 s = 787 px/s!
+                var dispSmall = 0.0
+                let meanGain = (zeroSAD - bestRawSAD) / Float(bs * bs)
+                let isSingleGridStep = (abs(bestDx) <= 1 && abs(bestDy) <= 1)
+                let requiredRatio: Float = isSingleGridStep ? 0.62 : 0.72
+                if (bestDx != 0 || bestDy != 0)
+                    && bestRawSAD < zeroSAD * requiredRatio
+                    && meanGain > 0.14 {
+                    var subDx = Double(bestDx)
+                    var subDy = Double(bestDy)
+                    let gx = bestDx + r
+                    let gy = bestDy + r
+                    let cVal = Double(sadGrid[gy * gridSpan + gx])
+                    if bestDx > -r && bestDx < r {
+                        let lVal = Double(sadGrid[gy * gridSpan + (gx - 1)])
+                        let rVal = Double(sadGrid[gy * gridSpan + (gx + 1)])
+                        let denom = lVal - 2.0 * cVal + rVal
+                        if lVal.isFinite && rVal.isFinite && denom > 1e-4 {
+                            subDx += max(-0.5, min(0.5, 0.5 * (lVal - rVal) / denom))
+                        }
+                    }
+                    if bestDy > -r && bestDy < r {
+                        let uVal = Double(sadGrid[(gy - 1) * gridSpan + gx])
+                        let dVal = Double(sadGrid[(gy + 1) * gridSpan + gx])
+                        let denom = uVal - 2.0 * cVal + dVal
+                        if uVal.isFinite && dVal.isFinite && denom > 1e-4 {
+                            subDy += max(-0.5, min(0.5, 0.5 * (uVal - dVal) / denom))
+                        }
+                    }
+                    // Subtract 0.45 small-pixel quantization deadzone floor
+                    let rawMag = sqrt(subDx * subDx + subDy * subDy)
+                    dispSmall = max(0.0, rawMag - 0.45)
+                } else {
+                    // Genuine large appearance change only (high threshold ignores AE/noise flicker)
+                    let residualMean = bestRawSAD / Float(bs * bs)
+                    if meanZeroDiff > 0.78 && residualMean > 0.68 {
+                        dispSmall = min(Double(r), Double(meanZeroDiff - 0.60) * 1.5)
+                    }
                 }
 
                 let velFull = (dispSmall * scaleSmallToFull) / dt
@@ -694,7 +776,7 @@ public final class SubjectAndSceneMotionTracker {
                 if bx >= 3 && bx <= 12 && by >= 2 && by <= 9 {
                     centralFlowsFull.append(velFull)
                 }
-                if velFull >= 22.0 { activeBlocks += 1 }
+                if velFull >= 30.0 { activeBlocks += 1 }
                 totalEvaluated += 1
             }
         }
@@ -710,11 +792,11 @@ public final class SubjectAndSceneMotionTracker {
         let c95Flow = centralFlowsFull.isEmpty ? p95Flow : centralFlowsFull[c95Idx]
         let activeFrac = Double(activeBlocks) / Double(max(1, totalEvaluated))
 
-        peakFlowEMA = 0.55 * peakFlowEMA + 0.45 * p95Flow
-        peakFlowDecayedMax = max(p95Flow, peakFlowDecayedMax * 0.84)
-        centralFlowEMA = 0.55 * centralFlowEMA + 0.45 * c95Flow
-        globalFlowEMA = 0.65 * globalFlowEMA + 0.35 * medFlow
-        activeFracEMA = 0.60 * activeFracEMA + 0.40 * activeFrac
+        peakFlowEMA = 0.60 * peakFlowEMA + 0.40 * p95Flow
+        peakFlowDecayedMax = max(p95Flow, peakFlowDecayedMax * 0.80)
+        centralFlowEMA = 0.60 * centralFlowEMA + 0.40 * c95Flow
+        globalFlowEMA = 0.70 * globalFlowEMA + 0.30 * medFlow
+        activeFracEMA = 0.65 * activeFracEMA + 0.35 * activeFrac
 
         return currentEstimates(now: timestamp)
     }
@@ -722,14 +804,15 @@ public final class SubjectAndSceneMotionTracker {
     public func currentEstimates(now: TimeInterval) -> (SubjectMotionEstimate, SceneMotionEstimate) {
         let person = now <= personDetectedUntil
         let animal = now <= animalDetectedUntil
-        let effectivePeak = max(peakFlowEMA, peakFlowDecayedMax * 0.80)
+        let effectivePeak = max(peakFlowEMA, peakFlowDecayedMax * 0.75)
 
+        // Require spatial block coherence (activeFracEMA) so 1-2 noisy blocks never trigger .walking/.fast
         let cls: SubjectMotionClass
-        if effectivePeak >= 140.0 || (animal && effectivePeak >= 25.0) {
+        if (effectivePeak >= 160.0 && activeFracEMA >= 0.04) || (animal && effectivePeak >= 45.0) {
             cls = .fast
-        } else if effectivePeak >= 35.0 || (person && effectivePeak >= 18.0) || animal {
+        } else if (effectivePeak >= 55.0 && activeFracEMA >= 0.03) || (person && effectivePeak >= 32.0 && activeFracEMA >= 0.02) || animal {
             cls = .walking
-        } else if effectivePeak >= 12.0 || person {
+        } else if (effectivePeak >= 20.0 && activeFracEMA >= 0.02) || person {
             cls = .slow
         } else {
             cls = .static
@@ -746,7 +829,7 @@ public final class SubjectAndSceneMotionTracker {
         let scene = SceneMotionEstimate(
             globalResidualFlowPxPerSec: globalFlowEMA,
             movingAreaFraction: activeFracEMA,
-            isSceneStatic: globalFlowEMA < 10.0 && activeFracEMA < 0.04
+            isSceneStatic: globalFlowEMA < 14.0 && activeFracEMA < 0.05
         )
         return (subj, scene)
     }
@@ -909,18 +992,28 @@ public struct VirtualCameraCalibration: Codable, Equatable, Sendable {
 public enum NativeZoomMapper {
     /// Default launch focal length: true 24 mm (1x optical Main, 100% sensor area — zero forced 35 mm crop!).
     public static let defaultFocalMM: Double = 24.0
+    /// Rectilinear Ultra-Wide base focal stop (`16 mm`, `1.20x` clean center crop -> `3360x2520 = 8.47 MP`).
+    public static let ultraWideBaseFocalMM: Double = 16.0
+    public static let ultraWideBaseCrop: Double = 1.20
+
+    /// Smooth rectilinear Ultra-Wide crop curve across `16.0...21.0 mm` (`1.20x` at `16 mm` -> `1.575x` at `21 mm`).
+    public static func ultraWideCrop(forFocalMM focalMM: Double) -> Double {
+        let clamped = min(max(focalMM, ultraWideBaseFocalMM), 21.0)
+        return ultraWideBaseCrop * (clamped / ultraWideBaseFocalMM)
+    }
 
     /// Sensor-native GDC policy (AVCaptureDevice.h:2267):
     /// RAW never receives GDC; disabling GDC on Main/Tele guarantees 1:1 preview-to-RAW FOV AND exact
     /// secondaryNativeResolutionZoomFactors alignment (fixes 44 mm / 1.839x silent crop!).
-    /// Keep GDC enabled ONLY on Ultra-Wide (13 mm) where barrel distortion is optically significant.
+    /// Keep GDC enabled ONLY on Ultra-Wide (rectilinear 16 mm Leica stop via 1.20x center crop + DNG WarpRectilinear)
+    /// where barrel distortion is optically significant so verticals stay straight with zero fisheye bend.
     public static func shouldEnableGDC(for constituent: ConstituentTag) -> Bool {
         constituent == .uw
     }
 
-    /// Low-light Ultra-Wide hysteresis guard: prevents accidental 21..23.8 mm dial slip onto f/2.2 UW
+    /// Low-light Ultra-Wide hysteresis guard: prevents accidental 16.5..23.8 mm dial slip onto f/2.2 UW
     /// (which caused a -28.8 dB SNR collapse in 12.7morn bad1.HEIC!). User can still enter UW deliberately
-    /// by dialing <= 18 mm or tapping the explicit 13 mm preset.
+    /// by dialing <= 16 mm or tapping the explicit 16 mm preset.
     public static func applyLowLightFocalGuard(
         requestedFocalMM: Double,
         explicitPresetTap: Bool,
@@ -928,7 +1021,7 @@ public enum NativeZoomMapper {
         wideNativeFocalMM: Double = 24.0
     ) -> Double {
         guard !explicitPresetTap, ev100 < 3.5 else { return requestedFocalMM }
-        if requestedFocalMM > 18.0 && requestedFocalMM < wideNativeFocalMM {
+        if requestedFocalMM > ultraWideBaseFocalMM && requestedFocalMM < wideNativeFocalMM {
             return wideNativeFocalMM
         }
         return requestedFocalMM
@@ -1009,7 +1102,7 @@ public enum NativeZoomMapper {
             expected = .front
         } else if requestedFocalMM < cal.wideNativeFocalMM - 0.5 {
             expected = .uw
-        } else if cal.virtualTeleSwitchFactor != nil && requestedFocalMM >= cal.teleNativeFocalMM - 1.5 {
+        } else if (cal.virtualTeleSwitchFactor != nil || actualConstituent == .tele) && requestedFocalMM >= cal.teleNativeFocalMM - 1.5 {
             expected = .tele
         } else {
             expected = .main
@@ -1053,12 +1146,15 @@ public enum NativeZoomMapper {
             isNative = false
         } else {
             linearCrop = totalCrop
-            isNative = (totalCrop <= 1.05) && !mismatch
+            let isUltraWideBaseStop = (actualConstituent == .uw && totalCrop <= ultraWideBaseCrop + 0.02)
+            isNative = (totalCrop <= 1.05 || isUltraWideBaseStop) && !mismatch
         }
 
-        let baseMP = is48MPReadout ? 48.0 : 12.0
+        let baseMP = is48MPReadout ? 48.0 : 12.192768 // 4032x3024 native readout (8.47 MP at 1.20x 16mm UW)
         let effMP = baseMP / (linearCrop * linearCrop)
-        let destructive = (actualConstituent != .front) && (!isNative) && (effMP < 6.0 || mismatch)
+        // 35mm on 12MP Main Bayer (1.46x -> 5.73 MP, 2760x2070) and 16mm rectilinear UW (1.20x -> 8.47 MP, 3360x2520)
+        // are crisp intentional Leica stops; only flag destructive crop below 5.0 MP (> 1.56x on 12MP) or on lens mismatch.
+        let destructive = (actualConstituent != .front) && (!isNative) && (effMP < 5.0 || mismatch)
 
         // Horizontal 35mm sensor width = 36 mm => hFOV = 2 * atan(18 / f35) => f_px = (4032/2) / (18/f35) = 112 * f35
         let fPx = 112.0 * max(12.0, effRawFocal)
@@ -1194,92 +1290,118 @@ public enum CapturePolicyPlanner {
             && !isBracketedCapture
     }
 
-    /// Computes physically justified blur-limiting shutter ceiling from the 8 estimators.
-    /// NEVER relaxes shutter based on creative look identity (fixes CaptureQualityController.swift:334-344!).
+    /// Snappy Leica indoor/cafe/night BV- and ISO-driven Bayer RAW burst frame count:
+    ///   - `BV >= 3.0` (Daylight & Lit Indoor / Cafe / Shade): ALWAYS `4` frames (single bracket)
+    ///   - `1.0 <= BV < 3.0` (Dim Indoor / Dusk): `4` frames, upgrading to `8` frames ONLY when `iso >= 640 && isSteady`
+    ///   - `BV < 1.0` (True Dark Night): `12` frames (`3x4`) when steady (`gyro < 0.08 rad/s`), else `8` frames (`2x4`)
+    public static func leicaBurstFrameCount(
+        forBV bv: Double,
+        isSteady: Bool,
+        iso: Float = 100.0
+    ) -> Int {
+        if bv >= 3.0 { return 4 }
+        if bv >= 1.0 { return (iso >= 640.0 && isSteady) ? 8 : 4 }
+        return isSteady ? 12 : 8
+    }
+
+    /// Tightened Leica indoor/cafe/night BV-driven shutter ceiling (steady handheld):
+    ///   - `BV >= 3` (`3 <= BV < 7` & Daylight): `1/60s` Main, `1/40s` UW, `1/100s` Tele
+    ///   - `1 <= BV < 3` (Dim Indoor / Dusk):    `1/40s` Main, `1/25s` UW, `1/80s` Tele
+    ///   - `BV < 1` (Night):                     `1/20s` Main, `1/15s` UW, `1/50s` Tele
+    public static func leicaBVShutterCeiling(for constituent: ConstituentTag, bv: Double) -> Double {
+        if bv >= 3.0 {
+            switch constituent {
+            case .main:  return 1.0 / 60.0
+            case .uw:    return 1.0 / 40.0
+            case .tele:  return 1.0 / 100.0
+            case .front: return 1.0 / 60.0
+            }
+        } else if bv >= 1.0 {
+            switch constituent {
+            case .main:  return 1.0 / 40.0
+            case .uw:    return 1.0 / 25.0
+            case .tele:  return 1.0 / 80.0
+            case .front: return 1.0 / 40.0
+            }
+        } else {
+            switch constituent {
+            case .main:  return 1.0 / 20.0
+            case .uw:    return 1.0 / 15.0
+            case .tele:  return 1.0 / 50.0
+            case .front: return 1.0 / 25.0
+            }
+        }
+    }
+
+    /// Computes tightened Leica BV + gyro-gated OIS shutter ceiling from the 8 estimators:
+    ///   - `BV >= 3` (Daylight / Indoor / Cafe): `1/60s` Main, `1/40s` UW, `1/100s` Tele
+    ///   - `1 <= BV < 3` (Dim Indoor / Dusk):    `1/40s` Main, `1/30s` UW, `1/80s` Tele
+    ///   - `BV < 1` (Night):                     `1/20s` Main, `1/15s` UW, `1/50s` Tele
+    /// Tightens smoothly with gyro velocity via `SystemAMeteringEngine.oisShutterFloor`.
     public static func computeShutterCeiling(
         world: CaptureWorldState,
         userIntent: UserCaptureIntent
     ) -> (ceilingSec: Double, regime: String) {
+        let constituent = world.focalLength.actualConstituent
         let fEff = max(13.0, world.focalLength.effectiveRawFocalMM)
         let ev100 = world.illumination.physicalEV100
+        let bv = Double(world.illumination.brightnessValueBV)
         let cam = world.cameraMotion
         let subj = world.subjectMotion
         let scene = world.sceneMotion
-        let hasOIS = world.focalLength.actualConstituent.hasOpticalStabilization
 
-        // Focal-length tier multipliers: 24-35mm (1.0), 48mm (1.33x), 100mm (2.0x), 200mm (3.2x)
         let focalTier: Int
         if fEff >= 156.0      { focalTier = 3 } // 200mm class
         else if fEff >= 85.0  { focalTier = 2 } // 100mm class
         else if fEff >= 42.0  { focalTier = 1 } // 48mm class
-        else                  { focalTier = 0 } // 13..41mm (Main/UW)
+        else                  { focalTier = 0 } // 18..41mm (Main/UW)
 
-        // 1. Explicit Slow Shutter Mode OR Verified Tripod Stationary (>= 0.8s, zero moving subjects)
+        // 1. Explicit Slow Shutter Mode OR Verified Tripod Stationary (>= 0.8 s, zero moving subjects)
         let noLivingSubjects = !subj.personDetected && !subj.animalDetected && subj.subjectClass == .static
         if userIntent == .explicitSlowShutter && noLivingSubjects && scene.isSceneStatic {
             let slowCaps = [1.0 / 4.0, 1.0 / 10.0, 1.0 / 20.0, 1.0 / 40.0]
             return (slowCaps[focalTier], "explicit_slow_shutter")
         }
-        if cam.isTripodStationary && noLivingSubjects && scene.isSceneStatic && ev100 < 2.5 {
+        if cam.isTripodStationary && noLivingSubjects && scene.isSceneStatic && ev100 < 4.0 {
             let tripodCaps = [1.0 / 10.0, 1.0 / 15.0, 1.0 / 30.0, 1.0 / 60.0]
             return (tripodCaps[focalTier], "verified_tripod_static")
         }
 
-        // 2. Moving Animal / Fast Action (1/250..1/500 s on Main, faster on Tele)
-        if subj.subjectClass == .fast || cam.gyroPeakRadPerSec > 0.35 {
-            if ev100 >= 5.0 {
-                let fastBright = [1.0 / 400.0, 1.0 / 500.0, 1.0 / 640.0, 1.0 / 800.0]
-                return (fastBright[focalTier], "fast_action_bright")
-            } else {
-                let fastDim = [1.0 / 250.0, 1.0 / 320.0, 1.0 / 500.0, 1.0 / 640.0]
-                return (fastDim[focalTier], "fast_action_freeze")
-            }
+        // 2. Tightened Leica BV Shutter Table intersected with continuous gyro-gated OIS floor:
+        //    Guarantees crisp indoor/cafe/night shutters while tightening further when camera moves.
+        let effectiveGyro = 0.75 * cam.gyroRMSRadPerSec + 0.25 * cam.gyroPeakRadPerSec
+        let bvCeiling = leicaBVShutterCeiling(for: constituent, bv: bv)
+        let oisFloor = SystemAMeteringEngine.oisShutterFloor(
+            for: constituent,
+            focalMM: fEff,
+            gyroRadPerSec: effectiveGyro
+        )
+        let combinedCeiling = min(bvCeiling, oisFloor)
+
+        // In bright daylight (EV100 >= 7.0) with confirmed moving subject, allow gentle motion tightening
+        // within the gyro-fast envelope (never forcing 1/250s-1/640s in dim/night scenes!).
+        if ev100 >= 7.0 && subj.subjectClass >= .walking {
+            let fastEnvelope = SystemAMeteringEngine.oisShutterFloor(
+                for: constituent,
+                focalMM: fEff,
+                gyroRadPerSec: subj.subjectClass == .fast ? 0.60 : 0.35
+            )
+            return (min(combinedCeiling, fastEnvelope), subj.subjectClass == .fast ? "leica_daylight_fast" : "leica_daylight_walking")
         }
 
-        // 3. Walking Person / Active Motion — Explicit Blur-Pixel Budget vs. ISO Headroom:
-        //    For a 1.4 m/s crossing walker at 5 m on Main 6.765 mm (2.44 um binned pitch -> 776 px/s):
-        //      - 1/320 s => ~2.4 px blur (crisp 1:1) whenever ISO stays within soft ceiling (<= 3200, EV100 >= 5.0)
-        //      - 1/250 s => ~3.1 px crossing / ~1.5 px oblique whenever person detected or EV100 >= 2.5 (<= 1 EV below hard cap)
-        //      - 1/160 s -> 1/125 s floor ONLY in dark night (EV100 < 2.5 / BV < -2.5) to avoid >2 EV photon starvation!
-        if subj.subjectClass == .walking || cam.gyroPeakRadPerSec > 0.18 {
-            if ev100 >= 5.0 {
-                // Bright indoor/daylight walking: ISO <= 3200 soft ceiling permits <= 2.5 px 1:1 crisp freeze
-                let walkCrisp = [1.0 / 320.0, 1.0 / 400.0, 1.0 / 500.0, 1.0 / 640.0]
-                return (walkCrisp[focalTier], "walking_subject_2px_budget")
-            } else if ev100 >= 2.5 || (subj.personDetected && ev100 >= 2.0 && world.noise.noiseRisk0to1 < 0.78) {
-                // Dim street / interior walking: hold >= 1/250 s on Main (~3.1 px crossing, ~1.5 px oblique) while ISO headroom allows
-                let walkDim250 = [1.0 / 250.0, 1.0 / 320.0, 1.0 / 400.0, 1.0 / 500.0]
-                return (walkDim250[focalTier], "walking_subject_dim_250")
-            } else if ev100 >= 1.2 {
-                // Low-light night street (BV -3.8..-2.5): 1/160 s balances 4.8 px crossing blur vs >1.5 EV photon starvation
-                let walkLow = [1.0 / 160.0, 1.0 / 200.0, 1.0 / 250.0, 1.0 / 400.0]
-                return (walkLow[focalTier], "walking_subject_lowlight_160")
-            } else {
-                // Very dark night (BV < -3.8, e.g. Studio v81 220838/221015): 1/125 s hard motion floor (never 1/15 s!)
-                let walkNight = [1.0 / 125.0, 1.0 / 160.0, 1.0 / 250.0, 1.0 / 400.0]
-                return (walkNight[focalTier], "walking_subject_night_floor")
-            }
+        let regime: String
+        if effectiveGyro > 0.25 {
+            regime = "leica_gyro_active"
+        } else if bv >= 7.0 {
+            regime = "leica_daylight"
+        } else if bv >= 3.0 {
+            regime = "leica_indoor_cafe"
+        } else if bv >= 1.0 {
+            regime = "leica_dim_indoor"
+        } else {
+            regime = "leica_night"
         }
-
-        // 4. Subtle Subject / Person Standing (hold >= 1/100..1/125 s on Main)
-        if subj.subjectClass == .slow || subj.personDetected || !cam.isHandSteady {
-            if ev100 >= 2.0 {
-                let slowBright = [1.0 / 125.0, 1.0 / 160.0, 1.0 / 200.0, 1.0 / 320.0]
-                return (slowBright[focalTier], "subtle_subject_guard")
-            } else {
-                let slowDark = [1.0 / 100.0, 1.0 / 125.0, 1.0 / 200.0, 1.0 / 320.0]
-                return (slowDark[focalTier], "subtle_subject_night_guard")
-            }
-        }
-
-        // 5. Demonstrably Static Handheld Scene (zero moving subjects, steady hands)
-        let staticBase = [1.0 / 60.0, 1.0 / 80.0, 1.0 / 125.0, 1.0 / 250.0]
-        if ev100 < 2.0 && hasOIS && cam.gyroRMSRadPerSec < 0.05 && noLivingSubjects && scene.isSceneStatic {
-            // Strictly capped 1-stop OIS relaxation (1/30 s floor on Main — NEVER 1/15 s handheld!)
-            let oisRelax = [1.0 / 30.0, 1.0 / 50.0, 1.0 / 60.0, 1.0 / 125.0]
-            return (oisRelax[focalTier], "static_handheld_1stop_ois")
-        }
-        return (staticBase[focalTier], "static_handheld_baseline")
+        return (combinedCeiling, regime)
     }
 
     /// Evaluates strict 6-condition gate for 48MP ProRAW vs 12MP Quad-Bayer binned baseline.
@@ -1316,7 +1438,11 @@ public enum CapturePolicyPlanner {
         return (true, "48mp_verified_bright_static_native")
     }
 
-    /// Master 4-Mode Capture Policy Planner balancing ProRAW fusion vs .speed motion freeze.
+    /// Master Capture Policy Planner:
+    /// Defaults 100% to multi-frame Bayer RAW burst across ALL 3 physical rear lenses (Main 24/28/35/48mm,
+    /// rectilinear UW 18mm at 1.38x crop, Tele 100mm) and ALL lighting regimes whenever `bayerRAWAvailable`
+    /// and `userIntent != .highRes48MP`.
+    /// Falls back to `.proRAW12`/`.proRAW48` ONLY when explicitly requested or when Bayer RAW is unsupported (e.g., front camera).
     public static func planCapture(
         world: CaptureWorldState,
         userIntent: UserCaptureIntent,
@@ -1349,52 +1475,16 @@ public enum CapturePolicyPlanner {
         )
 
         // Bounded AF wait scales inversely with subject urgency so fast subjects aren't missed
+        // while static scenes settle cleanly (up to 220 ms) before firing multi-frame brackets.
         let maxAFWaitMs: Double
         switch world.subjectMotion.subjectClass {
         case .fast:    maxAFWaitMs = 0.0
-        case .walking: maxAFWaitMs = 55.0
-        case .slow:    maxAFWaitMs = 100.0
-        case .static:  maxAFWaitMs = 140.0
+        case .walking: maxAFWaitMs = 80.0
+        case .slow:    maxAFWaitMs = 150.0
+        case .static:  maxAFWaitMs = 220.0
         }
 
-        // Mode 3: GUARANTEED MOTION-FREEZE .speed (+ Custom Exposure when dim & supported!)
-        //   - Fast action (`subjectClass == .fast` or heavy shake `gyroPeak > 0.35`) in ANY light ->
-        //     fall back cleanly to stripped 12MP ProRAW `.speed` (never multi-frame Bayer burst or .quality fusion).
-        //   - Walking / camera shake in dim/night light (`EV100 < 5.5`) -> `.speedCustomLocked` with custom shutter+ISO.
-        let isFastAction = (world.subjectMotion.subjectClass == .fast || world.cameraMotion.gyroPeakRadPerSec > 0.35)
-        let needsDimMotionFreeze = (world.subjectMotion.subjectClass >= .walking || world.cameraMotion.gyroPeakRadPerSec > 0.22)
-                                && (world.illumination.physicalEV100 < 5.5)
-        if isFastAction || needsDimMotionFreeze {
-            // Compute honest ISO for target shutter, clamped strictly to sensor's hard ISO ceiling
-            let neededISO = currentDeviceISO * Float(max(1e-5, currentDeviceExposureSec) / max(1e-5, clampedCeiling))
-            let hardCeiling = min(deviceMaxISO, world.focalLength.actualConstituent.hardISOCeiling)
-            let targetISO = max(deviceMinISO, min(hardCeiling, neededISO))
-            let useCustom = supportsCustomExposureOnDevice && needsDimMotionFreeze
-
-            // Fall back cleanly to stripped 12MP ProRAW `.speed` (or single-frame Bayer RAW when explicitly preferred / ProRAW absent)
-            let useBayer = preferBayerForNightSpeedFreeze && bayerRAWAvailable && world.crop.totalCropFrom1xOptical <= 1.05
-            let fmt: CaptureFormatPreference = useBayer ? .bayerRAW : (proRAWAvailable ? .proRAW12 : (bayerRAWAvailable ? .bayerRAW : .heic))
-
-            return CaptureExecutionPlan(
-                executionMode: .speedCustomLocked,
-                formatPreference: fmt,
-                prioritization: .speed,
-                targetShutterCeilingSec: clampedCeiling,
-                useCustomLockedExposure: useCustom,
-                customExposureDurationSec: useCustom ? clampedCeiling : nil,
-                customISO: useCustom ? targetISO : nil,
-                use48MP: false,
-                resolutionReason: "12mp_motion_freeze_speed",
-                maxAFWaitMs: maxAFWaitMs,
-                requestPairedCompanion: diagnosticsEnabled && !useBayer,
-                bayerBurstFrameCount: 1,
-                policyReason: isFastAction
-                    ? "fast_action_speed_proraw(\(shutterRegime),EV100=\(String(format: "%.1f", world.illumination.physicalEV100)),custom=\(useCustom))"
-                    : "motion_freeze_speed(\(shutterRegime),EV100=\(String(format: "%.1f", world.illumination.physicalEV100)),custom=\(useCustom))"
-            )
-        }
-
-        // Explicit 48MP ProRAW: honor only when explicitly requested AND all 6 gates pass
+        // 1. Explicit 48MP ProRAW: honor only when explicitly requested AND all 6 gates pass
         if userIntent == .highRes48MP && res.use48MP && proRAWAvailable {
             return CaptureExecutionPlan(
                 executionMode: .proRAWQuality,
@@ -1413,16 +1503,19 @@ public enum CapturePolicyPlanner {
             )
         }
 
-        // DEFAULT MODE (Mode 4 Promoted): 6-Frame Hasinoff SIGGRAPH 2016 Hanning Tile-Blended Bayer RAW Burst
-        // Default capture mode for 1x static/handheld shots (`crop <= 1.05`, `subjectClass != .fast`, `thermal != .critical`).
-        // Bypasses Apple Deep Fusion / Smart HDR / baked sharpening 100% with +1.5..+2.5 EV SNR gain.
-        let bayerBurstEligible = bayerRAWAvailable
-            && world.crop.totalCropFrom1xOptical <= 1.05
-            && world.subjectMotion.subjectClass != .fast
-            && thermal != .critical
-            && userIntent != .explicitSlowShutter
-        if bayerBurstEligible {
-            let burstCount = Self.defaultBayerBurstFrameCount
+        // 2. SYSTEM A DEFAULT (100% Universal Bayer RAW Burst):
+        //    Active across ALL 3 physical lenses (Main 24/28/35/48mm, rectilinear UW 18mm @ 1.38x crop, Tele 100mm)
+        //    and ALL lighting regimes with tightened Leica BV-scaled burst counts (4 / 8 / 12).
+        //    NEVER blocks 18mm (1.38x UW crop) or any lens crop from .bayerBurst.
+        if bayerRAWAvailable {
+            let bv = Double(world.illumination.brightnessValueBV)
+            let effectiveGyro = 0.75 * world.cameraMotion.gyroRMSRadPerSec + 0.25 * world.cameraMotion.gyroPeakRadPerSec
+            let isSteady = effectiveGyro < 0.08
+            let burstCount = leicaBurstFrameCount(
+                forBV: bv,
+                isSteady: isSteady,
+                iso: world.noise.predictedSingleFrameISO
+            )
             return CaptureExecutionPlan(
                 executionMode: .bayerBurst,
                 formatPreference: .bayerBurst,
@@ -1432,52 +1525,17 @@ public enum CapturePolicyPlanner {
                 customExposureDurationSec: nil,
                 customISO: nil,
                 use48MP: false,
-                resolutionReason: "12mp_bayer_burst_default",
+                resolutionReason: "12mp_systemA_bayer_burst",
                 maxAFWaitMs: maxAFWaitMs,
                 requestPairedCompanion: false,
                 bayerBurstFrameCount: burstCount,
-                policyReason: userIntent == .pureBayerBurst
-                    ? "pure_bayer_burst(\(burstCount)x,\(shutterRegime))"
-                    : "default_bayer_burst(\(burstCount)x,\(shutterRegime))"
+                policyReason: "systemA_bayer_burst(\(burstCount)f,\(world.focalLength.actualConstituent.rawValue),\(shutterRegime),BV=\(String(format: "%.1f", bv)))"
             )
         }
 
-        // Clean Fallback to Stripped 12MP ProRAW (`localToneMapAmount = 0`, `sharpnessAmount = 0` in System B)
-        // for zoom (`> 1.05x`), thermal throttling (`.critical`), explicit slow shutter, or devices without Bayer RAW.
-        let fallbackTag: String
-        if thermal == .critical {
-            fallbackTag = "thermal_critical"
-        } else if world.crop.totalCropFrom1xOptical > 1.05 {
-            fallbackTag = String(format: "zoom_%.2fx", world.crop.totalCropFrom1xOptical)
-        } else if !bayerRAWAvailable {
-            fallbackTag = "no_bayer_raw"
-        } else {
-            fallbackTag = userIntent.rawValue
-        }
-
-        // Mode 1: High-Fidelity Static / Bright Daylight Stripped 12MP ProRAW .quality
-        let safeForQualityFusion = (world.subjectMotion.subjectClass == .static && world.sceneMotion.isSceneStatic && (world.cameraMotion.isHandSteady || world.cameraMotion.isTripodStationary))
-                                || (world.illumination.physicalEV100 >= 9.0)
-        if proRAWAvailable && safeForQualityFusion && thermal != .critical {
-            return CaptureExecutionPlan(
-                executionMode: .proRAWQuality,
-                formatPreference: .proRAW12,
-                prioritization: .quality,
-                targetShutterCeilingSec: clampedCeiling,
-                useCustomLockedExposure: false,
-                customExposureDurationSec: nil,
-                customISO: nil,
-                use48MP: false,
-                resolutionReason: res.reason,
-                maxAFWaitMs: maxAFWaitMs,
-                requestPairedCompanion: diagnosticsEnabled,
-                bayerBurstFrameCount: 1,
-                policyReason: "proraw12_fallback_quality(\(fallbackTag),\(shutterRegime))"
-            )
-        }
-
-        // Mode 2: Balanced Stripped 12MP ProRAW (zoom, moderate light, or thermal throttling -> .speed)
-        let fmt: CaptureFormatPreference = proRAWAvailable ? .proRAW12 : (bayerRAWAvailable ? .bayerRAW : .heic)
+        // 3. Hardware Fallback (Bayer RAW genuinely unsupported on active device, e.g., front camera)
+        let fallbackTag = "no_bayer_raw_\(world.focalLength.actualConstituent.rawValue.lowercased())"
+        let fmt: CaptureFormatPreference = proRAWAvailable ? .proRAW12 : .heic
         let prio: CapturePrioritizationLevel = proRAWAvailable ? (thermal == .critical ? .speed : .balanced) : .speed
         return CaptureExecutionPlan(
             executionMode: .proRAWBalanced,
@@ -1492,7 +1550,7 @@ public enum CapturePolicyPlanner {
             maxAFWaitMs: maxAFWaitMs,
             requestPairedCompanion: diagnosticsEnabled && proRAWAvailable,
             bayerBurstFrameCount: 1,
-            policyReason: "proraw12_fallback_balanced(\(fallbackTag),\(shutterRegime))"
+            policyReason: "proraw_or_heic_fallback(\(fallbackTag),\(shutterRegime))"
         )
     }
 }
@@ -1894,6 +1952,35 @@ public extension DefinitiveCaptureEngine {
         )
     }
 
+    /// Probes whether the physical wide-angle camera supports true native >=12MP 48mm (2x) non-ProRAW Bayer RAW.
+    ///
+    /// Verified iPhoneOS 26.5 SDK / hardware constraint (`AVCapturePhotoOutput.h:84-86`):
+    ///   1. Non-ProRAW Bayer RAW (`AVCapturePhotoOutput.isBayerRAWPixelFormat`) requires BOTH `device.videoZoomFactor`
+    ///      and `connection.videoScaleAndCropFactor` to be `1.0` (setting `videoZoomFactor = 2.0` to engage
+    ///      `secondaryNativeResolutionZoomFactors` throws `NSInvalidArgumentException`).
+    ///   2. Apple restricts non-ProRAW Bayer RAW readout on current iPhone Pro hardware to 12MP quad-binned
+    ///      (`4032x3024`) even when `activeFormat.supportedMaxPhotoDimensions` includes `8064x6048` (ProRAW/HEIF-only).
+    /// Therefore, a 2x software crop of 12MP Bayer RAW collapses to 3.0 MP (`2016x1512`). This probe returns `false`
+    /// on current 12MP-capped Bayer hardware so System A `.pureRAW` caps Main at crisp 35mm (`5.7 MP`), and will only
+    /// enable 48mm Bayer if a future OS/sensor exposes true >=40MP remosaiced non-ProRAW Bayer or zoom-capable 2x Bayer.
+    static func supportsNative12MP48mmBayer(
+        wideDevice: AVCaptureDevice?,
+        photoOutput: AVCapturePhotoOutput? = nil
+    ) -> Bool {
+        guard let wide = wideDevice else { return false }
+        let format = wide.activeFormat
+        let has2xSecondaryZoom = format.secondaryNativeResolutionZoomFactors.contains { abs(Double($0) - 2.0) <= 0.08 }
+        let has48MPPhotoDims = format.supportedMaxPhotoDimensions.contains { Int($0.width) * Int($0.height) >= 40_000_000 }
+        let hasNonProRAWBayer = photoOutput?.availableRawPhotoPixelFormatTypes.contains {
+            !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) && AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+        } ?? false
+        _ = (has2xSecondaryZoom, has48MPPhotoDims, hasNonProRAWBayer)
+        // Current iOS SDK rule: `secondaryNativeResolutionZoomFactors` cannot be used with `isBayerRAWPixelFormat`
+        // (videoZoomFactor != 1.0 throws NSInvalidArgumentException), and 48MP `supportedMaxPhotoDimensions` is
+        // ProRAW/HEIF-only (non-ProRAW Bayer RAW stays 12MP binned).
+        return false
+    }
+
     static func constituentTag(for device: AVCaptureDevice) -> ConstituentTag {
         if device.position == .front { return .front }
         let active = device.activePrimaryConstituent ?? device
@@ -1916,12 +2003,19 @@ public extension DefinitiveCaptureEngine {
         let device = input.device
         let tag = Self.constituentTag(for: device)
 
-        // Probe candidate 4:3 10-bit HLG formats only if requested; verify ProRAW stays supported!
+        // Probe candidate 4:3 10-bit HLG formats only if requested; verify BOTH non-ProRAW Bayer RAW
+        // (for rear physical sensors) AND slow OIS exposure support (<= 30fps, never 120/240fps!) stay intact.
         var selection = PreviewFormatSelection(
             tier: 2, selectedCandidateIndex: nil, colorSpaceName: "P3_D65",
             enableVideoHDR: false, enableGlobalToneMapping: false,
             reason: "tier2_photo_preset_8bit_420f_p3_deterministic"
         )
+
+        let supportsNonProRAWBayer: () -> Bool = {
+            photoOutput.availableRawPhotoPixelFormatTypes.contains {
+                !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
+            }
+        }
 
         if preferHighLatitudeHLG {
             let candidates: [PreviewFormatCandidate] = device.formats.enumerated().compactMap { idx, fmt in
@@ -1934,6 +2028,16 @@ public extension DefinitiveCaptureEngine {
                 guard fmt.supportedColorSpaces.contains(.HLG_BT2020) else { return nil }
                 let maxP = fmt.supportedMaxPhotoDimensions.max { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
                 guard let maxP, maxP.width >= 4000, maxP.height >= 3000 else { return nil }
+
+                // Reject 120/240fps high-speed formats that clamp activeMaxExposureDuration!
+                let ranges = fmt.videoSupportedFrameRateRanges
+                let hasStandardFPS = ranges.contains { $0.minFrameRate <= 30.0 && $0.maxFrameRate <= 60.0 }
+                guard hasStandardFPS else { return nil }
+                let maxExpSec = fmt.maxExposureDuration.seconds
+                if maxExpSec.isFinite && maxExpSec > 0 && maxExpSec < 0.08 {
+                    return nil
+                }
+
                 return PreviewFormatCandidate(
                     index: idx,
                     videoWidth: Int(dims.width), videoHeight: Int(dims.height),
@@ -1946,20 +2050,32 @@ public extension DefinitiveCaptureEngine {
                     proRAWConfirmedInSession: true
                 )
             }
-            let trial = PreviewFormatProbe.selectBestFormat(candidates: candidates, preferHighLatitudeHLG: true)
+
+            // Prefer formats that allow minFrameRate <= 15 fps & maxExposureDuration >= 0.10 s for OIS slow shutters
+            let oisReadyCandidates = candidates.filter { cand in
+                let fmt = device.formats[cand.index]
+                let minFPS = fmt.videoSupportedFrameRateRanges.map(\.minFrameRate).min() ?? 30.0
+                let maxExp = fmt.maxExposureDuration.seconds
+                return minFPS <= 15.0 && (!maxExp.isFinite || maxExp >= 0.10)
+            }
+            let rankedCandidates = oisReadyCandidates.isEmpty ? candidates : oisReadyCandidates
+
+            let trial = PreviewFormatProbe.selectBestFormat(candidates: rankedCandidates, preferHighLatitudeHLG: true)
             if trial.tier == 1, let idx = trial.selectedCandidateIndex, idx < device.formats.count {
                 if (try? device.lockForConfiguration()) != nil {
                     device.activeFormat = device.formats[idx]
                     device.activeColorSpace = .HLG_BT2020
                     device.unlockForConfiguration()
                 }
-                if photoOutput.isAppleProRAWSupported {
+                let bayerOK = (tag == .front) || supportsNonProRAWBayer()
+                let proRAWOK = (tag == .front) || photoOutput.isAppleProRAWSupported
+                if bayerOK && proRAWOK {
                     selection = trial
                     videoOutput.videoSettings = [
                         kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
                     ]
                 } else {
-                    // Revert cleanly to guaranteed Tier 2 if ProRAW disappeared on that HLG format
+                    // Revert cleanly to guaranteed Tier 2 (.photo preset) if Bayer RAW or ProRAW disappeared
                     if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
                 }
             }
@@ -1986,19 +2102,54 @@ public extension DefinitiveCaptureEngine {
                     device.isVideoHDREnabled = false
                 }
             }
-            // NEVER enable globalToneMappingEnabled in ProRAW mode (disables all still fusion!)
+
+            // Allow slow OIS exposure durations (1/15 s - 1/10 s) by never locking high preview FPS
+            // and permitting activeVideoMaxFrameDuration down to 1/10 s (or format's longest supported frame duration).
+            let ranges = device.activeFormat.videoSupportedFrameRateRanges
+            if selection.tier == 2 {
+                device.activeVideoMinFrameDuration = .invalid
+                device.activeVideoMaxFrameDuration = .invalid
+            } else if let slowestRange = ranges.min(by: { $0.minFrameRate < $1.minFrameRate }) {
+                let targetMax = CMTime(value: 1, timescale: 10) // 1/10 s headroom for 1/12 s UW & 1/15 s Main
+                let chosenMax: CMTime
+                if CMTimeCompare(targetMax, slowestRange.minFrameDuration) >= 0
+                    && CMTimeCompare(targetMax, slowestRange.maxFrameDuration) <= 0 {
+                    chosenMax = targetMax
+                } else {
+                    chosenMax = slowestRange.maxFrameDuration
+                }
+                let targetMin = CMTime(value: 1, timescale: 60) // Smooth up to 60 fps preview when format supports it
+                let clampedMin: CMTime
+                if CMTimeCompare(targetMin, slowestRange.minFrameDuration) >= 0
+                    && CMTimeCompare(targetMin, chosenMax) <= 0 {
+                    clampedMin = targetMin
+                } else {
+                    clampedMin = slowestRange.minFrameDuration
+                }
+                device.activeVideoMinFrameDuration = clampedMin
+                device.activeVideoMaxFrameDuration = chosenMax
+            } else {
+                device.activeVideoMinFrameDuration = .invalid
+                device.activeVideoMaxFrameDuration = .invalid
+            }
+
+            // NEVER enable globalToneMappingEnabled in RAW/ProRAW mode (disables still fidelity!)
             if device.activeFormat.isGlobalToneMappingSupported && device.isGlobalToneMappingEnabled {
                 device.isGlobalToneMappingEnabled = false
             }
-            // Disable GDC on Main/Tele for 1:1 preview-to-RAW FOV & exact secondaryNativeResolutionZoomFactors
+            // Disable GDC on Main/Tele for 1:1 preview-to-RAW FOV & exact secondaryNativeResolutionZoomFactors;
+            // explicitly enable GDC on Ultra-Wide (.uw / .builtInUltraWideCamera) after setting activeFormat
+            // so the live 16mm rectilinear preview has straight verticals and zero fisheye bend.
             if device.isGeometricDistortionCorrectionSupported {
-                device.isGeometricDistortionCorrectionEnabled = NativeZoomMapper.shouldEnableGDC(for: tag)
+                let enableGDC = (device.deviceType == .builtInUltraWideCamera) || NativeZoomMapper.shouldEnableGDC(for: tag)
+                device.isGeometricDistortionCorrectionEnabled = enableGDC
             }
             device.unlockForConfiguration()
         }
 
         lock.withLock { activePreviewTier = selection.tier }
-        Self.log.notice("SystemA preview configured: \(selection.reason, privacy: .public) GDC=\(NativeZoomMapper.shouldEnableGDC(for: tag))")
+        let gdcActive = (device.deviceType == .builtInUltraWideCamera) || NativeZoomMapper.shouldEnableGDC(for: tag)
+        Self.log.notice("SystemA preview configured: \(selection.reason, privacy: .public) GDC=\(gdcActive) bayerRAW=\(supportsNonProRAWBayer())")
         return selection
     }
 

@@ -43,19 +43,49 @@ struct GalleryView: View {
                             Button {
                                 haptics.selectionChanged()
                                 if selecting {
+                                    guard !shot.isFinalizing else { return }
                                     if selected.remove(shot.id) == nil { selected.insert(shot.id) }
                                 } else {
                                     opened = shot
                                 }
                             } label: {
-                                Thumb(url: library.thumb(shot.id), version: shot.version, aspectRatio: 3 / 4)
+                                Thumb(url: library.thumb(shot.id),
+                                      version: shot.version,
+                                      directImage: library.provisionalPreviewImage(for: shot.id),
+                                      aspectRatio: 3 / 4)
                                     .overlay(alignment: .bottomTrailing) {
                                         if selecting {
-                                            Image(systemName: selected.contains(shot.id) ? "checkmark.circle.fill" : "circle")
-                                                .font(.system(size: 20, weight: .semibold))
-                                                .foregroundStyle(selected.contains(shot.id) ? StudioTheme.amber : .white)
-                                                .background(.black.opacity(0.45), in: Circle())
-                                                .padding(7)
+                                            if shot.isFinalizing {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                    .tint(StudioTheme.amber)
+                                                    .scaleEffect(0.78)
+                                                    .padding(5)
+                                                    .background(.black.opacity(0.65), in: Circle())
+                                                    .padding(6)
+                                            } else {
+                                                Image(systemName: selected.contains(shot.id) ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 20, weight: .semibold))
+                                                    .foregroundStyle(selected.contains(shot.id) ? StudioTheme.amber : .white)
+                                                    .background(.black.opacity(0.45), in: Circle())
+                                                    .padding(7)
+                                            }
+                                        } else if shot.isFinalizing {
+                                            HStack(spacing: 4) {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                    .tint(StudioTheme.amber)
+                                                    .scaleEffect(0.72)
+                                                Text("RAW")
+                                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                                    .tracking(0.5)
+                                                    .foregroundStyle(StudioTheme.ivory)
+                                            }
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 3)
+                                            .background(.black.opacity(0.65), in: Capsule())
+                                            .overlay(Capsule().stroke(StudioTheme.amber.opacity(0.35), lineWidth: 0.6))
+                                            .padding(6)
                                         } else if shot.isVideo {
                                             HStack(spacing: 3) {
                                                 Image(systemName: "play.fill")
@@ -73,7 +103,7 @@ struct GalleryView: View {
                                         }
                                     }
                                     .overlay {
-                                        if selecting && selected.contains(shot.id) {
+                                        if selecting && !shot.isFinalizing && selected.contains(shot.id) {
                                             Rectangle()
                                                 .stroke(StudioTheme.amber, lineWidth: 2)
                                         }
@@ -82,10 +112,10 @@ struct GalleryView: View {
                             .buttonStyle(.plain)
                             .disabled(saving)
                             .matchedTransitionSource(id: shot.id, in: zoomNamespace)
-                            .accessibilityLabel(shot.isVideo ? "Video" : "Photo")
+                            .accessibilityLabel(shot.isVideo ? "Video" : (shot.isFinalizing ? "Developing RAW photo" : "Photo"))
                             .accessibilityAddTraits(selected.contains(shot.id) ? .isSelected : [])
                             .task(id: shot.version) {
-                                if !shot.isVideo, (shot.version == .distantPast || library.needsVersionUpgrade(shot.id)) {
+                                if !shot.isVideo, !shot.isFinalizing, (shot.version == .distantPast || library.needsVersionUpgrade(shot.id)) {
                                     await library.ensureThumbnail(shot.id)
                                 }
                             }
@@ -111,8 +141,9 @@ struct GalleryView: View {
             }
 
             if selecting {
-                let dngs = library.shots
-                    .filter { selected.contains($0.id) && !$0.isVideo }
+                let exportableSelected = library.shots.filter { selected.contains($0.id) && !$0.isFinalizing }
+                let dngs = exportableSelected
+                    .filter { !$0.isVideo }
                     .map { library.raw($0.id) }
                     .filter { $0.pathExtension.lowercased() == "dng" }
 
@@ -126,9 +157,9 @@ struct GalleryView: View {
                             }
                         }
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(selected.isEmpty ? StudioTheme.muted : StudioTheme.ivory)
+                        .foregroundStyle(exportableSelected.isEmpty ? StudioTheme.muted : StudioTheme.ivory)
                     }
-                    .disabled(selected.isEmpty || saving)
+                    .disabled(exportableSelected.isEmpty || saving)
 
                     ShareLink(items: dngs) {
                         Text("Share RAW")
@@ -209,8 +240,10 @@ struct GalleryView: View {
                 importing = true
                 for item in items {
                     guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-                    let source = CGImageSourceCreateWithData(data as CFData, nil)
-                    let format = source.flatMap(CGImageSourceGetType).flatMap { UTType($0 as String) }
+                    let format: UTType? = await Task.detached(priority: .userInitiated) {
+                        let source = CGImageSourceCreateWithData(data as CFData, nil)
+                        return source.flatMap(CGImageSourceGetType).flatMap { UTType($0 as String) }
+                    }.value
                     await library.importPhoto(data, format: format)
                 }
                 picks = []
@@ -227,9 +260,18 @@ struct GalleryView: View {
                     .foregroundStyle(StudioTheme.ivory)
                 let count = library.shots.count
                 let vidCount = library.videoCount
+                let rawFormatLabel: String = {
+                    guard DefinitiveEngine.isActive else { return "RAW" }
+                    if let firstPhoto = library.shots.first(where: { !$0.isVideo }),
+                       let fmt = library.recipe(firstPhoto.id).captureProvenanceV9?.captureFormat.lowercased() {
+                        if fmt.contains("linear") { return "LINEAR RAW" }
+                        if fmt.contains("proraw") { return "RAW DNG" }
+                    }
+                    return "BAYER RAW"
+                }()
                 let subtitle = vidCount > 0
                     ? "\(count) ITEMS  ·  \(vidCount) VIDEO\(vidCount == 1 ? "" : "S")"
-                    : "\(count) PHOTOGRAPH\(count == 1 ? "" : "S")  ·  PRO RAW"
+                    : "\(count) PHOTOGRAPH\(count == 1 ? "" : "S")  ·  \(rawFormatLabel)"
                 Text(subtitle)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
                     .tracking(0.8)
@@ -290,9 +332,9 @@ struct GalleryView: View {
     }
 
     private func saveSelection() async {
-        guard !saving, !selected.isEmpty else { return }
+        let shotsToSave = library.shots.filter { selected.contains($0.id) && !$0.isFinalizing }
+        guard !saving, !shotsToSave.isEmpty else { return }
         saving = true
-        let shotsToSave = library.shots.filter { selected.contains($0.id) }
         let total = shotsToSave.count
         saveProgress = (0, total)
         defer {
@@ -312,9 +354,7 @@ struct GalleryView: View {
                     if shot.isVideo {
                         chunkVideos.append(library.raw(shot.id))
                     } else {
-                        let res = (DefinitiveEngine.isActive || PhotoEngineV5.isFinalMode)
-                            ? await library.ensureHEIF10ExportFile(for: shot.id)
-                            : await library.ensureExportFile(for: shot.id)
+                        let res = await library.ensureHEIF10ExportFile(for: shot.id)
                         guard let res else {
                             let r = library.recipe(shot.id)
                             throw r.profile == nil ? PhotoExport.Failure.legacy : PhotoExport.Failure.render
@@ -373,7 +413,7 @@ private struct PhotoBrowser: View {
     private func prefetchNeighbors(for currentID: String) {
         let shots = library.shots
         guard let index = shots.firstIndex(where: { $0.id == currentID }) else { return }
-        // Preheat i-2..i+2 crisp 1600px Display P3 images into RAM (<4ms ImageIO decode, zero RAW decode!)
+        // Preheat i-2..i+2 crisp 2400px Display P3 images into RAM (<4ms ImageIO decode, zero RAW decode!)
         for offset in [0, 1, -1, 2, -2] {
             let idx = index + offset
             if shots.indices.contains(idx) {
@@ -703,7 +743,6 @@ struct PhotoView: View {
     @State private var displayedRecipe: Recipe?
     @State private var fullSize: CGSize?
     @State private var focal35: Int?
-    @State private var focusDistanceM: Float?
     @State private var loaded = false
     @State private var tool = Tool.film
     @State private var exporting = false
@@ -721,20 +760,21 @@ struct PhotoView: View {
         case film = "Look"
         case pad = "Pad"
         case light = "Light"
-        case optics = "Focus"
         case tone = "Tone"
         case color = "Color"
     }
-    enum LightMask: String, CaseIterable { case sky = "SKY", subject = "SUBJECT", ground = "GROUND" }
-    @State private var activeLightMask: LightMask = .sky
     @State private var previews: [String: UIImage] = [:]
+    @State private var renderingPreviews = false
     @State private var displayImage: UIImage?
     @State private var thumbnail: UIImage?
 
+    private static let v5SourceURLKey = "BetterCamV5SourceURL"
+    private static let v5IsRAWKey = "BetterCamV5IsRAW"
+
     private var visibleTools: [Tool] {
         recipe.v9Look != nil
-            ? [.film, .pad, .light, .optics, .tone, .color]
-            : [.film, .light, .optics, .tone, .color]
+            ? [.film, .pad, .light, .tone, .color]
+            : [.film, .light, .tone, .color]
     }
 
     private var hasPadOffset: Bool {
@@ -742,7 +782,12 @@ struct PhotoView: View {
     }
 
     private let selectHaptic = UISelectionFeedbackGenerator()
-    private var shotVersion: Date? { library.shots.first { $0.id == id }?.version }
+    private var currentShot: Library.Shot? { library.shots.first { $0.id == id } }
+    private var shotVersion: Date? { currentShot?.version }
+    private var shotIsFinalizing: Bool { currentShot?.isFinalizing ?? false }
+    private var isDevelopingRaw: Bool {
+        shotIsFinalizing || (image == nil && (library.isProcessing(id) || shotVersion == .distantPast))
+    }
     private var quickImage: UIImage? {
         displayImage
             ?? library.cachedDisplayImage(for: id)
@@ -753,16 +798,12 @@ struct PhotoView: View {
         recipe.engine == 3 && library.raw(id).pathExtension == "dng" ? recipe.baseExposure + Look.rawCompensation : 0
     }
     private var canExport: Bool {
-        recipe.profile != nil && !exporting && !deleted && (image != nil || quickImage != nil)
+        !shotIsFinalizing && !library.isProcessing(id) && recipe.profile != nil && !exporting && !deleted && (image != nil || quickImage != nil)
     }
 
     private var specSubtitle: String {
         var parts: [String] = []
         if let f = focal35 { parts.append("\(f)MM") }
-        let ap = recipe.effectiveOpticsAperture
-        if ap > 0.5 {
-            parts.append(String(format: "f/%.1f", ap))
-        }
         if let s = fullSize {
             let mp = Int((s.width * s.height / 1_000_000).rounded())
             parts.append("\(mp)MP")
@@ -770,15 +811,16 @@ struct PhotoView: View {
         if recipe.v9Look != nil {
             if let prov = recipe.captureProvenanceV9 {
                 parts.append(prov.actualConstituent)
-                parts.append(prov.rawDelivered ? "V9 PRO" : "RAW FALLBACK")
+                if !prov.rawDelivered {
+                    parts.append("RAW FALLBACK")
+                } else if prov.captureFormat.lowercased().contains("linear") {
+                    parts.append("LINEAR RAW")
+                } else {
+                    parts.append("V9 PRO")
+                }
             } else {
                 parts.append(library.raw(id).pathExtension == "heic" ? "V9 · HEIC" : "V9 PRO")
             }
-        } else if recipe.v6Look?.isPrint == true,
-           recipe.outputSource == FinalCaptureQualityGate.OutputSource.appleProcessedFallback.rawValue {
-            parts.append("APPLE FALLBACK")
-        } else if recipe.v6Look?.isPrint == true, recipe.fallbackReason == "raw_capture_not_delivered" {
-            parts.append("RAW UNAVAILABLE")
         } else if recipe.isSport == true {
             parts.append("SPORT")
         } else {
@@ -801,19 +843,11 @@ struct PhotoView: View {
                 // 2. TRUE 0px EDGE-TO-EDGE FULL-BLEED PHOTO (zero horizontal padding!)
                 Group {
                     if let photo = image ?? quickImage {
-                        let showReticle = tool == .optics && recipe.effectiveOpticsAperture > 0.5 && recipe.isSport != true
-                        let fp = recipe.focusPoint ?? [0.5, 0.46]
-                        let reticlePt: CGPoint? = showReticle ? CGPoint(x: fp.first ?? 0.5, y: fp.count >= 2 ? fp[1] : 0.46) : nil
                         ZoomableImage(
                             image: photo,
                             fullSize: displayedRecipe == nil ? nil : fullSize,
                             token: displayedRecipe,
                             depthVersion: depthGeneration,
-                            focusReticle: reticlePt,
-                            onFocusTap: showReticle ? { normPt in
-                                selectHaptic.selectionChanged()
-                                recipe.focusPoint = [Double(normPt.x), Double(normPt.y)]
-                            } : nil,
                             detail: detail,
                             swipe: swipe
                         )
@@ -839,6 +873,27 @@ struct PhotoView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .bottom) {
+                    if isDevelopingRaw {
+                        HStack(spacing: 7) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(StudioTheme.amber)
+                            Text("DEVELOPING RAW")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .tracking(0.8)
+                                .foregroundStyle(StudioTheme.ivory)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(StudioTheme.hairline, lineWidth: 0.7))
+                        .padding(.bottom, 14)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                    }
+                }
+                .animation(.easeOut(duration: 0.2), value: isDevelopingRaw)
 
                 // 3. Tight, Intentional Darkroom Control Tray directly beneath the photo
                 VStack(spacing: 14) {
@@ -862,8 +917,6 @@ struct PhotoView: View {
                         case .light:
                             lightControls
                                 .disabled(recipe.profile == nil)
-                        case .optics:
-                            opticsControls
                         case .tone:
                             VStack(spacing: 14) {
                                 DarkroomSlider(title: "EXPOSURE", value: $recipe.exposure, range: Recipe.exposureRange, defaultValue: 0)
@@ -915,22 +968,65 @@ struct PhotoView: View {
             Button("OK") {}
         }
         .task(id: shotVersion) {
-            // Only decode a disk fallback if we don't already have a crisp 1280px+ rendered/cached image!
-            guard image == nil, displayImage == nil, library.cachedDisplayImage(for: id) == nil else { return }
+            guard !deleted, image == nil else { return }
+            if !shotIsFinalizing, let version = shotVersion, version != .distantPast {
+                // Seamless swap: whenever background System A DNG development (or thumbnail upgrade)
+                // transitions shotVersion to a real timestamp, immediately swap any provisional
+                // placeholder for the crisp 2400px Display P3 render and populate all look thumbnails!
+                let latestRecipe = library.recipe(id)
+                let hadProvisional = displayImage != nil
+                let crisp: UIImage?
+                if let cached = library.cachedDisplayImage(for: id) {
+                    crisp = cached
+                } else {
+                    crisp = await library.loadDisplayImage(for: id)
+                }
+                if let crisp {
+                    guard !Task.isCancelled, !deleted, image == nil else { return }
+                    let swapped = (displayImage !== crisp)
+                    if swapped {
+                        displayImage = crisp
+                    }
+                    displayedRecipe = latestRecipe
+                    if let cachedMeta = library.cachedHeaderMeta(for: id, crop: latestRecipe.crop) {
+                        fullSize = cachedMeta.outputSize
+                        focal35 = cachedMeta.focal35
+                    } else {
+                        let crop = latestRecipe.crop
+                        Task { @MainActor in
+                            let meta = await library.loadHeaderMeta(for: id, crop: crop)
+                            guard !deleted else { return }
+                            fullSize = meta.outputSize
+                            focal35 = meta.focal35
+                        }
+                    }
+                    if previews.count < Filter.all.count {
+                        if !(hadProvisional && swapped) {
+                            try? await Task.sleep(for: .milliseconds(180))
+                            guard !Task.isCancelled, !deleted else { return }
+                        }
+                        await renderPreviewsFast()
+                    }
+                    return
+                }
+            }
+            // Only decode a disk fallback if we don't already have a crisp 2400px rendered/cached image.
+            guard displayImage == nil, library.cachedDisplayImage(for: id) == nil else { return }
             let tURL = library.thumb(id)
             let fallback: UIImage? = await Task.detached(priority: .userInitiated) {
-                Library.decodeDisplayJPEG(at: tURL, maxPixelSize: 1600)
+                Library.decodeDisplayJPEG(at: tURL, maxPixelSize: Int(Look.guideSide))
             }.value
             if !Task.isCancelled, let fallback { thumbnail = fallback }
         }
         .task {
             let start = ProcessInfo.processInfo.systemUptime
-            // Instant frame-0 display from RAM/1280px preview cache + <0.5ms EXIF header read (ZERO RAW decode on swipe!)
-            let initialURL = library.raw(id)
+            // Instant frame-0 display from RAM/2400px preview cache (ZERO synchronous MainActor ImageIO/DNG reads!)
             let initialRecipe = library.recipe(id)
             recipe = initialRecipe
-            fullSize = Look.outputSize(initialURL, crop: initialRecipe.crop)
-            focal35 = Look.focalLength35mm(initialURL, crop: initialRecipe.crop)
+            if let cachedMeta = library.cachedHeaderMeta(for: id, crop: initialRecipe.crop) {
+                fullSize = cachedMeta.outputSize
+                focal35 = cachedMeta.focal35
+            }
             if let ramHit = library.cachedDisplayImage(for: id) {
                 displayImage = ramHit
                 displayedRecipe = initialRecipe
@@ -940,8 +1036,17 @@ struct PhotoView: View {
             guard !Task.isCancelled else { return }
             loaded = true
             let url = library.raw(id), crop = recipe.crop
-            fullSize = Look.outputSize(url, crop: crop)
-            focal35 = Look.focalLength35mm(url, crop: crop)
+            if let cachedMeta = library.cachedHeaderMeta(for: id, crop: crop) {
+                fullSize = cachedMeta.outputSize
+                focal35 = cachedMeta.focal35
+            } else {
+                Task { @MainActor in
+                    let meta = await library.loadHeaderMeta(for: id, crop: crop)
+                    guard !deleted else { return }
+                    fullSize = meta.outputSize
+                    focal35 = meta.focal35
+                }
+            }
 
             if let freshDisplay = await library.loadDisplayImage(for: id) {
                 guard !Task.isCancelled else { return }
@@ -950,19 +1055,17 @@ struct PhotoView: View {
             }
 
             if displayImage != nil, library.freshDisplayURL(for: id) != nil {
-                // Fast Apple-Photos path: crisp 1280-1600px P3 image is already visible!
-                // Skip 1280px ProRAW decode completely unless user edits; populate tiny 140px look tiles only if settled.
-                refreshFocusDistance()
+                // Fast Apple-Photos path: crisp 2400px screen-native P3 image is already visible!
+                // Skip full guide RAW decode completely unless user edits; populate tiny 180px look tiles only if settled.
                 triggerDepthFallbackIfNeeded(url: url)
                 diag.info("gallery instant open \((ProcessInfo.processInfo.systemUptime - start) * 1000) ms")
                 try? await Task.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled, !deleted else { return }
                 await renderPreviewsFast()
             } else {
-                // Uncached or older-version shot (e.g. right after app update): render crisp 1280px immediately on
-                // interactiveQueue (~60ms) and persist the 1280px preview JPEG so future opens are 0ms sharp!
+                // Uncached or older-version shot (e.g. right after app update): render crisp 2400px immediately on
+                // interactiveQueue and persist the 2400px preview JPEG so future opens are 0ms sharp!
                 await render()
-                refreshFocusDistance()
                 triggerDepthFallbackIfNeeded(url: url)
                 if let rendered = image {
                     library.cacheDisplayImage(rendered, for: id)
@@ -981,7 +1084,6 @@ struct PhotoView: View {
             if old.profile == nil
                 || old.developmentFamily != new.developmentFamily
                 || old.outputSource != new.outputSource
-                || old.effectiveOpticsAperture != new.effectiveOpticsAperture
                 || old.focusPoint != new.focusPoint {
                 base = nil
             }
@@ -989,7 +1091,6 @@ struct PhotoView: View {
                 recipe = library.recipe(id)
                 return
             }
-            refreshFocusDistance()
             if new.v9Look != nil {
                 triggerDepthFallbackIfNeeded(url: library.raw(id))
             }
@@ -1057,15 +1158,14 @@ struct PhotoView: View {
                         Label("Share edited JPEG (P3)…", systemImage: "square.and.arrow.up")
                     }
                     .disabled(!canExport)
-                    if DefinitiveEngine.isActive || PhotoEngineV6.isActive || PhotoEngineV5.isFinalMode {
-                        Button { Task { await export(share: true, asHEIF10: true) } } label: {
-                            Label("Share 10-bit HEIF Master (P3)…", systemImage: "photo.badge.checkmark")
-                        }
-                        .disabled(!canExport)
+                    Button { Task { await export(share: true, asHEIF10: true) } } label: {
+                        Label("Share 10-bit HEIF Master (P3)…", systemImage: "photo.badge.checkmark")
                     }
+                    .disabled(!canExport)
                     ShareLink(item: library.raw(id)) {
                         Label(library.raw(id).pathExtension == "dng" ? "Share RAW (DNG)" : "Share original", systemImage: "doc")
                     }
+                    .disabled(shotIsFinalizing || library.isProcessing(id) || exporting || deleted)
                     Button("Reset edits") { recipe.resetSliders() }
                         .disabled(!loaded || exporting || recipe.profile == nil)
                 } label: {
@@ -1135,153 +1235,21 @@ struct PhotoView: View {
         .padding(.horizontal, compactCount ? 20 : 14)
     }
 
-    /// Scene-linear local dynamic range controls:
-    ///   - V5: Stage 4 guided-filter Highlights & Shadows recovery (wired directly to PhotoEngineV5 Stage 4!)
-    ///   - V3: Upstream scene-linear spatial light shaping masks (Sky · Subject · Ground).
+    /// Scene-linear local dynamic range controls (Definitive Highlights · Shadows · Sky Density).
     private var lightControls: some View {
         Group {
-            if recipe.v9Look != nil {
+            if recipe.profile == nil {
+                Text("Choose a look to edit this photo.")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.muted)
+            } else {
                 VStack(spacing: 8) {
                     DarkroomSlider(title: "HIGHLIGHTS", value: $recipe.skyLight, range: -1.0...1.0, defaultValue: 0)
                     DarkroomSlider(title: "SHADOWS", value: $recipe.groundLight, range: -1.0...1.0, defaultValue: 0)
                     DarkroomSlider(title: "SKY DENSITY", value: $recipe.subjectLight, range: -1.0...1.0, defaultValue: 0)
                 }
                 .padding(.horizontal, 20)
-            } else if recipe.v5Look != nil {
-                VStack(spacing: 12) {
-                    DarkroomSlider(title: "STAGE 4 HIGHLIGHTS (LOCAL DR)", value: $recipe.skyLight, range: -1.0...1.0, defaultValue: 0)
-                    DarkroomSlider(title: "STAGE 4 SHADOWS (LOCAL DR)", value: $recipe.groundLight, range: -1.0...1.0, defaultValue: 0)
-                }
-                .padding(.horizontal, 20)
-            } else if PhotoEngineV4.isActive && !recipe.isSilver {
-                Text("Local light sliders are unavailable in V4 Trial.")
-                    .font(.caption)
-                    .foregroundStyle(StudioTheme.muted)
-            } else {
-                VStack(spacing: 12) {
-                    HStack(spacing: 8) {
-                        ForEach(LightMask.allCases, id: \.self) { m in
-                            let selected = activeLightMask == m
-                            let val: Double = {
-                                switch m {
-                                case .sky: return recipe.skyLight
-                                case .subject: return recipe.subjectLight
-                                case .ground: return recipe.groundLight
-                                }
-                            }()
-                            let isEdited = abs(val) > 0.005
-                            Button {
-                                selectHaptic.selectionChanged()
-                                activeLightMask = m
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(m.rawValue)
-                                    if isEdited {
-                                        Text(String(format: "%+.1f", val))
-                                            .foregroundStyle(selected ? StudioTheme.bg.opacity(0.85) : StudioTheme.amber)
-                                    }
-                                }
-                                .font(.system(size: 10.5, weight: selected ? .bold : .medium, design: .monospaced))
-                                .tracking(0.5)
-                                .foregroundStyle(selected ? StudioTheme.bg : StudioTheme.ivory)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 30)
-                                .background(selected ? StudioTheme.amber : StudioTheme.glass, in: Capsule())
-                                .overlay(Capsule().stroke(selected ? StudioTheme.amber : StudioTheme.hairline, lineWidth: 0.7))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    switch activeLightMask {
-                    case .sky:
-                        DarkroomSlider(title: "SKY ATMOSPHERE (EV)", value: $recipe.skyLight, range: Recipe.skyLightRange, defaultValue: 0)
-                    case .subject:
-                        DarkroomSlider(title: "SUBJECT LIGHT (VISION MASK)", value: $recipe.subjectLight, range: Recipe.subjectLightRange, defaultValue: 0)
-                    case .ground:
-                        DarkroomSlider(title: "FOREGROUND & EDGE BURN", value: $recipe.groundLight, range: Recipe.groundLightRange, defaultValue: 0)
-                    }
-                }
-                .padding(.horizontal, 20)
             }
-        }
-    }
-
-    /// Matched-focal-length optical aperture & tap-to-focus control tray.
-    private var opticsControls: some View {
-        Group {
-            if recipe.v9Look != nil {
-                Text("Synthetic depth blur is disabled in BetterCam Pro to preserve optical micro-contrast.")
-                    .font(.caption)
-                    .foregroundStyle(StudioTheme.muted)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 20)
-            } else if recipe.v5Look != nil {
-                Text("Synthetic depth blur is disabled by default in V5 for natural optical dimensionality.")
-                    .font(.caption)
-                    .foregroundStyle(StudioTheme.muted)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 20)
-            } else if PhotoEngineV4.isActive && !recipe.isSilver {
-                Text("Synthetic depth blur is disabled in V4 Trial.")
-                    .font(.caption)
-                    .foregroundStyle(StudioTheme.muted)
-            } else if recipe.v2 == nil || recipe.isSport == true {
-                Text(recipe.isSport == true ? "Sport Mode uses real two-phase motion optics." : "Choose a V2 look to adjust optics.")
-                    .font(.caption)
-                    .foregroundStyle(StudioTheme.muted)
-            } else {
-                let currentAp = recipe.effectiveOpticsAperture
-                let matchedMM = Int(LensOptics.matchedOpticalFocalMM(Double(focal35 ?? 35)).rounded())
-                VStack(spacing: 12) {
-                    HStack(spacing: 8) {
-                        ForEach(LensOptics.apertureStops, id: \.self) { stop in
-                            let selected = abs(currentAp - stop) < 0.05
-                            Button {
-                                guard !selected else { return }
-                                selectHaptic.selectionChanged()
-                                recipe.opticsAperture = stop
-                            } label: {
-                                Text(stop < 0.5 ? "OFF" : String(format: "f/%.1f", stop))
-                                    .font(.system(size: 12, weight: selected ? .bold : .medium, design: .monospaced))
-                                    .foregroundStyle(selected ? StudioTheme.bg : StudioTheme.ivory)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 36)
-                                    .background(selected ? StudioTheme.amber : StudioTheme.glass, in: Capsule())
-                                    .overlay(Capsule().stroke(selected ? StudioTheme.amber : StudioTheme.hairline, lineWidth: 0.7))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        if currentAp > 0.5 {
-                            Text("\(matchedMM)MM OPTICS")
-                            if let zm = focusDistanceM {
-                                Text("·")
-                                Text(String(format: "%.2f M", zm))
-                            }
-                            Text("·")
-                            Text("TAP PHOTO TO REFOCUS")
-                        } else {
-                            Text("CHOOSE AN APERTURE TO ADJUST FOCUS")
-                        }
-                    }
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .tracking(0.6)
-                    .foregroundStyle(StudioTheme.muted)
-                }
-                .padding(.horizontal, 20)
-            }
-        }
-    }
-
-    private func refreshFocusDistance() {
-        let url = library.raw(id)
-        let fp = recipe.focusPoint ?? [0.5, 0.46]
-        Task.detached(priority: .utility) {
-            let z = DepthEngine.loadCached(for: url)?.sampleFocusDistance(at: fp)
-            await MainActor.run { self.focusDistanceM = z }
         }
     }
 
@@ -1346,11 +1314,15 @@ struct PhotoView: View {
     }
 
     /// Lightweight look-strip tile generator for instant-open photos: decodes RAW strictly at 180px (~8ms, <200KB)
-    /// so pausing on a photo populates the 6 look tiles without ever triggering a full 1200px editor decode!
+    /// so pausing on a photo populates the look tiles without ever triggering a full 1200px editor decode!
     private func renderPreviewsFast() async {
+        guard !renderingPreviews, previews.count < Filter.all.count else { return }
+        renderingPreviews = true
+        defer { renderingPreviews = false }
         let url = library.raw(id)
-        var template = recipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: recipe.crop) : recipe
-        if recipe.profile == nil { template.baseExposure = regradeExposure }
+        let activeRecipe = loaded ? recipe : library.recipe(id)
+        var template = activeRecipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: activeRecipe.crop) : activeRecipe
+        if activeRecipe.profile == nil { template.baseExposure = regradeExposure }
         template.resetSliders()
         template.selectLook(Filter.all[0].id)
         let rTemplate = template
@@ -1367,15 +1339,29 @@ struct PhotoView: View {
 
     /// Renders all look preview tiles off the Swift cooperative pool using the fast 33³ path (<15ms total!).
     private func renderPreviewsParallel() async {
+        guard !renderingPreviews, previews.count < Filter.all.count else { return }
+        renderingPreviews = true
+        defer { renderingPreviews = false }
         let url = library.raw(id)
-        var template = recipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: recipe.crop) : recipe
-        if recipe.profile == nil { template.baseExposure = regradeExposure }
+        let activeRecipe = loaded ? recipe : library.recipe(id)
+        var template = activeRecipe.profile == nil ? Recipe(filter: Filter.all[0].id, crop: activeRecipe.crop) : activeRecipe
+        if activeRecipe.profile == nil { template.baseExposure = regradeExposure }
         template.resetSliders()
         template.selectLook(Filter.all[0].id)
         var rawBase = await developed()
         if rawBase == nil { rawBase = await library.developed(url, recipe: template) }
         guard let rawBase else { return }
-        let small = Look.fit(rawBase, 140)
+        // Preserve v5/v6/v9 lazy RAW metadata descriptors directly (Look.fit transforms strip CIImage.properties!).
+        let small: CIImage
+        if rawBase.properties[Self.v5SourceURLKey] != nil {
+            if (rawBase.properties[Self.v5IsRAWKey] as? Bool) == false {
+                small = Look.fit(rawBase, 140).settingProperties(rawBase.properties)
+            } else {
+                small = rawBase
+            }
+        } else {
+            small = Look.fit(rawBase, 140)
+        }
         await renderTileBatch(from: small, template: template)
     }
 
@@ -1412,6 +1398,8 @@ struct PhotoView: View {
         let proxyCG = (image ?? displayImage ?? quickImage)?.cgImage
         depthTask?.cancel()
         depthTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
             let arrived = await runDepthFallback(url: url, proxyImage: proxyCG)
             guard arrived, !Task.isCancelled else { return }
             await MainActor.run {
@@ -1432,12 +1420,10 @@ struct PhotoView: View {
             var rendered: UIImage?
             if r.profile != nil, let base = await developed() {
                 guard r == recipe && dg == depthGeneration else { continue }
-                let rawURL = library.raw(id)
                 let depthBox = SendableTextureBox(texture: library.depthTexture(for: id))
                 rendered = await withCheckedContinuation { cont in
                     Self.renderQueue.async {
-                        let mask = Look.resolveSubjectMask(for: rawURL, linearBase: base, recipe: r)
-                        let ui = Look.apply(r, to: base, subjectMask: mask, depthTexture: depthBox.texture).flatMap { out in
+                        let ui = Look.apply(r, to: base, depthTexture: depthBox.texture).flatMap { out in
                             Self.editorContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: Look.outputSpace).map(UIImage.init)
                         }
                         cont.resume(returning: ui)
@@ -1497,14 +1483,14 @@ struct PhotoView: View {
         }
     }
 
-    private func export(share: Bool, asHEIF10: Bool = (DefinitiveEngine.isActive || PhotoEngineV5.isFinalMode)) async {
+    private func export(share: Bool, asHEIF10: Bool = true) async {
         guard canExport else { return }
         exporting = true
         defer { exporting = false }
         let r = recipe
         do {
             if !share { try await PhotoExport.authorize() }
-            let useHEIF = share ? asHEIF10 : (DefinitiveEngine.isActive || PhotoEngineV5.isFinalMode)
+            let useHEIF = share ? asHEIF10 : true
             let res = useHEIF
                 ? await library.ensureHEIF10ExportFile(for: id, recipe: r)
                 : await library.ensureExportFile(for: id, recipe: r)
@@ -1643,6 +1629,7 @@ private struct ZoomableImage: UIViewRepresentable {
         private var depthVersion: Int = 0
         private var request: Task<Void, Never>?
         private var laidOut = CGSize.zero
+        private var detailBounds = CGSize.zero
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -1687,13 +1674,20 @@ private struct ZoomableImage: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            guard bounds.size != laidOut, zoomScale == 1 else { return }
-            laidOut = bounds.size
-            content.frame = CGRect(origin: .zero, size: bounds.size)
-            base.frame = content.bounds
-            contentSize = bounds.size
-            updateReticleFrame()
-            clearTile()
+            if zoomScale <= 1.01 {
+                guard bounds.size != laidOut else { return }
+                laidOut = bounds.size
+                detailBounds = bounds.size
+                content.frame = CGRect(origin: .zero, size: bounds.size)
+                base.frame = content.bounds
+                contentSize = bounds.size
+                updateReticleFrame()
+                clearTile()
+            } else if bounds.size != detailBounds {
+                detailBounds = bounds.size
+                clearTile()
+                refreshDetail()
+            }
         }
 
         private func updateReticleFrame() {
@@ -1761,7 +1755,12 @@ private struct ZoomableImage: UIViewRepresentable {
             request?.cancel()
             guard let full = fullSize, let detail, let img = base.image else { return }
             let r = imageRect, screen = window?.screen.scale ?? 3
-            guard zoomScale * r.width * screen > img.size.width * img.scale * 1.1 else { tile.isHidden = true; return }
+            let imgPixelWidth = img.size.width * img.scale
+            guard zoomScale * r.width * screen > imgPixelWidth * 1.1,
+                  zoomScale > 1.05 || imgPixelWidth >= 1000 else {
+                tile.isHidden = true
+                return
+            }
             let visible = convert(bounds, to: content).intersection(r)
             guard !visible.isEmpty, r.width > 0 else { return }
             let k = full.width / r.width
