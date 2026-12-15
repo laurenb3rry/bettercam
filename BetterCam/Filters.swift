@@ -1,23 +1,34 @@
-/// The 6 curated V2 photographic looks offered in the camera and editor.
-/// Old V1 looks are retired from the strip (existing V1 recipes still render non-destructively via Grade.swift).
+/// Active BetterCam Definitive (v18 Cinema Drama) look catalog:
+/// Neutral, Drama, Deep, Editorial, and Silver.
+/// All historical V1–V9 look IDs migrate cleanly to the active catalog.
 struct Filter: Identifiable, Equatable {
     let id: String
     let name: String
 
-    static let all = V2.Profile.allCases.map { Filter(id: $0.id, name: $0.name) }
-
-    static func named(_ id: String) -> Filter {
-        all.first { $0.id == id } ?? all[0]
+    /// Active look catalog for BetterCam Definitive (v18 Cinema Drama).
+    static var all: [Filter] {
+        DefinitiveLookID.allCases.map { Filter(id: $0.id, name: $0.name) }
     }
 
-    /// Migrates saved camera choices from retired V1 or experiment looks to their V2 successors.
-    static func migrated(_ id: String) -> String {
-        if V2.Profile(rawValue: id) != nil { return id }
-        if id == "v2.pleinsoleil" || id == "v2.spectral.clean" || id == "v2neon.spectral.clean"
-            || id.hasSuffix("soleil") || id.hasSuffix("signature") {
-            return V2.Profile.riviera.id
+    static func named(_ id: String) -> Filter {
+        if let v18 = DefinitiveLookID.resolve(id, strict: false) {
+            return Filter(id: v18.id, name: v18.name)
         }
-        if id.hasSuffix("silver") { return V2.Profile.noir.id }
-        return V2.Profile.editorial.id
+        return all[0]
+    }
+
+    /// Migrates saved live-camera choices cleanly into the active Definitive v18 look catalog.
+    static func migrated(_ id: String) -> String {
+        if let resolved = DefinitiveLookID.resolve(id, strict: false) {
+            return resolved.id
+        }
+        let low = id.lowercased()
+        if low.hasSuffix("neutral") {
+            return DefinitiveLookID.neutral.id
+        }
+        if low.hasSuffix("silver") || low.hasSuffix("mono") || low.hasSuffix("noir") {
+            return DefinitiveLookID.silver.id
+        }
+        return DefinitiveLookID.defaultLook.id
     }
 }

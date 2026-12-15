@@ -1,6 +1,7 @@
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
+import Metal
 import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
@@ -9,36 +10,62 @@ import UIKit
 /// Every edit is a recipe applied to the untouched original, so editing is non-destructive.
 struct Recipe: Codable, Equatable {
     static let current = 10
-    /// Engine 5: Apple-developed ProRAW/RAW base + one authored look cube (Grade revision 5).
-    static let engine = 5
+    static let engine = DefinitiveEngine.engineID
 
-    static let exposureRange = -0.7...0.7     // EV, explicit user adjustment
-    static let contrastRange = -0.08...0.08
-    static let warmthRange = -0.25...0.25     // ±5% R/B
-    static let saturationRange = 0.88...1.12
+    static let exposureRange = -1.2...1.2     // EV, explicit user adjustment
+    static let contrastRange = -0.14...0.14
+    static let warmthRange = -0.35...0.35
+    static let saturationRange = 0.80...1.25
+    static let skyLightRange = -1.5...0.8
+    static let subjectLightRange = -0.8...1.0
+    static let groundLightRange = -1.2...0.6
 
     var version = Recipe.current
-    var engine = Recipe.engine
-    var filter = Filter.all[0].id
-    var lookRevision = Grade.revision
+    var engine = DefinitiveEngine.engineID
+    var filter = DefinitiveLookID.captureDefaultLook.rawValue
+    var lookRevision = 6
     var exposure = 0.0
     var contrast = 0.0
     var warmth = 0.0
     var saturation = 1.0
+    var skyLight = 0.0
+    var subjectLight = 0.0
+    var groundLight = 0.0
     var crop = 1.0          // zoom crop set at capture (2× = center crop of the main lens)
     var baseExposure = 0.0  // capture exposure-bias compensation for Bayer RAW (ProRAW: 0)
     var grainSeed: UInt32?
     var pendingCaptureExposure: Bool?
-    /// Exact 3-channel Rec.2020 scene-linear [p20..p85] radiometric anchor measured from the live viewfinder
-    /// at capture time (aligns ProRAW exposure & white balance 1:1 with the viewfinder with zero LTM/sharpening).
+    /// Trimmed viewfinder RGB average recorded at capture (retained for historical Recipe JSON compatibility).
     var vfAnchor: [Double]?
     /// True when captured in Sport Mode (displays `SPORT` badge instead of `HEIC` in the gallery header).
     var isSport: Bool?
+    /// Historical optical aperture field (retained for historical Recipe JSON compatibility).
+    var opticsAperture: Double?
+    /// Normalized top-left `[x, y]` focus point (recorded from viewfinder tap-to-focus).
+    var focusPoint: [Double]?
+    /// Output provenance (`"bettercamRaw"`, etc.).
+    var outputSource: String?
+    /// Capture quality status (`"ok"`, `"afWarn"`, etc.).
+    var captureQuality: String?
+    /// Optional human-readable fallback reason.
+    var fallbackReason: String?
+    /// Persisted Definitive Engine (v9/v18) GradingPlan v10, shutter-frozen viewfinder plan,
+    /// v18 2D Tone x Color pad offsets, v18 grading state, and System A capture provenance.
+    var gradingPlanV10: GradingPlanV10?
+    var frozenCapturePlan: FrozenCapturePlanV10?
+    var captureProvenanceV9: CaptureProvenanceV9?
+    var padTone: Float = 0.0
+    var padColor: Float = 0.0
+    var v18GradingState: V18GradingState? = nil
 
     init() {}
     init(filter: String, crop: Double = 1) {
         self.filter = filter
         self.crop = crop
+        if let v18 = DefinitiveLookID.resolve(filter, strict: false) {
+            self.filter = v18.rawValue
+            self.engine = DefinitiveEngine.engineID
+        }
     }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -51,6 +78,17 @@ struct Recipe: Codable, Equatable {
         pendingCaptureExposure = try c.decodeIfPresent(Bool.self, forKey: .pendingCaptureExposure)
         vfAnchor = try? c.decodeIfPresent([Double].self, forKey: .vfAnchor)
         isSport = try? c.decodeIfPresent(Bool.self, forKey: .isSport)
+        opticsAperture = try? c.decodeIfPresent(Double.self, forKey: .opticsAperture)
+        focusPoint = try? c.decodeIfPresent([Double].self, forKey: .focusPoint)
+        outputSource = try? c.decodeIfPresent(String.self, forKey: .outputSource)
+        captureQuality = try? c.decodeIfPresent(String.self, forKey: .captureQuality)
+        fallbackReason = try? c.decodeIfPresent(String.self, forKey: .fallbackReason)
+        gradingPlanV10 = try? c.decodeIfPresent(GradingPlanV10.self, forKey: .gradingPlanV10)
+        frozenCapturePlan = try? c.decodeIfPresent(FrozenCapturePlanV10.self, forKey: .frozenCapturePlan)
+        captureProvenanceV9 = try? c.decodeIfPresent(CaptureProvenanceV9.self, forKey: .captureProvenanceV9)
+        padTone = (try? c.decodeIfPresent(Float.self, forKey: .padTone)) ?? 0.0
+        padColor = (try? c.decodeIfPresent(Float.self, forKey: .padColor)) ?? 0.0
+        v18GradingState = try? c.decodeIfPresent(V18GradingState.self, forKey: .v18GradingState)
         engine = try c.decodeIfPresent(Int.self, forKey: .engine) ?? 1
         guard try c.decodeIfPresent(Int.self, forKey: .version) == Recipe.current else {
             // ponytail: pre-v10 imports stored their −1 compensation in the exposure slider; carry exactly that over
@@ -63,52 +101,86 @@ struct Recipe: Codable, Equatable {
         contrast = try c.decode(Double.self, forKey: .contrast)
         warmth = try c.decode(Double.self, forKey: .warmth)
         saturation = try c.decode(Double.self, forKey: .saturation)
+        skyLight = (try? c.decodeIfPresent(Double.self, forKey: .skyLight)) ?? 0.0
+        subjectLight = (try? c.decodeIfPresent(Double.self, forKey: .subjectLight)) ?? 0.0
+        groundLight = (try? c.decodeIfPresent(Double.self, forKey: .groundLight)) ?? 0.0
     }
 
-    mutating func resetSliders() { exposure = 0; contrast = 0; warmth = 0; saturation = 1 }
-
-    /// Engine-5 recipes render with the look their versioned id names: revision 6, or an archived revision-5 look.
-    /// Older recipes keep their saved thumbnail ("Saved grade") until the owner picks a look; their renderer is
-    /// archived at git tag v1-rev4-archive.
-    var look: Grade.Look? {
-        guard engine == Self.engine else { return nil }
-        return Grade.Look(id: filter)
+    mutating func resetSliders() {
+        exposure = 0; contrast = 0; warmth = 0; saturation = 1
+        skyLight = 0; subjectLight = 0; groundLight = 0
+        padTone = 0.0; padColor = 0.0
     }
-    /// V2 spectral negative-to-print engine (SpectralV2.swift): scene-linear development & 31-band spectral print.
-    var v2: V2.Profile? {
-        guard engine == Self.engine else { return nil }
-        return V2.Profile(id: filter)
-    }
-    /// Development family key (0 = V1 Apple-ISP base, 1 = V2 scene-linear Yedlin acquisition).
-    var developmentFamily: Int { v2 != nil ? 1 : 0 }
-    /// Non-nil when this recipe renders with the current engine (a V2 spectral profile or V1 look).
-    var profile: String? { look != nil || v2 != nil ? filter : nil }
 
-    var isSilver: Bool { v2?.isMono == true || look?.isMono == true }
+    mutating func selectLook(_ id: String) {
+        filter = id
+        if let v18 = DefinitiveLookID.resolve(id, strict: false) {
+            filter = v18.rawValue
+            engine = DefinitiveEngine.engineID
+            if gradingPlanV10?.version == DefinitiveEngine.planVersion {
+                gradingPlanV10?.lookID = v18.rawValue
+                gradingPlanV10?.halationStrength = 0.0
+                gradingPlanV10?.specularBloomStrength = 0.0
+                gradingPlanV10?.grainScale = v18.stockProfile.grainStrength
+            } else {
+                gradingPlanV10 = nil
+            }
+            if v18GradingState?.lookID != v18 {
+                v18GradingState = nil
+            }
+        }
+    }
+
+    /// Definitive Photographic Engine (v9/v18) look (`engine == 9`, `v18.*`, or legacy `v9.*` filter IDs).
+    /// Historical pre-Definitive recipes stay on their saved thumbnail until the user selects a Definitive look.
+    var v9Look: DefinitiveLookID? {
+        if let resolved = DefinitiveLookID.resolve(filter, strict: false) { return resolved }
+        if engine == DefinitiveEngine.engineID {
+            return .defaultLook
+        }
+        return nil
+    }
+    /// Development family key (`6` = Definitive V9/v18, `0` = historical saved thumbnail).
+    var developmentFamily: Int {
+        v9Look != nil ? 6 : 0
+    }
+    /// Non-nil when this recipe renders with BetterCam Definitive.
+    var profile: String? { v9Look != nil ? filter : nil }
+
+    var isSilver: Bool { v9Look?.isMono == true }
+
+    /// Optical physics configuration for Definitive (v18 Cinema Drama) System B & System C rendering.
+    /// Uses `.v18Bypass` so System B hits zero-copy DoG MTF auto-bypass.
+    var resolvedOpticalPhysics: OpticalPhysicsConfig? {
+        guard v9Look != nil else { return nil }
+        return .v18Bypass
+    }
 }
 
-/// Pipeline (stills and viewfinder share `applyLook`):
-///   still:   original RAW → developBase (Apple's ProRAW/RAW development, SDR, as-shot WB) ─┐
-///   preview: ISP video frame (Core Image colour-managed) → adaptPreview (identity) ─────────┤
-///                                                     applyLook (user adjustments + look cube, once)
-///                                                     → encodeOutput (Display P3, 8-bit)
+/// Pipeline (stills, gallery, editor, export, and Display P3 video/Sport preview):
+///   - RAW stills: Definitive System B (`DefinitiveTechnicalIQEngine`) + System C (`DefinitiveGradingEngine`)
+///   - Non-RAW stills & Video/Sport preview: `DefinitiveGradingEngine.renderDisplayP3CIImage`
 enum Look {
     // Core Image converts tagged video and RAW into this extended linear working space.
     static let workingSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-    static let context = CIContext(options: [.workingColorSpace: workingSpace])
+    static let context = CIContext(options: [.workingColorSpace: workingSpace, .cacheIntermediates: false])
     static let previewContext = CIContext(options: [.workingColorSpace: workingSpace, .cacheIntermediates: false])
     private static let exportContext = CIContext(options: [.workingColorSpace: workingSpace, .cacheIntermediates: false])
     private static let exportLock = NSLock()
     static let outputSpace = CGColorSpace(name: CGColorSpace.displayP3)!
 
-    /// Bayer RAW is shot this much under (see Camera) to protect highlights; Recipe.baseExposure restores it.
+    /// Bayer RAW is shot this much under to protect highlights; Recipe.baseExposure restores it when applicable.
     static let rawCompensation = 1.0
     /// Thumbnail file version: bump when rendering changes without recipe units changing.
-    static let version = 62
-    static let guideSide: CGFloat = 1200
-    /// Logged at launch so the running build is identifiable (never bakes retired V1 cubes at launch).
+    static let version = 88
+    /// Cache version tag for BetterCam Definitive (v18 Cinema Drama / System A v3).
+    static var cacheVersionTag: String {
+        "v\(version)-sysA3"
+    }
+    static let guideSide: CGFloat = 2400
+    /// Logged at launch so the running build is identifiable.
     static var rendererDescription: String {
-        "renderer=v2-spectral v2.version=\(V2.version) grade.revision=\(Grade.revision) engine=\(Recipe.engine) thumbs=v\(version)"
+        "renderer=\(DefinitiveEngine.version) engine=\(DefinitiveEngine.engineID) thumbs=\(cacheVersionTag)"
     }
 
     static func captureBias(_ url: URL) -> Double {
@@ -120,16 +192,20 @@ enum Look {
 
     private static func centerCrop(_ img: CIImage, _ crop: Double) -> CIImage {
         guard crop > 1 else { return img }
+        let props = img.properties
         let e = img.extent
         let w = (e.width / crop).rounded(), h = (e.height / crop).rounded()
         let x = (e.midX - w / 2).rounded(), y = (e.midY - h / 2).rounded()
-        return img.cropped(to: CGRect(x: x, y: y, width: w, height: h))
+        let cropped = img.cropped(to: CGRect(x: x, y: y, width: w, height: h))
             .transformed(by: CGAffineTransform(translationX: -x, y: -y))
+        return props.isEmpty ? cropped : cropped.settingProperties(props)
     }
 
     /// Render once to memory (half float, unclipped) so slider changes only re-run the look.
+    /// For V5 lazy-tiled descriptor bases, returns the lightweight descriptor directly without extra decode!
     static func materialize(_ img: CIImage) -> CIImage? {
-        context.createCGImage(img, from: img.extent, format: .RGBAh, colorSpace: workingSpace)
+        if img.properties[v5SourceURLKey] != nil { return img }
+        return context.createCGImage(img, from: img.extent, format: .RGBAh, colorSpace: workingSpace)
             .map { CIImage(cgImage: $0).settingProperties(img.properties) }
     }
 
@@ -140,6 +216,10 @@ enum Look {
               let make = tiff[kCGImagePropertyTIFFMake as String] as? String,
               let model = tiff[kCGImagePropertyTIFFModel as String] as? String,
               let dng = props[kCGImagePropertyDNGDictionary as String] as? [String: Any] else { return false }
+        if let software = tiff[kCGImagePropertyTIFFSoftware as String] as? String,
+           software.hasPrefix("BetterCam SystemA") {
+            return false
+        }
         return make.caseInsensitiveCompare("Apple") == .orderedSame &&
             model.hasPrefix("iPhone") && dng["CFAPlaneColor"] == nil
     }
@@ -169,95 +249,192 @@ enum Look {
         return materialize(decoded)
     }
 
-    /// The development a recipe's look expects: V2 Spectral scene-linear base, or V1 Apple-developed base.
-    static func base(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
-        guard recipe.profile != nil else { return nil }
-        if recipe.v2 != nil {
-            return V2.develop(url, crop: recipe.crop, exposure: recipe.baseExposure,
-                              maxSide: maxSide, vfAnchor: recipe.vfAnchor)
+    private static let v5SourceURLKey = "BetterCamV5SourceURL"
+    private static let v5CaptureBiasKey = "BetterCamV5CaptureBias"
+    private static let v5CropKey = "BetterCamV5Crop"
+    private static let v5MaxSideKey = "BetterCamV5MaxSide"
+    private static let v5IsRAWKey = "BetterCamV5IsRAW"
+
+    static func companionURL(for original: URL) -> URL? {
+        let base = original.deletingPathExtension()
+        for ext in ["companion.heic", "companion.jpg"] {
+            let candidate = base.appendingPathExtension(ext)
+            if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
         }
-        return developBase(url, crop: recipe.crop, exposure: recipe.baseExposure, maxSide: maxSide)
+        return nil
+    }
+
+    static func isRAWFile(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ext == "dng" || ext == "raw" || ext == "raf" || ext == "orf" || ext == "cr2" || ext == "arw" { return true }
+        return UTType(filenameExtension: ext)?.conforms(to: .rawImage) == true
+    }
+
+    /// Scene-linear development descriptor (RAW) or upright Display P3 image (non-RAW HEIC / Sport).
+    static func rawLinearBase(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
+        guard let v9Look = recipe.v9Look else { return nil }
+        if isRAWFile(url) {
+            let effCrop = recipe.captureProvenanceV9?.effectiveCropRatio ?? recipe.crop
+            let defaultSide = Int(guideSide)
+            let reqSide = Int(maxSide ?? guideSide)
+            let techCfg = TechnicalIQConfig(
+                enableTechnicalNR: true,
+                enableDetailRestoration: true,
+                effectiveCropRatio: effCrop
+            )
+            guard let guide = DefinitiveTechnicalIQEngine.cachedOrDecodeLinearGuide(
+                url: url, crop: recipe.crop, captureBias: recipe.baseExposure,
+                maxSide: reqSide > 0 ? reqSide : defaultSide, config: techCfg,
+                opticalPhysics: recipe.resolvedOpticalPhysics ?? .v18Bypass,
+                decodeMode: v9Look.isNeutral ? .neutralDisplay : .linearV18
+            ) else { return nil }
+            let natW = CGFloat(guide.meta.nativeWidth) / CGFloat(max(1.0, recipe.crop))
+            let natH = CGFloat(guide.meta.nativeHeight) / CGFloat(max(1.0, recipe.crop))
+            let side = max(natW, natH)
+            let scale: CGFloat = (maxSide != nil && side > maxSide!) ? (maxSide! / side) : 1.0
+            let w = max(8, (natW * scale).rounded()), h = max(8, (natH * scale).rounded())
+            let props: [String: Any] = [
+                v5SourceURLKey: url.path,
+                v5CaptureBiasKey: recipe.baseExposure,
+                v5CropKey: recipe.crop,
+                v5MaxSideKey: Int(maxSide ?? 0),
+                v5IsRAWKey: true,
+            ]
+            return CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: w, height: h)).settingProperties(props)
+        } else {
+            guard var img = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) else { return nil }
+            img = centerCrop(img, recipe.crop)
+            if let maxSide { img = fit(img, maxSide) }
+            var props = img.properties
+            props[v5SourceURLKey] = url.path
+            props[v5IsRAWKey] = false
+            return img.settingProperties(props)
+        }
+    }
+
+    static func base(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
+        rawLinearBase(url, recipe, maxSide: maxSide)
+    }
+
+    static func prepareCaptureBase(_ recipe: Recipe, source: URL, maxSide: CGFloat = guideSide) -> (Recipe, CIImage?) {
+        (recipe, rawLinearBase(source, recipe, maxSide: maxSide))
+    }
+
+    /// Fast header-only TIFF Software check for BetterCam System A v2 multi-frame Bayer DNGs.
+    static func isSystemABayerDNG(_ url: URL) -> Bool {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any],
+              let tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any],
+              let software = tiff[kCGImagePropertyTIFFSoftware as String] as? String else {
+            return false
+        }
+        return software.hasPrefix("BetterCam SystemA")
     }
 
     static func normalizeCapture(_ recipe: Recipe, source: URL) -> Recipe {
         guard recipe.pendingCaptureExposure == true else { return recipe }
         var normalized = recipe
-        normalized.baseExposure = isProRAW(source) ? 0 : -captureBias(source)
+        if isSystemABayerDNG(source) {
+            // System A Bayer DNGs carry the exact 1.0x highlight-underexposure recovery (+0.0..+1.5 EV)
+            // directly in DNG BaselineExposure (Tag 50730, honored once by CIRAWFilter, Lightroom, and Photos)
+            // while Exif.ExposureBiasValue records the physical highlight-protection offset. Downstream,
+            // DefinitiveTechnicalIQEngine applies the halo-free Photochemical Display-Prep Transform
+            // (+0.88 EV midtone anchor + smooth highlight shoulder + crisp un-lifted shadow toe).
+            // Keeping baseExposure = 0.0 guarantees exact 1x recovery with zero double-lifting and zero Smart HDR flatness.
+            normalized.baseExposure = 0.0
+            normalized.pendingCaptureExposure = nil
+            return normalized
+        }
+        // Restore Leica M11 Highlight-Weighted Metering bias (always <= 0) on BOTH ProRAW and Bayer RAW!
+        let bias = min(0.0, max(-2.5, captureBias(source)))
+        normalized.baseExposure = -bias
         normalized.pendingCaptureExposure = nil
         return normalized
     }
 
     static func fit(_ img: CIImage, _ side: CGFloat) -> CIImage {
         let scale = min(1, side / max(img.extent.width, img.extent.height))
-        return img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let props = img.properties
+        let scaled = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return props.isEmpty ? scaled : scaled.settingProperties(props)
     }
 
-    /// adaptPreview: Apple's processed video and Apple's developed ProRAW are both display-referred renderings
-    /// of the same ISP; Core Image already linearises the video by its attached primaries, transfer function and
-    /// YCbCr matrix. No measured pair justifies a correction, so the adapter is the identity (see report).
-    static func adaptPreview(_ frame: CIImage) -> CIImage { frame }
-
-    /// User adjustments, explicit and pointwise, in linear light: exposure (with a soft shoulder so +EV never
-    /// hard-clips), warmth, saturation and contrast about middle grey. All defaults are exactly the identity.
-    private static let adjust = CIColorKernel(source: """
-    kernel vec4 adjust(__sample px, float gain, float warmth, float saturation, float contrast) {
-        if (px.a <= 0.0) return px;
-        vec3 c = px.rgb / px.a;
-        c *= gain * vec3(exp2(0.3 * warmth), 1.0, exp2(-0.3 * warmth));
-        float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-        c = vec3(y) + saturation * (c - vec3(y));
-        if (y > 0.000001) {
-            float t = y;
-            if (contrast != 0.0) t = 0.18 * pow(y / 0.18, 1.0 + 2.5 * contrast);
-            if (gain > 1.0 && t > 0.8) t = 0.8 + 0.2 * (1.0 - exp(-(t - 0.8) / 0.2));
-            c *= t / y;
+    /// Still/gallery/editor/export entry point. `image` is the developed base descriptor or Display P3 CIImage.
+    static func apply(_ recipe: Recipe, to image: CIImage, depthTexture: MTLTexture? = nil) -> CIImage? {
+        guard let v9Look = recipe.v9Look else { return nil }
+        guard let path = image.properties[v5SourceURLKey] as? String else { return nil }
+        let isRaw = (image.properties[v5IsRAWKey] as? Bool) ?? true
+        if !isRaw {
+            return DefinitiveGradingEngine.renderDisplayP3CIImage(
+                image, look: v9Look, exposureEV: recipe.exposure,
+                warmth: recipe.warmth, contrast: recipe.contrast, saturation: recipe.saturation,
+                padTone: recipe.padTone, padColor: recipe.padColor
+            )
         }
-        return vec4(c * px.a, px.a);
-    }
-    """)
-
-    /// applyLook: the only creative operation, identical for viewfinder, gallery, editor and export.
-    static func applyLook(_ look: Grade.Look, to image: CIImage, exposure: Double, contrast: Double,
-                          warmth: Double, saturation: Double) -> CIImage? {
-        guard exposure.isFinite, abs(exposure) < 8, contrast.isFinite, warmth.isFinite, saturation.isFinite else { return nil }
-        var img = image
-        let mono = look == .silver
-        let w = mono ? 0 : warmth, s = mono ? 1 : saturation
-        if exposure != 0 || contrast != 0 || w != 0 || s != 1 {
-            guard let adjusted = adjust?.apply(extent: img.extent, arguments: [img, exp2(exposure), w, s, contrast]) else { return nil }
-            img = adjusted
-        }
-        return Grade.apply(look, to: img)
+        let url = URL(fileURLWithPath: path)
+        let bias = (image.properties[v5CaptureBiasKey] as? Double) ?? recipe.baseExposure
+        let crop = (image.properties[v5CropKey] as? Double) ?? recipe.crop
+        let effCrop = recipe.captureProvenanceV9?.effectiveCropRatio ?? crop
+        let defaultSide = Int(guideSide)
+        let reqSide = (image.properties[v5MaxSideKey] as? Int) ?? defaultSide
+        guard let res = DefinitiveGradingEngine.renderGuideCGImage(
+            url: url, look: v9Look, captureBias: bias, crop: crop,
+            maxSide: reqSide > 0 ? reqSide : defaultSide,
+            effectiveCropRatio: effCrop,
+            userEV: recipe.exposure, userWarmth: recipe.warmth, userContrast: recipe.contrast,
+            userSaturation: recipe.saturation,
+            userHighlights: recipe.skyLight, userShadows: recipe.groundLight, userSky: recipe.subjectLight,
+            padTone: recipe.padTone, padColor: recipe.padColor,
+            grainSeed: recipe.grainSeed ?? 1337,
+            savedPlan: recipe.gradingPlanV10,
+            savedV18State: recipe.v18GradingState,
+            enableDetail: true, isSliderEdit: true,
+            opticalPhysics: recipe.resolvedOpticalPhysics ?? .v18Bypass,
+            depthTexture: depthTexture
+        ) else { return nil }
+        return CIImage(cgImage: res.image)
     }
 
-    /// Still/gallery/editor/export entry point. `image` is the developed base (Recipe.baseExposure already applied).
-    static func apply(_ recipe: Recipe, to image: CIImage) -> CIImage? {
-        if let p = recipe.v2 {
-            return V2.render(p, image, exposure: recipe.exposure, warmth: recipe.warmth,
-                             saturation: recipe.saturation, contrast: recipe.contrast,
-                             grainSeed: recipe.grainSeed)
+    /// Ultra-fast pass for tiny editor filter-strip tiles & instant thumbnails.
+    static func applyFast(_ recipe: Recipe, to image: CIImage, depthTexture: MTLTexture? = nil) -> CIImage? {
+        guard let v9Look = recipe.v9Look else { return nil }
+        guard let path = image.properties[v5SourceURLKey] as? String else { return nil }
+        let isRaw = (image.properties[v5IsRAWKey] as? Bool) ?? true
+        if !isRaw {
+            return DefinitiveGradingEngine.renderDisplayP3CIImage(
+                image, look: v9Look, exposureEV: recipe.exposure,
+                warmth: recipe.warmth, contrast: recipe.contrast, saturation: recipe.saturation,
+                padTone: recipe.padTone, padColor: recipe.padColor
+            )
         }
-        guard let look = recipe.look else { return nil }
-        return applyLook(look, to: image, exposure: recipe.exposure, contrast: recipe.contrast,
-                         warmth: recipe.warmth, saturation: recipe.saturation)
+        let url = URL(fileURLWithPath: path)
+        let bias = (image.properties[v5CaptureBiasKey] as? Double) ?? recipe.baseExposure
+        let crop = (image.properties[v5CropKey] as? Double) ?? recipe.crop
+        let effCrop = recipe.captureProvenanceV9?.effectiveCropRatio ?? crop
+        guard let res = DefinitiveGradingEngine.renderGuideCGImage(
+            url: url, look: v9Look, captureBias: bias, crop: crop, maxSide: 220,
+            effectiveCropRatio: effCrop,
+            userEV: recipe.exposure, userWarmth: recipe.warmth, userContrast: recipe.contrast,
+            userSaturation: recipe.saturation,
+            userHighlights: recipe.skyLight, userShadows: recipe.groundLight, userSky: recipe.subjectLight,
+            padTone: recipe.padTone, padColor: recipe.padColor,
+            grainSeed: recipe.grainSeed ?? 1337,
+            savedPlan: recipe.gradingPlanV10,
+            savedV18State: recipe.v18GradingState,
+            enableDetail: false, isSliderEdit: true,
+            opticalPhysics: recipe.resolvedOpticalPhysics ?? .v18Bypass,
+            depthTexture: depthTexture
+        ) else { return nil }
+        return CIImage(cgImage: res.image)
     }
 
-    /// Ultra-fast 33³ LUT pass (no Gaussian blur pyramid) for tiny editor filter-strip tiles & instant thumbnails.
-    static func applyFast(_ recipe: Recipe, to image: CIImage) -> CIImage? {
-        if let p = recipe.v2 {
-            return V2.render(p, image, exposure: recipe.exposure, warmth: recipe.warmth,
-                             saturation: recipe.saturation, contrast: recipe.contrast,
-                             grainSeed: recipe.grainSeed, fast: true)
-        }
-        return apply(recipe, to: image)
-    }
-
-    /// Viewfinder: ISP video frames. V2 brings them into scene domain via the luminance-only ISP adapter.
-    static func applyPreview(_ recipe: Recipe, to frame: CIImage) -> CIImage? {
-        if let p = recipe.v2 {
-            return V2.render(p, frame, exposure: recipe.exposure, warmth: 0, saturation: 1, contrast: 0, video: true)
-        }
-        return apply(recipe, to: adaptPreview(frame))
+    /// Viewfinder / Video Recording / Sport Mode CIImage preview grading.
+    static func applyPreview(_ recipe: Recipe, to frame: CIImage, focalMM: Double = 35.0) -> CIImage? {
+        let v9Look = recipe.v9Look ?? DefinitiveLookID.resolve(recipe.filter) ?? .defaultLook
+        return DefinitiveGradingEngine.renderDisplayP3CIImage(
+            frame, look: v9Look, exposureEV: recipe.exposure,
+            padTone: recipe.padTone, padColor: recipe.padColor
+        )
     }
 
     static func shutterURL(for original: URL) -> URL {
@@ -268,11 +445,30 @@ enum Look {
         original.deletingPathExtension().appendingPathExtension("isp.tiff")
     }
 
-    static func writeJPEG(_ url: URL, recipe: Recipe, to destination: URL) -> Bool {
+    static func writeJPEG(_ url: URL, recipe: Recipe, to destination: URL, depthTexture: MTLTexture? = nil) -> Bool {
         exportLock.withLock {
             autoreleasepool {
-                guard let base = base(url, recipe), let image = apply(recipe, to: base) else { return false }
-                let metadata = exportProperties(source: url, recipe: recipe, renderedFrom: url.pathExtension.lowercased())
+                let sourceTag = recipe.outputSource ?? "bettercamRaw"
+                let metadata = exportProperties(source: url, recipe: recipe, renderedFrom: sourceTag)
+                if let v9Look = recipe.v9Look, isRAWFile(url) {
+                    let effCrop = recipe.captureProvenanceV9?.effectiveCropRatio ?? recipe.crop
+                    return DefinitiveGradingEngine.writeTiledJPEG(
+                        url: url, to: destination, look: v9Look,
+                        captureBias: recipe.baseExposure, crop: recipe.crop, effectiveCropRatio: effCrop,
+                        userEV: recipe.exposure, userWarmth: recipe.warmth, userContrast: recipe.contrast,
+                        userSaturation: recipe.saturation,
+                        userHighlights: recipe.skyLight, userShadows: recipe.groundLight, userSky: recipe.subjectLight,
+                        padTone: recipe.padTone, padColor: recipe.padColor,
+                        grainSeed: recipe.grainSeed ?? 1337,
+                        savedPlan: recipe.gradingPlanV10,
+                        savedV18State: recipe.v18GradingState,
+                        metadata: metadata, quality: 0.95,
+                        opticalPhysics: recipe.resolvedOpticalPhysics ?? .v18Bypass,
+                        depthTexture: depthTexture
+                    )
+                }
+                guard let base = base(url, recipe),
+                      let image = apply(recipe, to: base, depthTexture: depthTexture) else { return false }
                 defer { exportContext.clearCaches() }
                 if image.extent.width * image.extent.height > 16_000_000 {
                     return tiledJPEG(image, metadata: metadata, to: destination)
@@ -287,11 +483,65 @@ enum Look {
         }
     }
 
-    /// The same full-source rendering used by export, restricted to the requested editor region.
-    static func renderDetail(_ url: URL, recipe: Recipe, rect: CGRect, scale: CGFloat) -> CGImage? {
+    /// Primary native-resolution 10-bit Display P3 HEIF archival/export master for BetterCam Definitive.
+    static func writeHEIF10(_ url: URL, recipe: Recipe, to destination: URL, depthTexture: MTLTexture? = nil) -> Bool {
         exportLock.withLock {
             autoreleasepool {
-                guard let base = base(url, recipe), let image = apply(recipe, to: base) else { return nil }
+                let sourceTag = recipe.outputSource ?? "bettercamRaw"
+                let metadata = exportProperties(source: url, recipe: recipe, renderedFrom: sourceTag)
+                if let v9Look = recipe.v9Look, isRAWFile(url) {
+                    let effCrop = recipe.captureProvenanceV9?.effectiveCropRatio ?? recipe.crop
+                    return DefinitiveGradingEngine.writeTiledHEIF10(
+                        url: url, to: destination, look: v9Look,
+                        captureBias: recipe.baseExposure, crop: recipe.crop, effectiveCropRatio: effCrop,
+                        userEV: recipe.exposure, userWarmth: recipe.warmth, userContrast: recipe.contrast,
+                        userSaturation: recipe.saturation,
+                        userHighlights: recipe.skyLight, userShadows: recipe.groundLight, userSky: recipe.subjectLight,
+                        padTone: recipe.padTone, padColor: recipe.padColor,
+                        grainSeed: recipe.grainSeed ?? 1337,
+                        savedPlan: recipe.gradingPlanV10,
+                        savedV18State: recipe.v18GradingState,
+                        metadata: metadata, quality: 0.94,
+                        opticalPhysics: recipe.resolvedOpticalPhysics ?? .v18Bypass,
+                        depthTexture: depthTexture
+                    )
+                }
+                guard let base = base(url, recipe),
+                      let image = apply(recipe, to: base, depthTexture: depthTexture) else { return false }
+                defer { exportContext.clearCaches() }
+                do {
+                    try exportContext.writeHEIF10Representation(of: image.settingProperties(metadata), to: destination,
+                        colorSpace: outputSpace,
+                        options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.94])
+                    return true
+                } catch { return false }
+            }
+        }
+    }
+
+    /// The same full-source rendering used by export, restricted to the requested editor region.
+    static func renderDetail(_ url: URL, recipe: Recipe, rect: CGRect, scale: CGFloat, depthTexture: MTLTexture? = nil) -> CGImage? {
+        exportLock.withLock {
+            autoreleasepool {
+                if let v9Look = recipe.v9Look, isRAWFile(url) {
+                    let effCrop = recipe.captureProvenanceV9?.effectiveCropRatio ?? recipe.crop
+                    return DefinitiveGradingEngine.renderDetailTile(
+                        url: url, look: v9Look,
+                        captureBias: recipe.baseExposure, crop: recipe.crop, effectiveCropRatio: effCrop,
+                        rectCI: rect, scale: scale,
+                        userEV: recipe.exposure, userWarmth: recipe.warmth, userContrast: recipe.contrast,
+                        userSaturation: recipe.saturation,
+                        userHighlights: recipe.skyLight, userShadows: recipe.groundLight, userSky: recipe.subjectLight,
+                        padTone: recipe.padTone, padColor: recipe.padColor,
+                        grainSeed: recipe.grainSeed ?? 1337,
+                        savedPlan: recipe.gradingPlanV10,
+                        savedV18State: recipe.v18GradingState,
+                        opticalPhysics: recipe.resolvedOpticalPhysics ?? .v18Bypass,
+                        depthTexture: depthTexture
+                    )
+                }
+                guard let base = base(url, recipe),
+                      let image = apply(recipe, to: base, depthTexture: depthTexture) else { return nil }
                 let region = rect.intersection(base.extent).integral
                 guard !region.isEmpty else { return nil }
                 let tile = image.cropped(to: region)
@@ -360,6 +610,7 @@ enum Look {
     static func purge() {
         context.clearCaches()
         previewContext.clearCaches()
+        DefinitiveEngine.purgeMemory()
     }
 
     #if canImport(UIKit)
@@ -384,7 +635,9 @@ enum Look {
         var tiff: [String: Any] = [
             kCGImagePropertyTIFFSoftware as String: "bettercam render \(version)",
             kCGImagePropertyTIFFImageDescription as String: "look=\(recipe.filter) source=\(renderedFrom) \(settings)"
-                + (recipe.v2 != nil ? " v2=\(V2.version)" : ""),
+                + (recipe.v9Look != nil
+                    ? " engine=\(DefinitiveEngine.version) look=\(recipe.v9Look!.rawValue)"
+                    : ""),
         ]
         for k in [kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel, kCGImagePropertyTIFFDateTime] {
             tiff[k as String] = origTIFF[k as String]

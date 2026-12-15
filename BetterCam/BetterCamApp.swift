@@ -2,7 +2,9 @@ import SwiftUI
 
 @main
 struct BetterCamApp: App {
-    init() { V2.warm() }
+    init() {
+        DefinitiveEngine.warm()
+    }
 
     var body: some Scene {
         WindowGroup {

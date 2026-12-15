@@ -17,6 +17,7 @@ final class VideoRecorder {
 
     private static let log = Logger(subsystem: "bettercam", category: "video")
     private let queue = DispatchQueue(label: "bettercam.video.writer", qos: .userInitiated)
+    private let inFlightVideo = DispatchSemaphore(value: 2)
     private let ciContext: CIContext
 
     private var writer: AVAssetWriter?
@@ -66,7 +67,7 @@ final class VideoRecorder {
                 ],
                 AVVideoColorPropertiesKey: [
                     AVVideoColorPrimariesKey: AVVideoColorPrimaries_P3_D65,
-                    AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                    AVVideoTransferFunctionKey: AVVideoTransferFunction_IEC_sRGB,
                     AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
                 ],
             ]
@@ -126,9 +127,14 @@ final class VideoRecorder {
     }
 
     /// Append a live-graded V2 `CIImage` frame (in upright portrait viewfinder coordinates).
+    /// Non-blocking bounded semaphore guarantees the live camera CVPixelBuffer pool can never stall or freeze.
     func appendVideo(image: CIImage, pts: CMTime) {
+        guard inFlightVideo.wait(timeout: .now()) == .success else { return }
+        let sem = inFlightVideo
         queue.async { [weak self] in
-            guard let self, self.recording,
+            defer { sem.signal() }
+            guard let self else { return }
+            guard self.recording,
                   let writer = self.writer, writer.status == .writing,
                   let vIn = self.videoInput, vIn.isReadyForMoreMediaData,
                   let adaptor = self.adaptor, let pool = adaptor.pixelBufferPool else { return }
@@ -162,10 +168,10 @@ final class VideoRecorder {
             var pbOut: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut) == kCVReturnSuccess, let pb = pbOut else { return }
 
-            // Attach Display P3 color space metadata directly to pixel buffer.
+            // Attach Display P3 (sRGB IEC 61966-2-1 transfer, matching Look.outputSpace & AVVideoTransferFunction_IEC_sRGB)
+            // directly to the 32BGRA pixel buffer (no YCbCr matrix on an RGB buffer!).
             CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate)
-            CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-            CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
 
             self.ciContext.render(fitted, to: pb, bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: Look.outputSpace)
             if adaptor.append(pb, withPresentationTime: pts) {
