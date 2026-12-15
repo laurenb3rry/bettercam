@@ -23,7 +23,7 @@ import os
 enum BayerBurstEngine {
     /// Canonical default frame count for 1x static/handheld Bayer RAW burst capture.
     static let defaultBurstFrameCount: Int = 6
-    static let softwareTagValue: String = "BetterCam SystemA v3.0 Linear16"
+    static let softwareTagValue: String = BayerDNGWriter.softwareTagValue
 
     struct RawFrame {
         let pixelBuffer: CVPixelBuffer
@@ -53,9 +53,9 @@ enum BayerBurstEngine {
     struct MergeMetadata: Sendable {
         let effectiveFocalMM: Double
         let lensTag: String
-        let cropFactor: Double            // 1.0, 1.17, 1.46, 2.0 -> applied via LinearDNGEncoder / DefaultCrop
+        let cropFactor: Double            // 1.0, 1.17, 1.46, 1.20 -> written via BayerDNGWriter DefaultCropOrigin/DefaultCropSize
         let highlightBiasEV: Double       // in [-1.8, +0.9] -> stamped to EXIF ExposureBiasValue & ImageDescription
-        let baselineExposureEV: Double    // up to 2.50 EV radiometric delta -> baked cleanly in Float32 by LinearDNGEncoder
+        let baselineExposureEV: Double    // incremental radiometric EV delta -> handled cleanly by BayerDNGWriter
         let iso: Float?
         let exposureDurationSec: Double?
         let isDarkSurroundHighlightProtection: Bool
@@ -105,9 +105,9 @@ enum BayerBurstEngine {
         let referenceSharpness: Double
         let baselineExposureEV: Double
         let elapsedMs: Double
-        let softwareTag: String           // "BetterCam SystemA v3.0 Linear16"
+        let softwareTag: String           // "BetterCam SystemA v4 Bayer"
         let imageDescription: String
-        let outputFormat: String          // "Linear16" | "BayerCFA"
+        let outputFormat: String          // "BayerCFA"
         let gainMapApplied: Bool
         let shadingMinGain: Float
         let shadingMaxGain: Float
@@ -184,6 +184,10 @@ enum BayerBurstEngine {
         var g1y: UInt32
         var meanFloor: Float
         var satLimit: Float
+        var noiseAlphaG: Float
+        var noiseBetaG: Float
+        var invSpanG: Float
+        var noiseGateK: Float
     }
 
     private struct QuadParams {
@@ -234,6 +238,10 @@ enum BayerBurstEngine {
         var blocksY: UInt32
         var offsetX: Int32
         var offsetY: Int32
+        var iso: Float
+        var hfTightness: Float
+        var excessResidualThresh: Float
+        var excessResidualHigh: Float
     }
 
     private struct FinalizeParams {
@@ -398,39 +406,16 @@ enum BayerBurstEngine {
         return mergeV2(frames: frames, metadata: meta)?.dngData
     }
 
-    private static func makeCalibrationInput(from metadata: MergeMetadata) -> LinearDNGEncoder.CalibrationInput? {
-        guard metadata.lensDistortionLookupTable != nil
-           || metadata.lensDistortionCenter != nil
-           || metadata.calibrationReferenceDimensions != nil else {
-            return nil
-        }
-        return LinearDNGEncoder.CalibrationInput(
-            lensDistortionLookupTable: metadata.lensDistortionLookupTable,
-            lensDistortionCenter: metadata.lensDistortionCenter,
-            referenceDimensions: metadata.calibrationReferenceDimensions
-        )
-    }
-
     private static func sanitizeBaselineExposureEV(_ rawEV: Double, metadata: MergeMetadata) -> Double {
         if metadata.isDarkSurroundHighlightProtection && metadata.highlightBiasEV < -0.1 {
             return 0.0
         }
         let safe = rawEV.isFinite ? rawEV : 0.0
-        let maxCap: Double
-        if metadata.highlightBiasEV >= -0.1 {
-            maxCap = 2.50
-        } else if (metadata.iso ?? 0) < 800 {
-            maxCap = 0.50
-        } else {
-            maxCap = 1.25
-        }
-        return min(maxCap, max(0.0, safe))
+        return min(2.50, max(0.0, safe))
     }
 
     /// Combines the reference DNG's per-lens factory `BaselineExposure` anchor (IFD0 Tag `50730`)
-    /// with System A's sanitized incremental metering compensation delta, clamped safely to `[-4.0, +4.0] EV`.
-    /// Note: `LinearDNGEncoder` bakes excess target EV cleanly in Float32 linear space and bounds the
-    /// written DNG `BaselineExposure` tag strictly to `[-0.5, +0.5]`.
+    /// with System A's sanitized incremental metering compensation delta, clamped safely to `[-4.0, +6.5] EV`.
     static func effectiveBaselineExposureEV(
         factoryEV: Double,
         deltaCompensationEV: Double,
@@ -438,7 +423,7 @@ enum BayerBurstEngine {
     ) -> Double {
         let safeFactory = factoryEV.isFinite ? factoryEV : 0.0
         let safeDelta = sanitizeBaselineExposureEV(deltaCompensationEV, metadata: metadata)
-        return max(-4.0, min(4.0, safeFactory + safeDelta))
+        return max(-4.0, min(6.5, safeFactory + safeDelta))
     }
 
     /// Computes sharpness-score and gyro outlier rejection thresholds for multi-frame merge.
@@ -463,10 +448,9 @@ enum BayerBurstEngine {
         return (scoreCutoff, gyroCutoff)
     }
 
-    /// Single-frame System A v3 encoder: routes through `LinearDNGEncoder.encodeSingleFrameLinear16DNG`
-    /// when GPU + DNG inspection are available so single-frame daylight captures receive identical
-    /// baked flat-field shading, rectilinear dewarp, focal crop, and Linear16 DNG parity as multi-frame
-    /// `mergeV2`. Falls back cleanly to zero-GPU metadata-only Bayer CFA patching if unavailable.
+    /// Single-frame System A v4 encoder: routes through `BayerDNGWriter.writeSingleFrameBayerDNG`
+    /// when a raw `CVPixelBuffer` + DNG header are available so single-frame captures emit identical
+    /// uncropped 16-bit Bayer CFA DNGs (`BL=512`, `WL=65535`, OpcodeList3 crop fix) as multi-frame `mergeV2`.
     static func patchDNGMetadataOnly(
         referenceDNG: Data,
         metadata: MergeMetadata,
@@ -482,63 +466,59 @@ enum BayerBurstEngine {
             deltaCompensationEV: deltaBaselineEV,
             metadata: metadata
         )
+        let focalInt = max(1, Int(metadata.effectiveFocalMM.rounded()))
+        let baseDesc = "frames=1/1;rej=0;ref=0;gyro=\(String(format: "%.3f", referenceGyroRadPerSec));lens=\(metadata.lensTag);focal=\(focalInt)mm;crop=\(String(format: "%.2f", metadata.cropFactor));hiBias=\(String(format: "%+.2f", metadata.highlightBiasEV))EV"
 
-        if let mtl = metalState, let info {
-            if let encoded = LinearDNGEncoder.encodeSingleFrameLinear16DNG(
-                device: mtl.device,
-                commandQueue: mtl.queue,
-                pixelBuffer: pixelBuffer,
-                referenceDNG: referenceDNG,
-                rawInfo: info,
-                cropFactor: metadata.cropFactor,
-                effectiveFocalMM: metadata.effectiveFocalMM,
-                targetBaselineExposureEV: finalBaselineEV,
-                wbGains: metadata.wbGains,
-                calibration: makeCalibrationInput(from: metadata),
-                referenceGyroRadPerSec: referenceGyroRadPerSec,
-                highlightBiasEV: metadata.highlightBiasEV,
-                exposureBiasEV: metadata.highlightBiasEV,
-                lensTag: metadata.lensTag
-            ) {
+        if let pb = pixelBuffer, let info,
+           let written = BayerDNGWriter.writeSingleFrameBayerDNG(
+            pixelBuffer: pb,
+            referenceDNG: referenceDNG,
+            rawInfo: info,
+            focalLength35mm: focalInt,
+            cropFactor: metadata.cropFactor,
+            desiredExposureDeltaEV: deltaBaselineEV,
+            exposureBiasEV: metadata.highlightBiasEV,
+            wbGains: metadata.wbGains,
+            diagnosticDescription: baseDesc
+           ) {
+            let sanity = verifyBinaryDNGSanity(
+                written.dngData,
+                expectedWidth: written.outputWidth,
+                expectedHeight: written.outputHeight
+            )
+            if sanity.passed {
                 let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
                 return MergeResult(
-                    dngData: encoded.dngData,
+                    dngData: written.dngData,
                     framesCaptured: 1,
                     framesMerged: 1,
                     referenceIndex: 0,
                     referenceGyroRadPerSec: referenceGyroRadPerSec,
                     referenceSharpness: 0.0,
-                    baselineExposureEV: encoded.finalBaselineExposureEV,
+                    baselineExposureEV: written.finalBaselineExposureEV,
                     elapsedMs: elapsed,
-                    softwareTag: encoded.softwareTag,
-                    imageDescription: encoded.imageDescription,
-                    outputFormat: "Linear16",
-                    gainMapApplied: encoded.gainMapApplied,
-                    shadingMinGain: encoded.shadingMinGain,
-                    shadingMaxGain: encoded.shadingMaxGain,
-                    dewarpApplied: encoded.dewarpApplied,
-                    dewarpSource: encoded.dewarpSource,
+                    softwareTag: written.softwareTag,
+                    imageDescription: written.imageDescription,
+                    outputFormat: "BayerCFA",
+                    gainMapApplied: written.vignetteBaked,
+                    shadingMinGain: 1.0,
+                    shadingMaxGain: 1.0,
+                    dewarpApplied: written.warp2Scaled,
+                    dewarpSource: written.warp2Scaled ? "opcode14_scaled" : "native",
                     framesRejected: 0,
-                    blackLevel: encoded.blackLevel,
-                    bakedGainEV: encoded.bakedGainEV,
-                    outputWidth: encoded.outputWidth,
-                    outputHeight: encoded.outputHeight
+                    blackLevel: written.blackLevel,
+                    bakedGainEV: log2(Double(max(written.linearScale, 1e-4))),
+                    outputWidth: written.outputWidth,
+                    outputHeight: written.outputHeight
                 )
+            } else {
+                log.error("BayerDNGWriter single-frame sanity FAILED (\(sanity.summary, privacy: .public)); returning untouched reference DNG")
             }
         }
 
-        let focalInt = max(1, Int(metadata.effectiveFocalMM.rounded()))
-        let desc = "frames=1/1;ref=0;gyro=\(String(format: "%.3f", referenceGyroRadPerSec));lens=\(focalInt)mm;crop=\(String(format: "%.2f", metadata.cropFactor));hiBias=\(String(format: "%+.2f", metadata.highlightBiasEV))EV;bl=\(String(format: "%+.2f", finalBaselineEV))EV"
-        let patched = patchDNGMetadataOnly(
-            referenceDNG: referenceDNG,
-            metadata: metadata,
-            clampedBaselineEV: deltaBaselineEV,
-            imageDescription: desc,
-            framesMerged: 1
-        ) ?? referenceDNG
         let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
         return MergeResult(
-            dngData: patched,
+            dngData: referenceDNG,
             framesCaptured: 1,
             framesMerged: 1,
             referenceIndex: 0,
@@ -547,7 +527,7 @@ enum BayerBurstEngine {
             baselineExposureEV: finalBaselineEV,
             elapsedMs: elapsed,
             softwareTag: softwareTagValue,
-            imageDescription: desc,
+            imageDescription: "\(baseDesc);bl=\(String(format: "%+.2f", finalBaselineEV))EV;fallback=raw",
             outputFormat: "BayerCFA",
             framesRejected: 0,
             blackLevel: Double(info?.blackLevel ?? 0),
@@ -556,9 +536,9 @@ enum BayerBurstEngine {
         )
     }
 
-    /// System A v3 memory-safe O(1)-RAM streaming multi-frame Bayer RAW merger (supports up to 24 frames),
+    /// System A v4 memory-safe O(1)-RAM streaming multi-frame Bayer RAW merger (supports up to 24 frames),
     /// HDR+ joint-quad DCT Wiener & saturation-guarded ghost rejection, signed Float32 accumulation,
-    /// and Linear16 DNG encoding via `LinearDNGEncoder`.
+    /// and pure uncropped 16-bit Bayer CFA DNG output via `BayerDNGWriter`.
     static func mergeV2(frames: [RawFrame], metadata: MergeMetadata) -> MergeResult? {
         guard !frames.isEmpty else { return nil }
         guard let fallbackDNG = frames.first(where: { $0.dngData != nil })?.dngData else { return nil }
@@ -574,10 +554,10 @@ enum BayerBurstEngine {
         let start = ProcessInfo.processInfo.systemUptime
         let deltaBaselineEV = sanitizeBaselineExposureEV(metadata.baselineExposureEV, metadata: metadata)
         let totalCaptured = frames.count
+        let focalInt = max(1, Int(metadata.effectiveFocalMM.rounded()))
 
-        func formatDescription(merged: Int, refIdx: Int, refGyro: Double, finalBaselineEV: Double) -> String {
-            let focalInt = max(1, Int(metadata.effectiveFocalMM.rounded()))
-            return "frames=\(merged)/\(totalCaptured);ref=\(refIdx);gyro=\(String(format: "%.3f", refGyro));lens=\(focalInt)mm;crop=\(String(format: "%.2f", metadata.cropFactor));hiBias=\(String(format: "%+.2f", metadata.highlightBiasEV))EV;bl=\(String(format: "%+.2f", finalBaselineEV))EV"
+        func formatDescription(merged: Int, rejected: Int, refIdx: Int, refGyro: Double, finalBaselineEV: Double) -> String {
+            return "frames=\(merged)/\(totalCaptured);rej=\(rejected);ref=\(refIdx);gyro=\(String(format: "%.3f", refGyro));lens=\(metadata.lensTag);focal=\(focalInt)mm;crop=\(String(format: "%.2f", metadata.cropFactor));hiBias=\(String(format: "%+.2f", metadata.highlightBiasEV))EV;bl=\(String(format: "%+.2f", finalBaselineEV))EV"
         }
 
         func makeMetadataOnlyFallback(refIdx: Int, refGyro: Double, sharpness: Double) -> MergeResult {
@@ -589,17 +569,58 @@ enum BayerBurstEngine {
                 deltaCompensationEV: deltaBaselineEV,
                 metadata: metadata
             )
-            let desc = formatDescription(merged: 1, refIdx: refIdx, refGyro: refGyro, finalBaselineEV: finalBaselineEV)
-            let patched = patchDNGMetadataOnly(
+            let desc = formatDescription(
+                merged: 1,
+                rejected: max(0, totalCaptured - 1),
+                refIdx: refIdx,
+                refGyro: refGyro,
+                finalBaselineEV: finalBaselineEV
+            )
+            if let fallbackInfo,
+               let written = BayerDNGWriter.writeSingleFrameBayerDNG(
+                pixelBuffer: frames[refIdx].pixelBuffer,
                 referenceDNG: containerDNG,
-                metadata: metadata,
-                clampedBaselineEV: deltaBaselineEV,
-                imageDescription: desc,
-                framesMerged: 1
-            ) ?? containerDNG
+                rawInfo: fallbackInfo,
+                focalLength35mm: focalInt,
+                cropFactor: metadata.cropFactor,
+                desiredExposureDeltaEV: deltaBaselineEV,
+                exposureBiasEV: metadata.highlightBiasEV,
+                wbGains: metadata.wbGains,
+                diagnosticDescription: desc
+               ) {
+                let sanity = verifyBinaryDNGSanity(
+                    written.dngData,
+                    expectedWidth: written.outputWidth,
+                    expectedHeight: written.outputHeight
+                )
+                if sanity.passed {
+                    let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
+                    return MergeResult(
+                        dngData: written.dngData,
+                        framesCaptured: totalCaptured,
+                        framesMerged: 1,
+                        referenceIndex: refIdx,
+                        referenceGyroRadPerSec: refGyro,
+                        referenceSharpness: sharpness,
+                        baselineExposureEV: written.finalBaselineExposureEV,
+                        elapsedMs: elapsed,
+                        softwareTag: written.softwareTag,
+                        imageDescription: written.imageDescription,
+                        outputFormat: "BayerCFA",
+                        gainMapApplied: written.vignetteBaked,
+                        dewarpApplied: written.warp2Scaled,
+                        dewarpSource: written.warp2Scaled ? "opcode14_scaled" : "native",
+                        framesRejected: max(0, totalCaptured - 1),
+                        blackLevel: written.blackLevel,
+                        bakedGainEV: log2(Double(max(written.linearScale, 1e-4))),
+                        outputWidth: written.outputWidth,
+                        outputHeight: written.outputHeight
+                    )
+                }
+            }
             let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
             return MergeResult(
-                dngData: patched,
+                dngData: containerDNG,
                 framesCaptured: totalCaptured,
                 framesMerged: 1,
                 referenceIndex: refIdx,
@@ -695,8 +716,9 @@ enum BayerBurstEngine {
             let initWhitePB = max(Float(baseInfo.whiteLevel) * pbScale, maxInitBlack + 256.0)
             let initSpanPB = max(initWhitePB - maxInitBlack, 256.0)
 
-            // Step 1: Streaming Sharpest-Frame Reference Selection over first min(3, validIndices.count) frames
-            // using ONE reused staging texture (`stagingTex`) and ONE reused tile score buffer.
+            // Step 1: Full-Burst Streaming Tenengrad Sharpness Reference Selection over ALL validIndices
+            // (all 4 frames in 4f bursts, up to 6 in Night Stack) using ONE reused staging texture (`stagingTex`)
+            // and ONE reused tile score buffer.
             let activeCrop = metadata.cropFactor > 1.01 ? max(1.0, metadata.cropFactor) : 1.0
             let framedQW = Double(qw) / activeCrop
             let framedQH = Double(qh) / activeCrop
@@ -717,6 +739,21 @@ enum BayerBurstEngine {
                 options: .storageModeShared
             )
 
+            let initialISO: Float? = {
+                if let mISO = metadata.iso, mISO > 0 { return mISO }
+                if frames[firstValidIdx].iso > 0 { return frames[firstValidIdx].iso }
+                return frames.first(where: { $0.iso > 0 })?.iso
+            }()
+            let (initNoiseAlpha, initNoiseBeta) = resolveLinearNoiseModel(
+                noiseProfile: baseInfo.noiseProfile,
+                cfa: baseInfo.cfa,
+                iso: initialISO
+            )
+            let initG0Idx = Int((greenSites.g0y << 1) | greenSites.g0x)
+            let initG1Idx = Int((greenSites.g1y << 1) | greenSites.g1x)
+            let initNoiseAlphaG = 0.5 * (initNoiseAlpha[initG0Idx] + initNoiseAlpha[initG1Idx])
+            let initNoiseBetaG = 0.5 * (initNoiseBeta[initG0Idx] + initNoiseBeta[initG1Idx])
+
             var sharpParams = SharpnessParams(
                 blackPB: initBlackPB,
                 roiX0: UInt32(roiX0),
@@ -730,7 +767,11 @@ enum BayerBurstEngine {
                 g1x: greenSites.g1x,
                 g1y: greenSites.g1y,
                 meanFloor: 0.02 * initSpanPB,
-                satLimit: 0.98 * initSpanPB
+                satLimit: 0.98 * initSpanPB,
+                noiseAlphaG: initNoiseAlphaG,
+                noiseBetaG: initNoiseBetaG,
+                invSpanG: 1.0 / max(initSpanPB, 1.0),
+                noiseGateK: 6.5
             )
 
             func scoreTextureOnGPU(_ tex: MTLTexture, gyro: Double) -> Double {
@@ -759,11 +800,11 @@ enum BayerBurstEngine {
                     sumE += Double(v.x)
                     sumC += Double(v.y)
                 }
-                let energy = (sumC > 0.0) ? (sumE / sumC) : 0.0
+                let energy = (sumC > 0.0) ? sqrt(max(0.0, sumE / sumC)) : 0.0
                 return energy / (1.0 + 4.5 * max(0.0, gyro))
             }
 
-            let candidateCount = min(3, validIndices.count)
+            let candidateCount = min(6, validIndices.count)
             var cachedScores: [Int: Double] = [:]
             cachedScores.reserveCapacity(candidateCount)
             var refOrigIdx = firstValidIdx
@@ -845,6 +886,10 @@ enum BayerBurstEngine {
             sharpParams.g0y = refGreenSites.g0y
             sharpParams.g1x = refGreenSites.g1x
             sharpParams.g1y = refGreenSites.g1y
+            let refSpanPB = max(whitePB - maxBlackPB, 256.0)
+            sharpParams.meanFloor = 0.02 * refSpanPB
+            sharpParams.satLimit = 0.98 * refSpanPB
+            sharpParams.invSpanG = 1.0 / max(refSpanPB, 1.0)
 
             let (scoreCutoff, gyroCutoff) = Self.outlierCutoffs(
                 effectiveFocalMM: metadata.effectiveFocalMM,
@@ -969,6 +1014,17 @@ enum BayerBurstEngine {
                     cfa: info.cfa,
                     iso: effectiveISO
                 )
+                let refG0Idx = Int((refGreenSites.g0y << 1) | refGreenSites.g0x)
+                let refG1Idx = Int((refGreenSites.g1y << 1) | refGreenSites.g1x)
+                sharpParams.noiseAlphaG = 0.5 * (noiseAlpha[refG0Idx] + noiseAlpha[refG1Idx])
+                sharpParams.noiseBetaG = 0.5 * (noiseBeta[refG0Idx] + noiseBeta[refG1Idx])
+
+                let resolvedISO = max(40.0, Double(effectiveISO ?? 200.0))
+                let tLowISO = max(0.0, min(1.0, log2(max(resolvedISO, 100.0) / 200.0) / log2(640.0 / 200.0)))
+                let tHighISO = max(0.0, min(1.0, log2(max(resolvedISO, 640.0) / 640.0) / log2(1600.0 / 640.0)))
+                let hfTightness = Float(1.0 - tLowISO)
+                let excessResidualThresh = Float(0.35 + (0.60 - 0.35) * tHighISO)
+                let excessResidualHigh = Float(0.85 + (1.20 - 0.85) * tHighISO)
 
                 let s2X: Int32 = (w2 > w3) ? 2 : 1
                 let s2Y: Int32 = (h2 > h3) ? 2 : 1
@@ -1105,7 +1161,11 @@ enum BayerBurstEngine {
                             blocksX: UInt32(bX),
                             blocksY: UInt32(bY),
                             offsetX: ox,
-                            offsetY: oy
+                            offsetY: oy,
+                            iso: Float(resolvedISO),
+                            hfTightness: hfTightness,
+                            excessResidualThresh: excessResidualThresh,
+                            excessResidualHigh: excessResidualHigh
                         )
                         dispatch(cbFrame, mtl.psoMergeJointQuadDCT4x4, w: bX, h: bY) { enc in
                             enc.setTexture(refTex, index: 0)
@@ -1153,189 +1213,74 @@ enum BayerBurstEngine {
                 metadata: metadata
             )
 
-            // Release alignment pyramids immediately before LinearDNGEncoder allocates demosaic/shading/dewarp buffers
+            // Release alignment pyramids immediately before writing the final 16-bit Bayer CFA DNG
             refQ0 = nil; refQ1 = nil; refQ2 = nil; refQ3 = nil
             altQ0 = nil; altQ1 = nil; altQ2 = nil; altQ3 = nil
             shift3 = nil; shift2 = nil; shift1 = nil; shift0Raw = nil; shift0Smooth = nil
 
-            // Stage 4 (Primary v3 Path): Encode baked Linear16 DNG via LinearDNGEncoder
-            if f32BadCount == 0,
-               let encoded = LinearDNGEncoder.encodeLinear16DNG(
-                device: mtl.device,
-                commandQueue: mtl.queue,
-                mergedLinearBayerTexture: mergedLinearTex,
+            guard f32BadCount == 0 else {
+                log.error("BayerBurstV4 Float32 finalize saw \(f32BadCount) bad pixels; falling back to single-frame reference DNG")
+                return makeMetadataOnlyFallback(refIdx: refOrigIdx, refGyro: bestGyro, sharpness: bestScore)
+            }
+
+            // Stage 4: Write pure uncropped 16-bit Bayer CFA DNG (32803, Compression = 1, ~24.4 MB) via BayerDNGWriter
+            let desc = formatDescription(
+                merged: framesMerged,
+                rejected: framesRejected,
+                refIdx: refOrigIdx,
+                refGyro: bestGyro,
+                finalBaselineEV: targetBaselineEV
+            )
+            guard let written = BayerDNGWriter.writeBayerDNG(
+                linearMosaicTexture: mergedLinearTex,
                 referenceDNG: refDNG,
-                rawInfo: info,
+                focalLength35mm: focalInt,
                 cropFactor: metadata.cropFactor,
-                effectiveFocalMM: metadata.effectiveFocalMM,
-                targetBaselineExposureEV: targetBaselineEV,
-                wbGains: metadata.wbGains,
-                calibration: makeCalibrationInput(from: metadata),
-                framesCaptured: totalCaptured,
-                framesMerged: framesMerged,
-                framesRejected: framesRejected,
-                referenceIndex: refOrigIdx,
-                referenceGyroRadPerSec: bestGyro,
-                highlightBiasEV: metadata.highlightBiasEV,
+                desiredExposureDeltaEV: deltaBaselineEV,
+                effectiveFrameCount: framesMerged,
                 exposureBiasEV: metadata.highlightBiasEV,
-                lensTag: metadata.lensTag
-               ) {
-                let ms = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
-                log.info("BayerBurstV3 Linear16 merged \(framesMerged)/\(totalCaptured) frames (rej=\(framesRejected), ref=\(refOrigIdx), gyro=\(String(format: "%.3f", bestGyro)), sharp=\(String(format: "%.3f", bestScore)), bl=\(String(format: "%+.2f", encoded.finalBaselineExposureEV))EV, baked=\(String(format: "%+.2f", encoded.bakedGainEV))EV, gainMap=\(encoded.gainMapApplied), dewarp=\(encoded.dewarpSource, privacy: .public)) \(encoded.outputWidth)x\(encoded.outputHeight) in \(String(format: "%.0f", ms)) ms (\(encoded.dngData.count / 1_000_000) MB)")
-                return MergeResult(
-                    dngData: encoded.dngData,
-                    framesCaptured: totalCaptured,
-                    framesMerged: framesMerged,
-                    referenceIndex: refOrigIdx,
-                    referenceGyroRadPerSec: bestGyro,
-                    referenceSharpness: bestScore,
-                    baselineExposureEV: encoded.finalBaselineExposureEV,
-                    elapsedMs: ms,
-                    softwareTag: encoded.softwareTag,
-                    imageDescription: encoded.imageDescription,
-                    outputFormat: "Linear16",
-                    gainMapApplied: encoded.gainMapApplied,
-                    shadingMinGain: encoded.shadingMinGain,
-                    shadingMaxGain: encoded.shadingMaxGain,
-                    dewarpApplied: encoded.dewarpApplied,
-                    dewarpSource: encoded.dewarpSource,
-                    framesRejected: framesRejected,
-                    blackLevel: encoded.blackLevel,
-                    bakedGainEV: encoded.bakedGainEV,
-                    outputWidth: encoded.outputWidth,
-                    outputHeight: encoded.outputHeight
-                )
-            }
-
-            if f32BadCount > 0 {
-                log.error("BayerBurstV3 Float32 finalize saw \(f32BadCount) bad pixels; falling back to untouched reference DNG")
-                return makeMetadataOnlyFallback(refIdx: refOrigIdx, refGyro: bestGyro, sharpness: bestScore)
-            }
-
-            // Fallback Path: Native Bayer CFA 16-bit DNG if LinearDNGEncoder returns nil
-            let outputScale = 1
-            let outBlackD = info.blackLevels
-            let outWhiteI = min(65535, info.whiteLevel)
-            let outBlackF = SIMD4<Float>(Float(outBlackD[0]), Float(outBlackD[1]), Float(outBlackD[2]), Float(outBlackD[3]))
-            let outWhiteF = Float(outWhiteI)
-            let outSpanF = SIMD4<Float>(
-                max(outWhiteF - outBlackF.x, 1.0),
-                max(outWhiteF - outBlackF.y, 1.0),
-                max(outWhiteF - outBlackF.z, 1.0),
-                max(outWhiteF - outBlackF.w, 1.0)
-            )
-            let pixelByteCount = w * h * MemoryLayout<UInt16>.stride
-            guard let outPixelBuf = mtl.device.makeBuffer(length: pixelByteCount, options: .storageModeShared),
-                  let cbFinal = mtl.queue.makeCommandBuffer() else {
-                return makeMetadataOnlyFallback(refIdx: refOrigIdx, refGyro: bestGyro, sharpness: bestScore)
-            }
-            memset(statsBuf.contents(), 0, parityStatsByteLength)
-
-            let outputBigEndian: UInt32 = info.isBigEndian ? 1 : 0
-            var finP = FinalizeParams(
-                outBlack: outBlackF,
-                outSpan: outSpanF,
-                bayerW: UInt32(w),
-                bayerH: UInt32(h),
-                outWhite: outWhiteF,
-                outputBigEndian: outputBigEndian
-            )
-            dispatch(cbFinal, mtl.psoFinalize, w: w, h: h) { enc in
-                enc.setTexture(accumSum, index: 0)
-                enc.setTexture(accumW, index: 1)
-                enc.setBuffer(outPixelBuf, offset: 0, index: 0)
-                enc.setBuffer(statsBuf, offset: 0, index: 1)
-                enc.setBytes(&finP, length: MemoryLayout<FinalizeParams>.size, index: 2)
-            }
-
-            let paritySpec = makeParityParams(
-                width: w,
-                height: h,
-                refBlack: blackPB,
-                refInvSpan: invSpanPB,
-                outBlack: outBlackF,
-                outSpan: outSpanF,
-                outWhite: UInt32(outWhiteI),
-                mergedBigEndian: info.isBigEndian,
-                cropFactor: metadata.cropFactor
-            )
-            var parityParams = paritySpec.params
-            if let enc = cbFinal.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(mtl.psoParityStats)
-                enc.setTexture(refTex, index: 0)
-                enc.setBuffer(outPixelBuf, offset: 0, index: 0)
-                enc.setBuffer(statsBuf, offset: 0, index: 1)
-                enc.setBytes(&parityParams, length: MemoryLayout<ParityParams>.size, index: 2)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: paritySpec.tgX, height: paritySpec.tgY, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-                )
-                enc.endEncoding()
-            }
-
-            cbFinal.commit()
-            cbFinal.waitUntilCompleted()
-
-            guard cbFinal.status == .completed, cbFinal.error == nil else {
-                log.error("BayerBurst GPU cbFinal fallback failed (\(cbFinal.error?.localizedDescription ?? "status=\(cbFinal.status.rawValue)", privacy: .public)); returning metadata fallback")
-                return makeMetadataOnlyFallback(refIdx: refOrigIdx, refGyro: bestGyro, sharpness: bestScore)
-            }
-
-            let parityEvalStart = ProcessInfo.processInfo.systemUptime
-            let parity = evaluateParityStatsBuffer(
-                statsBuf: statsBuf,
-                cfa: info.cfa,
-                sumScale: parityParams.sumScale,
-                elapsedMs: (ProcessInfo.processInfo.systemUptime - parityEvalStart) * 1000.0
-            )
-            if !parity.passed {
-                log.error("BayerBurstV3 BayerCFA fallback parity FAILED; returning untouched reference DNG: \(parity.summary, privacy: .public)")
-                return makeMetadataOnlyFallback(refIdx: refOrigIdx, refGyro: bestGyro, sharpness: bestScore)
-            }
-
-            let desc = formatDescription(merged: framesMerged, refIdx: refOrigIdx, refGyro: bestGyro, finalBaselineEV: targetBaselineEV)
-            let rawPixelBytes = UnsafeRawBufferPointer(start: outPixelBuf.contents(), count: pixelByteCount)
-            guard let patched = patchDNGV2(
-                referenceDNG: refDNG,
-                mergedPixelBytes: rawPixelBytes,
-                width: w,
-                height: h,
-                outputScale: outputScale,
-                scaledBlackLevels: outBlackD,
-                scaledWhiteLevel: outWhiteI,
-                metadata: metadata,
-                clampedBaselineEV: deltaBaselineEV,
-                imageDescription: desc,
-                framesMerged: framesMerged
+                wbGains: metadata.wbGains,
+                diagnosticDescription: desc
             ) else {
-                log.error("BayerBurst patchDNGV2 fallback failed; returning metadata fallback")
+                log.error("BayerBurstV4 BayerDNGWriter returned nil; falling back to single-frame reference DNG")
                 return makeMetadataOnlyFallback(refIdx: refOrigIdx, refGyro: bestGyro, sharpness: bestScore)
             }
 
-            let sanity = verifyBinaryDNGSanity(patched, expectedWidth: w, expectedHeight: h)
+            let sanity = verifyBinaryDNGSanity(
+                written.dngData,
+                expectedWidth: written.outputWidth,
+                expectedHeight: written.outputHeight
+            )
             if !sanity.passed {
-                log.error("BayerBurstV3 BayerCFA fallback sanity FAILED; returning untouched reference DNG: \(sanity.summary, privacy: .public)")
+                log.error("BayerBurstV4 BayerCFA sanity FAILED (\(sanity.summary, privacy: .public)); falling back to single-frame reference DNG")
                 return makeMetadataOnlyFallback(refIdx: refOrigIdx, refGyro: bestGyro, sharpness: bestScore)
             }
 
             let ms = (ProcessInfo.processInfo.systemUptime - start) * 1000.0
-            log.info("BayerBurstV3 BayerCFA fallback merged \(framesMerged)/\(totalCaptured) frames (rej=\(framesRejected), ref=\(refOrigIdx), gyro=\(String(format: "%.3f", bestGyro)), sharp=\(String(format: "%.3f", bestScore))) \(w)x\(h) in \(String(format: "%.0f", ms)) ms")
+            let bakedGainEV = log2(Double(max(written.linearScale, 1e-4)))
+            log.info("BayerBurstV4 BayerCFA merged \(framesMerged)/\(totalCaptured) frames (rej=\(framesRejected), ref=\(refOrigIdx), gyro=\(String(format: "%.3f", bestGyro)), sharp=\(String(format: "%.3f", bestScore)), bl=\(String(format: "%+.2f", written.finalBaselineExposureEV))EV, scale=\(String(format: "%.3f", written.linearScale)), vigBake=\(written.vignetteBaked), warp2Scaled=\(written.warp2Scaled)) \(written.outputWidth)x\(written.outputHeight) crop=\(written.cropWidth)x\(written.cropHeight) in \(String(format: "%.0f", ms)) ms (\(String(format: "%.2f", Double(written.dngData.count) / 1_000_000.0)) MB)")
             return MergeResult(
-                dngData: patched,
+                dngData: written.dngData,
                 framesCaptured: totalCaptured,
                 framesMerged: framesMerged,
                 referenceIndex: refOrigIdx,
                 referenceGyroRadPerSec: bestGyro,
                 referenceSharpness: bestScore,
-                baselineExposureEV: targetBaselineEV,
+                baselineExposureEV: written.finalBaselineExposureEV,
                 elapsedMs: ms,
-                softwareTag: softwareTagValue,
-                imageDescription: desc,
+                softwareTag: written.softwareTag,
+                imageDescription: written.imageDescription,
                 outputFormat: "BayerCFA",
+                gainMapApplied: written.vignetteBaked,
+                shadingMinGain: 1.0,
+                shadingMaxGain: 1.0,
+                dewarpApplied: written.warp2Scaled,
+                dewarpSource: written.warp2Scaled ? "opcode14_scaled" : "native",
                 framesRejected: framesRejected,
-                blackLevel: Double(info.blackLevel),
-                outputWidth: w,
-                outputHeight: h
+                blackLevel: written.blackLevel,
+                bakedGainEV: bakedGainEV,
+                outputWidth: written.outputWidth,
+                outputHeight: written.outputHeight
             )
         }
     }
@@ -2326,945 +2271,6 @@ enum BayerBurstEngine {
         )
     }
 
-    private struct IFDEntry {
-        let tag: UInt16
-        let bytes: [UInt8] // exactly 12 bytes
-    }
-
-    /// Zero-loop single-memcpy 16-bit Bayer CFA DNG writer (System A v2):
-    ///   - Accepts `mergedPixelBytes` already packed in target DNG endianness (`II` or `MM`) directly from
-    ///     a `.storageModeShared` `MTLBuffer`, appending the full pixel strip in ONE single `memcpy`.
-    ///   - Rewrites Raw SubIFD, Exif SubIFD, and IFD0 while preserving 100% of Apple's calibration, MakerNotes, and GPS.
-    static func patchDNGV2(
-        referenceDNG: Data,
-        mergedPixelBytes: UnsafeRawBufferPointer,
-        width: Int,
-        height: Int,
-        outputScale: Int,
-        scaledBlackLevels: [Double],
-        scaledWhiteLevel: Int,
-        metadata: MergeMetadata,
-        clampedBaselineEV: Double,
-        imageDescription: String,
-        framesMerged: Int
-    ) -> Data? {
-        guard mergedPixelBytes.count == width * height * MemoryLayout<UInt16>.stride,
-              let info = inspectDNG(referenceDNG) else { return nil }
-        return buildPatchedDNG(
-            referenceDNG: referenceDNG,
-            info: info,
-            mergedPixelBytes: mergedPixelBytes,
-            mergedPixelsHostOrder: nil,
-            width: width,
-            height: height,
-            outputScale: outputScale,
-            scaledBlackLevels: scaledBlackLevels,
-            scaledWhiteLevel: scaledWhiteLevel,
-            metadata: metadata,
-            clampedBaselineEV: clampedBaselineEV,
-            imageDescription: imageDescription,
-            framesMerged: framesMerged
-        )
-    }
-
-    /// Convenience overload accepting host-order `[UInt16]` merged pixels for tests & legacy callers.
-    static func patchDNGV2(
-        referenceDNG: Data,
-        mergedPixels: [UInt16],
-        width: Int,
-        height: Int,
-        outputScale: Int,
-        scaledBlackLevels: [Double],
-        scaledWhiteLevel: Int,
-        metadata: MergeMetadata,
-        clampedBaselineEV: Double,
-        imageDescription: String,
-        framesMerged: Int
-    ) -> Data? {
-        guard mergedPixels.count == width * height,
-              let info = inspectDNG(referenceDNG) else { return nil }
-        if !info.isBigEndian {
-            return mergedPixels.withUnsafeBytes { rawBuf in
-                buildPatchedDNG(
-                    referenceDNG: referenceDNG,
-                    info: info,
-                    mergedPixelBytes: rawBuf,
-                    mergedPixelsHostOrder: nil,
-                    width: width,
-                    height: height,
-                    outputScale: outputScale,
-                    scaledBlackLevels: scaledBlackLevels,
-                    scaledWhiteLevel: scaledWhiteLevel,
-                    metadata: metadata,
-                    clampedBaselineEV: clampedBaselineEV,
-                    imageDescription: imageDescription,
-                    framesMerged: framesMerged
-                )
-            }
-        }
-        return buildPatchedDNG(
-            referenceDNG: referenceDNG,
-            info: info,
-            mergedPixelBytes: nil,
-            mergedPixelsHostOrder: mergedPixels,
-            width: width,
-            height: height,
-            outputScale: outputScale,
-            scaledBlackLevels: scaledBlackLevels,
-            scaledWhiteLevel: scaledWhiteLevel,
-            metadata: metadata,
-            clampedBaselineEV: clampedBaselineEV,
-            imageDescription: imageDescription,
-            framesMerged: framesMerged
-        )
-    }
-
-    /// Patches only IFD0 / Exif / Crop / BaselineExposure tags when pixel merge falls back to untouched single frame.
-    private static func patchDNGMetadataOnly(
-        referenceDNG: Data,
-        metadata: MergeMetadata,
-        clampedBaselineEV: Double,
-        imageDescription: String,
-        framesMerged: Int
-    ) -> Data? {
-        guard let info = inspectDNG(referenceDNG) else { return nil }
-        return buildPatchedDNG(
-            referenceDNG: referenceDNG,
-            info: info,
-            mergedPixelBytes: nil,
-            mergedPixelsHostOrder: nil,
-            width: info.width,
-            height: info.height,
-            outputScale: 1,
-            scaledBlackLevels: info.blackLevels,
-            scaledWhiteLevel: info.whiteLevel,
-            metadata: metadata,
-            clampedBaselineEV: clampedBaselineEV,
-            imageDescription: imageDescription,
-            framesMerged: framesMerged
-        )
-    }
-
-    private static func buildPatchedDNG(
-        referenceDNG: Data,
-        info: DNGInfo,
-        mergedPixelBytes: UnsafeRawBufferPointer?,
-        mergedPixelsHostOrder: [UInt16]?,
-        width: Int,
-        height: Int,
-        outputScale: Int,
-        scaledBlackLevels: [Double],
-        scaledWhiteLevel: Int,
-        metadata: MergeMetadata,
-        clampedBaselineEV: Double,
-        imageDescription: String,
-        framesMerged: Int
-    ) -> Data? {
-        let hasMergedPixels = (mergedPixelBytes != nil || mergedPixelsHostOrder != nil)
-        let isBig = info.isBigEndian
-        let ifd0Off = info.ifd0Offset
-        let rawOff = info.rawIFDOffset
-        let rawIsIFD0 = (rawOff == ifd0Off)
-
-        guard ifd0Off >= 8, ifd0Off + 2 <= referenceDNG.count,
-              rawOff >= 8, rawOff + 2 <= referenceDNG.count else { return nil }
-
-        let ifd0Count = Int(readU16(referenceDNG, ifd0Off, isBig))
-        let ifd0End = ifd0Off + 2 + ifd0Count * 12
-        guard ifd0End + 4 <= referenceDNG.count else { return nil }
-        let ifd0Next = readU32(referenceDNG, ifd0End, isBig)
-
-        let rawCount = Int(readU16(referenceDNG, rawOff, isBig))
-        let rawEndIFD = rawOff + 2 + rawCount * 12
-        guard rawEndIFD + 4 <= referenceDNG.count else { return nil }
-        let rawNext = readU32(referenceDNG, rawEndIFD, isBig)
-
-        var maxMetaEnd = max(ifd0End + 4, rawEndIFD + 4)
-        var exifNext: UInt32 = 0
-        if let eOff = info.exifIFDOffset, eOff + 2 <= referenceDNG.count {
-            let eCnt = Int(readU16(referenceDNG, eOff, isBig))
-            let eEnd = eOff + 2 + eCnt * 12
-            if eEnd + 4 <= referenceDNG.count {
-                exifNext = readU32(referenceDNG, eEnd, isBig)
-                maxMetaEnd = max(maxMetaEnd, eEnd + 4)
-            }
-        }
-
-        // Determine safe truncation boundary when replacing raw pixel payload
-        let prefixEnd: Int
-        if hasMergedPixels {
-            var minTileStart = Int.max
-            var maxTileEnd = 0
-            var totalTileBytes = 0
-            var tileOffsets: [Int] = []
-            var tileSizes: [Int] = []
-            for i in 0..<rawCount {
-                let e = rawOff + 2 + i * 12
-                let tag = readU16(referenceDNG, e, isBig)
-                let typ = readU16(referenceDNG, e + 2, isBig)
-                let cnt = Int(readU32(referenceDNG, e + 4, isBig))
-                if tag == 324 || tag == 273 {
-                    let vals = readNumericArray(referenceDNG, entryOffset: e, type: typ, count: cnt, isBig: isBig)
-                    tileOffsets = vals.map { Int($0) }
-                } else if tag == 325 || tag == 279 {
-                    let vals = readNumericArray(referenceDNG, entryOffset: e, type: typ, count: cnt, isBig: isBig)
-                    tileSizes = vals.map { Int($0) }
-                }
-            }
-            if !tileOffsets.isEmpty && tileOffsets.count == tileSizes.count {
-                for k in 0..<tileOffsets.count {
-                    let s = tileOffsets[k]
-                    let len = tileSizes[k]
-                    minTileStart = min(minTileStart, s)
-                    maxTileEnd = max(maxTileEnd, s + len)
-                    totalTileBytes += len
-                }
-            }
-            // Only truncate trailing raw tiles if they sit contiguously at [minTileStart .. EOF] after metadata IFDs
-            if minTileStart < Int.max &&
-               minTileStart >= maxMetaEnd &&
-               maxTileEnd == referenceDNG.count &&
-               totalTileBytes == (maxTileEnd - minTileStart) {
-                prefixEnd = (minTileStart + 3) & ~3
-            } else {
-                prefixEnd = (referenceDNG.count + 3) & ~3
-            }
-        } else {
-            prefixEnd = (referenceDNG.count + 3) & ~3
-        }
-
-        // External payload staging area starting right at payloadBase (4-byte aligned)
-        let payloadBase = prefixEnd
-        var extData = Data()
-        extData.reserveCapacity(1024)
-        var inPlacePatches: [(offset: Int, bytes: [UInt8])] = []
-        let isUltraWide = metadata.effectiveFocalMM <= 20.5
-
-        func alignExt(_ align: Int = 4) {
-            let rem = extData.count % align
-            if rem != 0 { extData.append(Data(count: align - rem)) }
-        }
-
-        func appendExtBytes(_ bytes: [UInt8], align: Int = 4) -> UInt32 {
-            alignExt(align)
-            let off = payloadBase + extData.count
-            extData.append(contentsOf: bytes)
-            return UInt32(off)
-        }
-
-        func makeASCIIEntry(tag: UInt16, text: String) -> IFDEntry {
-            var bytes = Array(text.utf8)
-            bytes.append(0) // NUL-terminated per TIFF spec
-            let count = UInt32(bytes.count)
-            var d = Data()
-            appendU16(&d, tag, isBig: isBig)
-            appendU16(&d, 2, isBig: isBig) // ASCII
-            appendU32(&d, count, isBig: isBig)
-            if bytes.count <= 4 {
-                for i in 0..<4 { d.append(i < bytes.count ? bytes[i] : 0) }
-            } else {
-                let off = appendExtBytes(bytes, align: 2)
-                appendU32(&d, off, isBig: isBig)
-            }
-            return IFDEntry(tag: tag, bytes: Array(d))
-        }
-
-        func makeSRationalEntry(tag: UInt16, num: Int32, den: Int32) -> IFDEntry {
-            var payload = Data()
-            appendU32(&payload, UInt32(bitPattern: num), isBig: isBig)
-            appendU32(&payload, UInt32(bitPattern: den), isBig: isBig)
-            let off = appendExtBytes(Array(payload), align: 4)
-            return IFDEntry(tag: tag, bytes: makeEntry(tag: tag, type: 10, count: 1, longValue: off, isBig: isBig))
-        }
-
-        func makeRationalArrayEntry(tag: UInt16, values: [(num: UInt32, den: UInt32)]) -> IFDEntry {
-            var payload = Data()
-            payload.reserveCapacity(values.count * 8)
-            for v in values {
-                appendU32(&payload, v.num, isBig: isBig)
-                appendU32(&payload, v.den, isBig: isBig)
-            }
-            let off = appendExtBytes(Array(payload), align: 4)
-            return IFDEntry(tag: tag, bytes: makeEntry(tag: tag, type: 5, count: UInt32(values.count), longValue: off, isBig: isBig))
-        }
-
-        // Validate locked metadata.wbGains for AsShotNeutral (IFD0 Tag 50728):
-        // when valid, stamp [g/r, 1.0, g/b] cleanly so the DNG always matches exact locked WB gains;
-        // when nil or invalid, preserve referenceDNG's Tag 50728 verbatim.
-        let validatedAsShotNeutral: (gr: Double, gb: Double)? = {
-            guard let wb = metadata.wbGains else { return nil }
-            let r = Double(wb.red)
-            let g = Double(wb.green)
-            let b = Double(wb.blue)
-            guard r.isFinite, g.isFinite, b.isFinite,
-                  r >= 1.0, g >= 1.0, b >= 1.0 else {
-                return nil
-            }
-            let gr = g / r
-            let gb = g / b
-            guard gr.isFinite, gb.isFinite,
-                  gr >= 0.15, gr <= 2.5,
-                  gb >= 0.15, gb <= 2.5 else {
-                return nil
-            }
-            return (gr, gb)
-        }()
-
-        func makeLongPairEntry(tag: UInt16, v0: UInt32, v1: UInt32) -> IFDEntry {
-            var payload = Data()
-            appendU32(&payload, v0, isBig: isBig)
-            appendU32(&payload, v1, isBig: isBig)
-            let off = appendExtBytes(Array(payload), align: 4)
-            return IFDEntry(tag: tag, bytes: makeEntry(tag: tag, type: 4, count: 2, longValue: off, isBig: isBig))
-        }
-
-        func makeDoubleArrayEntry(tag: UInt16, values: [Double]) -> IFDEntry {
-            var payload = Data()
-            payload.reserveCapacity(values.count * 8)
-            for v in values {
-                let bits = v.bitPattern
-                let hi = UInt32((bits >> 32) & 0xFFFF_FFFF)
-                let lo = UInt32(bits & 0xFFFF_FFFF)
-                if isBig {
-                    appendU32(&payload, hi, isBig: true)
-                    appendU32(&payload, lo, isBig: true)
-                } else {
-                    appendU32(&payload, lo, isBig: false)
-                    appendU32(&payload, hi, isBig: false)
-                }
-            }
-            let off = appendExtBytes(Array(payload), align: 4)
-            return IFDEntry(tag: tag, bytes: makeEntry(tag: tag, type: 12, count: UInt32(values.count), longValue: off, isBig: isBig))
-        }
-
-        // NOTE: BlackLevel (50714), BlackLevelRepeatDim (50713), WhiteLevel (50717),
-        // OpcodeList1/2 (51008/51009), ColorMatrix1/2, ForwardMatrix1/2,
-        // CFAPattern, CFARepeatPatternDim, and CFAPlaneColor are ALWAYS preserved verbatim from referenceDNG.
-        // OpcodeList3 (51022) upgrades DNG 1.6 Opcode 14 (WarpRectilinear2) to universal DNG 1.3 Opcode 1
-        // (WarpRectilinear) while preserving FixVignetteRadial / GainMap verbatim and keeping its offset
-        // strictly BEFORE StripOffsets so Apple's CIRAWFilter, RawTherapee, Lightroom, and Darktable all
-        // rectify Ultra-Wide cleanly with zero double-warp.
-        _ = (outputScale, scaledBlackLevels, scaledWhiteLevel)
-
-        func buildRewrittenOpcodeList3Entry(existingEntryOffset e: Int, count cnt: Int) -> IFDEntry? {
-            let existingData: Data?
-            let origOffset: Int
-            if cnt <= 4 {
-                origOffset = -1
-                existingData = cnt > 0 ? Data(referenceDNG[(e + 8)..<(e + 8 + cnt)]) : nil
-            } else {
-                origOffset = Int(readU32(referenceDNG, e + 8, isBig))
-                guard origOffset >= 8, origOffset + cnt <= referenceDNG.count else { return nil }
-                existingData = Data(referenceDNG[origOffset..<(origOffset + cnt)])
-            }
-            guard let rebuilt = Self.rewriteOpcodeList3ForRectilinear(existingData, isUltraWide: isUltraWide) else {
-                return nil
-            }
-            if hasMergedPixels {
-                // extData (payloadBase) is strictly BEFORE pixelOffset (StripOffsets).
-                let off = appendExtBytes(Array(rebuilt), align: 4)
-                return IFDEntry(tag: 51022, bytes: makeEntry(tag: 51022, type: 7, count: UInt32(rebuilt.count), longValue: off, isBig: isBig))
-            } else {
-                // Single-frame metadata-only patch: extData sits AFTER StripOffsets (EOF), which CIRAWFilter rejects!
-                // Write IN-PLACE at Apple's original OpcodeList3 offset (before StripOffsets) with zero-padding.
-                let safePrefixLimit = min(prefixEnd, referenceDNG.count)
-                guard cnt > 4,
-                      origOffset >= 8,
-                      origOffset + cnt <= safePrefixLimit,
-                      rebuilt.count <= cnt else {
-                    return nil
-                }
-                var padded = Array(rebuilt)
-                if padded.count < cnt {
-                    padded.append(contentsOf: repeatElement(UInt8(0), count: cnt - padded.count))
-                }
-                inPlacePatches.append((offset: origOffset, bytes: padded))
-                return IFDEntry(tag: 51022, bytes: makeEntry(tag: 51022, type: 7, count: UInt32(rebuilt.count), longValue: UInt32(origOffset), isBig: isBig))
-            }
-        }
-
-        // 1. Build Exif SubIFD entries
-        var exifEntries: [IFDEntry] = []
-        if let eOff = info.exifIFDOffset, eOff + 2 <= referenceDNG.count {
-            let eCnt = Int(readU16(referenceDNG, eOff, isBig))
-            exifEntries.reserveCapacity(eCnt + 2)
-            for i in 0..<eCnt {
-                let e = eOff + 2 + i * 12
-                guard e + 12 <= referenceDNG.count else { break }
-                let tag = readU16(referenceDNG, e, isBig)
-                if tag == 37380 || tag == 41989 { continue }
-                exifEntries.append(IFDEntry(tag: tag, bytes: Array(referenceDNG[e..<(e + 12)])))
-            }
-        }
-        let biasNum = Int32(round(metadata.highlightBiasEV * 100.0))
-        exifEntries.append(makeSRationalEntry(tag: 37380, num: biasNum, den: 100))
-        let focal35 = UInt16(max(1, min(65535, Int(metadata.effectiveFocalMM.rounded()))))
-        exifEntries.append(IFDEntry(tag: 41989, bytes: makeEntry(tag: 41989, type: 3, count: 1, shortValue: focal35, isBig: isBig)))
-        exifEntries.sort { $0.tag < $1.tag }
-
-        // Helper to build Raw IFD tag updates (crop, black/white, noiseProfile, and pixel strip placeholder)
-        let applyCrop = metadata.cropFactor > 1.01
-        let activeW = max(2, (info.activeAreaRight - info.activeAreaLeft) & ~1)
-        let activeH = max(2, (info.activeAreaBottom - info.activeAreaTop) & ~1)
-        let rawCropW = Int(floor(Double(activeW) / max(1.0, metadata.cropFactor))) & ~1
-        let rawCropH = Int(floor(Double(activeH) / max(1.0, metadata.cropFactor))) & ~1
-        let cropW = max(2, min(activeW, rawCropW))
-        let cropH = max(2, min(activeH, rawCropH))
-        let cropOriginX = max(0, ((activeW - cropW) / 2) & ~1)
-        let cropOriginY = max(0, ((activeH - cropH) / 2) & ~1)
-
-        // 2. Build Raw SubIFD entries (when separate from IFD0)
-        var rawEntries: [IFDEntry] = []
-        if !rawIsIFD0 {
-            rawEntries.reserveCapacity(rawCount + 8)
-            var sawRawOpcodeList3 = false
-            for i in 0..<rawCount {
-                let e = rawOff + 2 + i * 12
-                let tag = readU16(referenceDNG, e, isBig)
-                let typ = readU16(referenceDNG, e + 2, isBig)
-                let cnt = Int(readU32(referenceDNG, e + 4, isBig))
-
-                if hasMergedPixels && (tag == 322 || tag == 323 || tag == 324 || tag == 325 ||
-                                       tag == 273 || tag == 278 || tag == 279 || tag == 258 || tag == 259 ||
-                                       tag == 50712 /* Strip LinearizationTable for linear merged pixels */) {
-                    continue
-                }
-                if applyCrop && (tag == 50719 || tag == 50720) {
-                    continue
-                }
-                if tag == 51022 {
-                    sawRawOpcodeList3 = true
-                    if let rewritten = buildRewrittenOpcodeList3Entry(existingEntryOffset: e, count: cnt) {
-                        rawEntries.append(rewritten)
-                        continue
-                    }
-                }
-                if framesMerged > 1 && tag == 51041 {
-                    let vals = readNumericArray(referenceDNG, entryOffset: e, type: typ, count: cnt, isBig: isBig)
-                    if vals.count >= 2 {
-                        let scale = 1.0 / sqrt(Double(max(1, framesMerged)))
-                        rawEntries.append(makeDoubleArrayEntry(tag: 51041, values: vals.map { $0 * scale }))
-                        continue
-                    }
-                }
-                rawEntries.append(IFDEntry(tag: tag, bytes: Array(referenceDNG[e..<(e + 12)])))
-            }
-            if !sawRawOpcodeList3 && isUltraWide && hasMergedPixels,
-               let fallback = Self.rewriteOpcodeList3ForRectilinear(nil, isUltraWide: true) {
-                let off = appendExtBytes(Array(fallback), align: 4)
-                rawEntries.append(IFDEntry(tag: 51022, bytes: makeEntry(tag: 51022, type: 7, count: UInt32(fallback.count), longValue: off, isBig: isBig)))
-            }
-            if applyCrop {
-                rawEntries.append(makeLongPairEntry(tag: 50719, v0: UInt32(cropOriginX), v1: UInt32(cropOriginY)))
-                rawEntries.append(makeLongPairEntry(tag: 50720, v0: UInt32(cropW), v1: UInt32(cropH)))
-            }
-            if hasMergedPixels {
-                rawEntries.append(IFDEntry(tag: 258, bytes: makeEntry(tag: 258, type: 3, count: 1, shortValue: 16, isBig: isBig)))
-                rawEntries.append(IFDEntry(tag: 259, bytes: makeEntry(tag: 259, type: 3, count: 1, shortValue: 1, isBig: isBig)))
-                // Tag 273 StripOffsets inserted once final pixelOffset is known
-                rawEntries.append(IFDEntry(tag: 278, bytes: makeEntry(tag: 278, type: 4, count: 1, longValue: UInt32(height), isBig: isBig)))
-                rawEntries.append(IFDEntry(tag: 279, bytes: makeEntry(tag: 279, type: 4, count: 1, longValue: UInt32(width * height * 2), isBig: isBig)))
-            }
-        }
-
-        // 3. Build IFD0 entries (preserving all other tags & SubIFD siblings)
-        var ifd0Entries: [IFDEntry] = []
-        ifd0Entries.reserveCapacity(ifd0Count + 10)
-        var subIFDList: [UInt32] = []
-        var subIFDReplaceIdx: Int? = nil
-        var sawIFD0OpcodeList3 = false
-
-        for i in 0..<ifd0Count {
-            let e = ifd0Off + 2 + i * 12
-            let tag = readU16(referenceDNG, e, isBig)
-            let typ = readU16(referenceDNG, e + 2, isBig)
-            let cnt = Int(readU32(referenceDNG, e + 4, isBig))
-
-            if tag == 270 || tag == 305 || tag == 50730 || tag == 34665 {
-                continue // Replaced cleanly below
-            }
-            if validatedAsShotNeutral != nil && tag == 50728 {
-                continue // Replaced cleanly below with exact locked WB AsShotNeutral
-            }
-            if !rawIsIFD0 && tag == 330 {
-                if cnt == 1 {
-                    let off = readU32(referenceDNG, e + 8, isBig)
-                    subIFDList = [off]
-                    if Int(off) == rawOff { subIFDReplaceIdx = 0 }
-                } else if cnt > 1 {
-                    let arrOff = Int(readU32(referenceDNG, e + 8, isBig))
-                    for k in 0..<cnt where arrOff + k * 4 + 4 <= referenceDNG.count {
-                        let off = readU32(referenceDNG, arrOff + k * 4, isBig)
-                        if Int(off) == rawOff { subIFDReplaceIdx = k }
-                        subIFDList.append(off)
-                    }
-                }
-                continue
-            }
-            if framesMerged > 1 && tag == 51041 {
-                let vals = readNumericArray(referenceDNG, entryOffset: e, type: typ, count: cnt, isBig: isBig)
-                if vals.count >= 2 {
-                    let scale = 1.0 / sqrt(Double(max(1, framesMerged)))
-                    ifd0Entries.append(makeDoubleArrayEntry(tag: 51041, values: vals.map { $0 * scale }))
-                    continue
-                }
-            }
-            if hasMergedPixels && tag == 50712 {
-                continue // Strip LinearizationTable for linear merged pixels
-            }
-            if rawIsIFD0 {
-                if hasMergedPixels && (tag == 322 || tag == 323 || tag == 324 || tag == 325 ||
-                                       tag == 273 || tag == 278 || tag == 279 || tag == 258 || tag == 259) {
-                    continue
-                }
-                if applyCrop && (tag == 50719 || tag == 50720) { continue }
-                if tag == 51022 {
-                    sawIFD0OpcodeList3 = true
-                    if let rewritten = buildRewrittenOpcodeList3Entry(existingEntryOffset: e, count: cnt) {
-                        ifd0Entries.append(rewritten)
-                        continue
-                    }
-                }
-            }
-            ifd0Entries.append(IFDEntry(tag: tag, bytes: Array(referenceDNG[e..<(e + 12)])))
-        }
-
-        if rawIsIFD0 {
-            if !sawIFD0OpcodeList3 && isUltraWide && hasMergedPixels,
-               let fallback = Self.rewriteOpcodeList3ForRectilinear(nil, isUltraWide: true) {
-                let off = appendExtBytes(Array(fallback), align: 4)
-                ifd0Entries.append(IFDEntry(tag: 51022, bytes: makeEntry(tag: 51022, type: 7, count: UInt32(fallback.count), longValue: off, isBig: isBig)))
-            }
-            if applyCrop {
-                ifd0Entries.append(makeLongPairEntry(tag: 50719, v0: UInt32(cropOriginX), v1: UInt32(cropOriginY)))
-                ifd0Entries.append(makeLongPairEntry(tag: 50720, v0: UInt32(cropW), v1: UInt32(cropH)))
-            }
-            if hasMergedPixels {
-                ifd0Entries.append(IFDEntry(tag: 258, bytes: makeEntry(tag: 258, type: 3, count: 1, shortValue: 16, isBig: isBig)))
-                ifd0Entries.append(IFDEntry(tag: 259, bytes: makeEntry(tag: 259, type: 3, count: 1, shortValue: 1, isBig: isBig)))
-                // Tag 273 StripOffsets inserted once final pixelOffset is known
-                ifd0Entries.append(IFDEntry(tag: 278, bytes: makeEntry(tag: 278, type: 4, count: 1, longValue: UInt32(height), isBig: isBig)))
-                ifd0Entries.append(IFDEntry(tag: 279, bytes: makeEntry(tag: 279, type: 4, count: 1, longValue: UInt32(width * height * 2), isBig: isBig)))
-            }
-        }
-
-        // Standard System A v2 IFD0 tags
-        ifd0Entries.append(makeASCIIEntry(tag: 270, text: imageDescription))
-        ifd0Entries.append(makeASCIIEntry(tag: 305, text: softwareTagValue))
-        let finalBaselineEV = effectiveBaselineExposureEV(
-            factoryEV: info.factoryBaselineExposureEV,
-            deltaCompensationEV: clampedBaselineEV,
-            metadata: metadata
-        )
-        let blNum = Int32(round(finalBaselineEV * 1000.0))
-        ifd0Entries.append(makeSRationalEntry(tag: 50730, num: blNum, den: 1000))
-        if let neutral = validatedAsShotNeutral {
-            let den: UInt32 = 100_000
-            let rNum = UInt32(max(1, Int((neutral.gr * Double(den)).rounded())))
-            let bNum = UInt32(max(1, Int((neutral.gb * Double(den)).rounded())))
-            ifd0Entries.append(makeRationalArrayEntry(
-                tag: 50728,
-                values: [(rNum, den), (den, den), (bNum, den)]
-            ))
-        }
-
-        // Reserve external SubIFD offset array if count > 1 (patched once newRawIFDOffset is known)
-        var subIFDArrayExtOffset: Int? = nil
-        if !rawIsIFD0 && subIFDList.count > 1 {
-            alignExt(4)
-            subIFDArrayExtOffset = extData.count
-            let arrayFileOffset = UInt32(payloadBase + extData.count)
-            for off in subIFDList { appendU32(&extData, off, isBig: isBig) }
-            ifd0Entries.append(IFDEntry(tag: 330, bytes: makeEntry(tag: 330, type: 4, count: UInt32(subIFDList.count), longValue: arrayFileOffset, isBig: isBig)))
-        }
-
-        // Compute deterministic 4-byte-aligned IFD offsets and 16-byte-aligned pixel offset
-        let newExifIFDOffset = (payloadBase + extData.count + 3) & ~3
-        let newExifIFDSize = 2 + exifEntries.count * 12 + 4
-
-        let finalRawEntryCount = rawEntries.count + ((!rawIsIFD0 && hasMergedPixels) ? 1 : 0)
-        let newRawIFDOffset = (newExifIFDOffset + newExifIFDSize + 3) & ~3
-        let newRawIFDSize = rawIsIFD0 ? 0 : (2 + finalRawEntryCount * 12 + 4)
-
-        let extraSubIFDEntry = (!rawIsIFD0 && subIFDList.count == 1) ? 1 : 0
-        let extraRawStripEntryInIFD0 = (rawIsIFD0 && hasMergedPixels) ? 1 : 0
-        let finalIFD0Count = ifd0Entries.count + 1 /* ExifIFD 34665 */ + extraSubIFDEntry + extraRawStripEntryInIFD0
-        let newIFD0Offset = (newRawIFDOffset + newRawIFDSize + 3) & ~3
-        let newIFD0Size = 2 + finalIFD0Count * 12 + 4
-
-        let pixelOffset = (newIFD0Offset + newIFD0Size + 15) & ~15
-
-        // Finalize pointers now that every IFD offset and pixelOffset is exact
-        if !rawIsIFD0 {
-            if hasMergedPixels {
-                rawEntries.append(IFDEntry(tag: 273, bytes: makeEntry(tag: 273, type: 4, count: 1, longValue: UInt32(pixelOffset), isBig: isBig)))
-            }
-            rawEntries.sort { $0.tag < $1.tag }
-
-            if subIFDList.count == 1 {
-                ifd0Entries.append(IFDEntry(tag: 330, bytes: makeEntry(tag: 330, type: 4, count: 1, longValue: UInt32(newRawIFDOffset), isBig: isBig)))
-            } else if let arrExtOff = subIFDArrayExtOffset, let repIdx = subIFDReplaceIdx {
-                writeU32(&extData, offset: arrExtOff + repIdx * 4, value: UInt32(newRawIFDOffset), isBig: isBig)
-            }
-        } else if hasMergedPixels {
-            ifd0Entries.append(IFDEntry(tag: 273, bytes: makeEntry(tag: 273, type: 4, count: 1, longValue: UInt32(pixelOffset), isBig: isBig)))
-        }
-
-        ifd0Entries.append(IFDEntry(tag: 34665, bytes: makeEntry(tag: 34665, type: 4, count: 1, longValue: UInt32(newExifIFDOffset), isBig: isBig)))
-        ifd0Entries.sort { $0.tag < $1.tag }
-
-        // Assemble output DNG with pre-reserved exact capacity and ONE single memcpy for the pixel strip!
-        let pixelByteCount = hasMergedPixels ? (width * height * 2) : 0
-        var out = Data()
-        out.reserveCapacity(pixelOffset + pixelByteCount)
-        out.append(referenceDNG.prefix(min(prefixEnd, referenceDNG.count)))
-        if out.count < payloadBase {
-            out.append(Data(count: payloadBase - out.count))
-        }
-        for patch in inPlacePatches {
-            if patch.offset >= 0 && patch.offset + patch.bytes.count <= out.count {
-                out.replaceSubrange(patch.offset..<(patch.offset + patch.bytes.count), with: patch.bytes)
-            }
-        }
-
-        // Redirect TIFF header IFD0 pointer (bytes 4..8) to our new sorted IFD0
-        writeU32(&out, offset: 4, value: UInt32(newIFD0Offset), isBig: isBig)
-
-        // Append external payload block
-        out.append(extData)
-
-        // Append new sorted Exif SubIFD
-        if out.count < newExifIFDOffset { out.append(Data(count: newExifIFDOffset - out.count)) }
-        appendU16(&out, UInt16(exifEntries.count), isBig: isBig)
-        for entry in exifEntries { out.append(contentsOf: entry.bytes) }
-        appendU32(&out, exifNext, isBig: isBig)
-
-        // Append new sorted Raw SubIFD (if separate from IFD0)
-        if !rawIsIFD0 {
-            if out.count < newRawIFDOffset { out.append(Data(count: newRawIFDOffset - out.count)) }
-            appendU16(&out, UInt16(rawEntries.count), isBig: isBig)
-            for entry in rawEntries { out.append(contentsOf: entry.bytes) }
-            appendU32(&out, rawNext, isBig: isBig)
-        }
-
-        // Append new sorted IFD0
-        if out.count < newIFD0Offset { out.append(Data(count: newIFD0Offset - out.count)) }
-        appendU16(&out, UInt16(ifd0Entries.count), isBig: isBig)
-        for entry in ifd0Entries { out.append(contentsOf: entry.bytes) }
-        appendU32(&out, ifd0Next, isBig: isBig)
-
-        // Append uncompressed 16-bit Bayer pixels matching DNG byte order
-        if let mergedPixelBytes {
-            if out.count < pixelOffset { out.append(Data(count: pixelOffset - out.count)) }
-            if let base = mergedPixelBytes.baseAddress {
-                out.append(base.assumingMemoryBound(to: UInt8.self), count: pixelByteCount)
-            }
-        } else if let mergedPixelsHostOrder {
-            if out.count < pixelOffset { out.append(Data(count: pixelOffset - out.count)) }
-            if isBig {
-                var swapped = [UInt16](repeating: 0, count: mergedPixelsHostOrder.count)
-                for i in 0..<mergedPixelsHostOrder.count { swapped[i] = mergedPixelsHostOrder[i].bigEndian }
-                swapped.withUnsafeBytes { out.append($0.bindMemory(to: UInt8.self)) }
-            } else {
-                mergedPixelsHostOrder.withUnsafeBytes { out.append($0.bindMemory(to: UInt8.self)) }
-            }
-        }
-        return out
-    }
-
-    /// Legacy DNG pixel patcher preserved for full backward compatibility.
-    static func patchDNG(referenceDNG: Data, mergedPixels: [UInt16], width: Int, height: Int) -> Data? {
-        guard let info = inspectDNG(referenceDNG) else { return nil }
-        let meta = MergeMetadata()
-        let finalBaselineEV = effectiveBaselineExposureEV(
-            factoryEV: info.factoryBaselineExposureEV,
-            deltaCompensationEV: 0.0,
-            metadata: meta
-        )
-        return patchDNGV2(
-            referenceDNG: referenceDNG,
-            mergedPixels: mergedPixels,
-            width: width,
-            height: height,
-            outputScale: 1,
-            scaledBlackLevels: info.blackLevels,
-            scaledWhiteLevel: info.whiteLevel,
-            metadata: meta,
-            clampedBaselineEV: 0.0,
-            imageDescription: "frames=1/1;ref=0;gyro=0.000;lens=24mm;crop=1.00;hiBias=+0.00EV;bl=\(String(format: "%+.2f", finalBaselineEV))EV",
-            framesMerged: 1
-        )
-    }
-
-    // MARK: - Universal DNG 1.3 WarpRectilinear (Opcode 1) Helpers
-
-    /// Empirically calibrated iPhone 17 Pro Ultra-Wide inverse radial polynomial (`sum(kr) = 0.9585 <= 1.0`).
-    static let iPhone17ProUltraWideFallbackWarpKR: [Double] = [0.98674, 0.03727, -0.04708, -0.01839]
-
-    @inline(__always)
-    private static func readBEU32(_ d: Data, _ off: Int) -> UInt32 {
-        let i = d.startIndex + off
-        return (UInt32(d[i]) << 24) | (UInt32(d[i + 1]) << 16) | (UInt32(d[i + 2]) << 8) | UInt32(d[i + 3])
-    }
-
-    @inline(__always)
-    private static func readBEDouble(_ d: Data, _ off: Int) -> Double {
-        let i = d.startIndex + off
-        var bits: UInt64 = 0
-        for k in 0..<8 {
-            bits = (bits << 8) | UInt64(d[i + k])
-        }
-        return Double(bitPattern: bits)
-    }
-
-    private static func appendBEDouble(_ d: inout Data, _ v: Double) {
-        let bits = v.bitPattern
-        appendU32(&d, UInt32((bits >> 32) & 0xFFFF_FFFF), isBig: true)
-        appendU32(&d, UInt32(bits & 0xFFFF_FFFF), isBig: true)
-    }
-
-    /// Fits DNG 1.3 Opcode 1 (`WarpRectilinear`) inverse polynomial
-    /// `r_src ≈ r_dst * (kr0 + kr1*r_dst^2 + kr2*r_dst^4 + kr3*r_dst^6)`
-    /// against Apple's DNG 1.6 Opcode 14 (`WarpRectilinear2`) 15-term forward radial polynomial.
-    static func fitInverseWarpRectilinear(fromWarpRectilinear2Payload payload: Data) -> (kr: [Double], cx: Double, cy: Double)? {
-        guard payload.count >= 124 else { return nil }
-        let nPlanes = readBEU32(payload, 0)
-        guard nPlanes >= 1 && nPlanes <= 4 else { return nil }
-
-        var c = [Double](repeating: 0.0, count: 15)
-        for k in 0..<15 {
-            let v = readBEDouble(payload, 4 + k * 8)
-            guard v.isFinite else { return nil }
-            c[k] = v
-        }
-
-        var cx = 0.5
-        var cy = 0.5
-        if payload.count >= 172 {
-            let rawCx = readBEDouble(payload, 156)
-            let rawCy = readBEDouble(payload, 164)
-            if rawCx.isFinite && rawCx >= 0.25 && rawCx <= 0.75 { cx = rawCx }
-            if rawCy.isFinite && rawCy >= 0.25 && rawCy <= 0.75 { cy = rawCy }
-        }
-
-        // Sample 201 radii r_src in [0.0, 1.0], evaluate forward polynomial, verify strict monotonicity.
-        let sampleCount = 201
-        var rSrcSamples = [Double]()
-        var rDstSamples = [Double]()
-        rSrcSamples.reserveCapacity(sampleCount)
-        rDstSamples.reserveCapacity(sampleCount)
-
-        var prevRDst = -1.0
-        for i in 0..<sampleCount {
-            let rSrc = Double(i) / Double(sampleCount - 1)
-            var rPow = rSrc
-            var rDst = 0.0
-            for k in 0..<15 {
-                rDst += c[k] * rPow
-                rPow *= rSrc
-            }
-            guard rDst.isFinite else { return nil }
-            if i == 0 {
-                if abs(rDst) > 1e-6 { return nil }
-            } else if rDst <= prevRDst {
-                return nil
-            }
-            prevRDst = rDst
-            rSrcSamples.append(rSrc)
-            rDstSamples.append(rDst)
-        }
-        guard let maxRDst = rDstSamples.last, maxRDst > 0.2 && maxRDst < 5.0 else { return nil }
-
-        // Build 4x4 normal equations A^T A x = A^T b for basis [r_dst, r_dst^3, r_dst^5, r_dst^7].
-        var mat = [[Double]](repeating: [Double](repeating: 0.0, count: 5), count: 4)
-        for idx in 1..<sampleCount {
-            let rd = rDstSamples[idx]
-            let rs = rSrcSamples[idx]
-            let rd2 = rd * rd
-            let rd3 = rd * rd2
-            let rd5 = rd3 * rd2
-            let rd7 = rd5 * rd2
-            let row = [rd, rd3, rd5, rd7]
-            for r in 0..<4 {
-                mat[r][4] += row[r] * rs
-                for col in 0..<4 {
-                    mat[r][col] += row[r] * row[col]
-                }
-            }
-        }
-
-        // Gaussian elimination with partial pivoting.
-        for col in 0..<4 {
-            var pivotRow = col
-            var maxAbs = abs(mat[col][col])
-            for r in (col + 1)..<4 {
-                let candidate = abs(mat[r][col])
-                if candidate > maxAbs {
-                    maxAbs = candidate
-                    pivotRow = r
-                }
-            }
-            guard maxAbs > 1e-12 else { return nil }
-            if pivotRow != col {
-                mat.swapAt(col, pivotRow)
-            }
-            let pivotVal = mat[col][col]
-            for r in (col + 1)..<4 {
-                let factor = mat[r][col] / pivotVal
-                for j in col..<5 {
-                    mat[r][j] -= factor * mat[col][j]
-                }
-            }
-        }
-
-        var kr = [Double](repeating: 0.0, count: 4)
-        for i in stride(from: 3, through: 0, by: -1) {
-            var sum = mat[i][4]
-            for j in (i + 1)..<4 {
-                sum -= mat[i][j] * kr[j]
-            }
-            let val = sum / mat[i][i]
-            guard val.isFinite else { return nil }
-            kr[i] = val
-        }
-        guard kr[0] > 0.5 && kr[0] < 1.5 else { return nil }
-
-        // Clamp scale strictly so r_src(1.0) = kr0 + kr1 + kr2 + kr3 <= 1.0 (zero border smearing).
-        let krSum = kr[0] + kr[1] + kr[2] + kr[3]
-        guard krSum > 0.25 else { return nil }
-        if krSum > 1.0 {
-            let inv = 1.0 / krSum
-            for i in 0..<4 { kr[i] *= inv }
-        }
-        return (kr: kr, cx: cx, cy: cy)
-    }
-
-    /// Encodes a single standard DNG 1.3 Opcode 1 (`WarpRectilinear`, 84 bytes total: 16B header + 68B payload).
-    static func makeWarpRectilinearOpcode1(kr: [Double], cx: Double = 0.5, cy: Double = 0.5) -> Data {
-        let k0 = kr.count > 0 && kr[0].isFinite ? kr[0] : 1.0
-        let k1 = kr.count > 1 && kr[1].isFinite ? kr[1] : 0.0
-        let k2 = kr.count > 2 && kr[2].isFinite ? kr[2] : 0.0
-        let k3 = kr.count > 3 && kr[3].isFinite ? kr[3] : 0.0
-        let safeCx = (cx.isFinite && cx >= 0.0 && cx <= 1.0) ? cx : 0.5
-        let safeCy = (cy.isFinite && cy >= 0.0 && cy <= 1.0) ? cy : 0.5
-
-        var d = Data()
-        d.reserveCapacity(84)
-        appendU32(&d, 1, isBig: true)           // Opcode ID = 1 (WarpRectilinear)
-        appendU32(&d, 0x0103_0000, isBig: true) // DNG spec version 1.3.0.0
-        appendU32(&d, 0, isBig: true)           // Flags = 0 (mandatory)
-        appendU32(&d, 68, isBig: true)          // ParamBytes = 4 + 6*8 + 2*8 = 68
-        appendU32(&d, 1, isBig: true)           // nPlanes = 1
-        appendBEDouble(&d, k0)
-        appendBEDouble(&d, k1)
-        appendBEDouble(&d, k2)
-        appendBEDouble(&d, k3)
-        appendBEDouble(&d, 0.0)                 // kt0 = 0.0
-        appendBEDouble(&d, 0.0)                 // kt1 = 0.0
-        appendBEDouble(&d, safeCx)
-        appendBEDouble(&d, safeCy)
-        return d
-    }
-
-    /// Rewrites DNG `OpcodeList3` (Tag 51022) so universal DNG 1.3 `WarpRectilinear` (Opcode 1) replaces
-    /// DNG 1.6 `WarpRectilinear2` (Opcode 14) with zero double-warp while preserving all non-warp opcodes
-    /// (`FixVignetteRadial` id=3, `GainMap` id=9, etc.) verbatim **BEFORE** geometric `WarpRectilinear` (Opcode 1)
-    /// per Adobe DNG Spec 1.3–1.6.
-    /// Returns `nil` when the existing `OpcodeList3` should be kept verbatim.
-    static func rewriteOpcodeList3ForRectilinear(_ existing: Data?, isUltraWide: Bool) -> Data? {
-        if let existing, !existing.isEmpty {
-            guard existing.count >= 4 else { return nil }
-            let opCount = Int(readBEU32(existing, 0))
-            guard opCount >= 0 && opCount <= 64 else { return nil }
-
-            struct ParsedOpcode {
-                let id: UInt32
-                let raw: Data
-                let payload: Data
-            }
-            var parsed: [ParsedOpcode] = []
-            parsed.reserveCapacity(opCount)
-            var pos = 4
-            for _ in 0..<opCount {
-                guard pos + 16 <= existing.count else { return nil }
-                let id = readBEU32(existing, pos)
-                let size = Int(readBEU32(existing, pos + 12))
-                guard size >= 0, pos + 16 + size <= existing.count else { return nil }
-                let rawStart = existing.startIndex + pos
-                let payStart = rawStart + 16
-                let rawEnd = payStart + size
-                parsed.append(ParsedOpcode(
-                    id: id,
-                    raw: Data(existing[rawStart..<rawEnd]),
-                    payload: Data(existing[payStart..<rawEnd])
-                ))
-                pos += 16 + size
-            }
-
-            let hasOpcode14 = parsed.contains { $0.id == 14 }
-            let hasOpcode1 = parsed.contains { $0.id == 1 }
-
-            if hasOpcode14 {
-                // Emit all non-warp opcodes (FixVignetteRadial id=3, GainMap id=9, etc.) FIRST in original order,
-                // then append a single universal DNG 1.3 WarpRectilinear (id=1) LAST.
-                var warpOp1: Data? = nil
-                for op in parsed where op.id == 14 {
-                    if let fit = fitInverseWarpRectilinear(fromWarpRectilinear2Payload: op.payload) {
-                        warpOp1 = makeWarpRectilinearOpcode1(kr: fit.kr, cx: fit.cx, cy: fit.cy)
-                        break
-                    } else if isUltraWide {
-                        warpOp1 = makeWarpRectilinearOpcode1(kr: iPhone17ProUltraWideFallbackWarpKR)
-                        break
-                    } else {
-                        return nil
-                    }
-                }
-                guard let finalWarp = warpOp1 else { return nil }
-                let preWarpOps = parsed.filter { $0.id != 14 && $0.id != 1 }.map { $0.raw }
-                var out = Data()
-                appendU32(&out, UInt32(preWarpOps.count + 1), isBig: true)
-                for chunk in preWarpOps { out.append(chunk) }
-                out.append(finalWarp)
-                return out
-            } else if hasOpcode1 {
-                // If any photometric/vignetting opcode (FixVignetteRadial id=3 or GainMap id=9) appears AFTER
-                // WarpRectilinear (id=1), reorder so all non-warp opcodes execute BEFORE WarpRectilinear (id=1).
-                let firstWarpIdx = parsed.firstIndex { $0.id == 1 } ?? parsed.count
-                let hasMisorderedPhotometric = parsed.indices.contains { idx in
-                    idx > firstWarpIdx && (parsed[idx].id == 3 || parsed[idx].id == 9)
-                }
-                guard hasMisorderedPhotometric,
-                      let warpOp1 = parsed.first(where: { $0.id == 1 })?.raw else {
-                    // Already in spec order — keep verbatim.
-                    return nil
-                }
-                let preWarpOps = parsed.filter { $0.id != 1 }.map { $0.raw }
-                var out = Data()
-                appendU32(&out, UInt32(preWarpOps.count + 1), isBig: true)
-                for chunk in preWarpOps { out.append(chunk) }
-                out.append(warpOp1)
-                return out
-            } else if isUltraWide {
-                // Emit all existing non-warp opcodes (e.g. GainMap/FixVignetteRadial) FIRST,
-                // then append fallback Ultra-Wide WarpRectilinear (id=1) LAST.
-                var out = Data()
-                appendU32(&out, UInt32(parsed.count + 1), isBig: true)
-                for op in parsed { out.append(op.raw) }
-                out.append(makeWarpRectilinearOpcode1(kr: iPhone17ProUltraWideFallbackWarpKR))
-                return out
-            } else {
-                return nil
-            }
-        } else if isUltraWide {
-            var out = Data()
-            appendU32(&out, 1, isBig: true)
-            out.append(makeWarpRectilinearOpcode1(kr: iPhone17ProUltraWideFallbackWarpKR))
-            return out
-        } else {
-            return nil
-        }
-    }
-
     // MARK: - Binary TIFF Helpers
 
     @inline(__always)
@@ -3285,53 +2291,6 @@ enum BayerBurstEngine {
         return readU32(d, off, isBig)
     }
 
-    private static func writeU32(_ d: inout Data, offset: Int, value: UInt32, isBig: Bool) {
-        if isBig {
-            d[offset]     = UInt8((value >> 24) & 0xFF)
-            d[offset + 1] = UInt8((value >> 16) & 0xFF)
-            d[offset + 2] = UInt8((value >> 8) & 0xFF)
-            d[offset + 3] = UInt8(value & 0xFF)
-        } else {
-            d[offset]     = UInt8(value & 0xFF)
-            d[offset + 1] = UInt8((value >> 8) & 0xFF)
-            d[offset + 2] = UInt8((value >> 16) & 0xFF)
-            d[offset + 3] = UInt8((value >> 24) & 0xFF)
-        }
-    }
-
-    private static func appendU16(_ d: inout Data, _ v: UInt16, isBig: Bool) {
-        if isBig { d.append(UInt8(v >> 8)); d.append(UInt8(v & 0xFF)) }
-        else { d.append(UInt8(v & 0xFF)); d.append(UInt8(v >> 8)) }
-    }
-
-    private static func appendU32(_ d: inout Data, _ v: UInt32, isBig: Bool) {
-        if isBig {
-            d.append(UInt8((v >> 24) & 0xFF)); d.append(UInt8((v >> 16) & 0xFF))
-            d.append(UInt8((v >> 8) & 0xFF)); d.append(UInt8(v & 0xFF))
-        } else {
-            d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF))
-            d.append(UInt8((v >> 16) & 0xFF)); d.append(UInt8((v >> 24) & 0xFF))
-        }
-    }
-
-    private static func makeEntry(tag: UInt16, type: UInt16, count: UInt32, shortValue: UInt16, isBig: Bool) -> [UInt8] {
-        var d = Data()
-        appendU16(&d, tag, isBig: isBig)
-        appendU16(&d, type, isBig: isBig)
-        appendU32(&d, count, isBig: isBig)
-        appendU16(&d, shortValue, isBig: isBig)
-        appendU16(&d, 0, isBig: isBig)
-        return Array(d)
-    }
-
-    private static func makeEntry(tag: UInt16, type: UInt16, count: UInt32, longValue: UInt32, isBig: Bool) -> [UInt8] {
-        var d = Data()
-        appendU16(&d, tag, isBig: isBig)
-        appendU16(&d, type, isBig: isBig)
-        appendU32(&d, count, isBig: isBig)
-        appendU32(&d, longValue, isBig: isBig)
-        return Array(d)
-    }
 
     // MARK: - Metal Helpers
 
@@ -3579,6 +2538,10 @@ enum BayerBurstEngine {
         uint g1y;
         float meanFloor;
         float satLimit;
+        float noiseAlphaG;
+        float noiseBetaG;
+        float invSpanG;
+        float noiseGateK;
     };
 
     struct QuadParams {
@@ -3629,6 +2592,10 @@ enum BayerBurstEngine {
         uint blocksY;
         int offsetX;
         int offsetY;
+        float iso;
+        float hfTightness;
+        float excessResidualThresh;
+        float excessResidualHigh;
     };
 
     struct FinalizeParams {
@@ -3675,8 +2642,10 @@ enum BayerBurstEngine {
         uint pad1;
     };
 
-    /// Sharpest-frame scoring kernel: computes local-mean-normalized same-channel green Laplacian energy
-    /// over the central 70% ROI (15%..85%) using deterministic threadgroup reduction.
+    /// Sharpest-frame scoring kernel: computes noise-floor-gated, local-mean-normalized same-CFA-lattice
+    /// 3x3 Sobel Tenengrad energy over the central 70% ROI (15%..85%) using deterministic threadgroup reduction.
+    /// Subtracting the `NoiseProfile`-calibrated Sobel Rayleigh noise floor prevents high-ISO shot noise
+    /// from outscoring genuine optical edge sharpness.
     kernel void bayerGreenLaplacianEnergy(
         texture2d<uint, access::read> bayer [[texture(0)]],
         device float2* tileSums             [[buffer(0)]],
@@ -3698,6 +2667,8 @@ enum BayerBurstEngine {
             int qy = int(p.roiY0 + gid.y);
             int w1 = int(p.bayerW) - 1;
             int h1 = int(p.bayerH) - 1;
+            float invSpanG = max(p.invSpanG, 1e-9f);
+            float spanG = 1.0f / invSpanG;
 
             uint2 gOff[2] = { uint2(p.g0x, p.g0y), uint2(p.g1x, p.g1y) };
             for (int k = 0; k < 2; ++k) {
@@ -3708,13 +2679,26 @@ enum BayerBurstEngine {
                     float bl = p.blackPB[cfaIdx];
                     float gC = max(0.0f, float(bayer.read(uint2(uint(gx), uint(gy))).r) - bl);
                     if (gC < p.satLimit) {
-                        float gL = max(0.0f, float(bayer.read(uint2(uint(gx - 2), uint(gy))).r) - bl);
-                        float gR = max(0.0f, float(bayer.read(uint2(uint(gx + 2), uint(gy))).r) - bl);
-                        float gU = max(0.0f, float(bayer.read(uint2(uint(gx), uint(gy - 2))).r) - bl);
-                        float gD = max(0.0f, float(bayer.read(uint2(uint(gx), uint(gy + 2))).r) - bl);
-                        float lap = abs(4.0f * gC - gL - gR - gU - gD);
-                        float locMean = 0.2f * (gC + gL + gR + gU + gD);
-                        eSum += lap / max(locMean, p.meanFloor);
+                        float gNW = max(0.0f, float(bayer.read(uint2(uint(gx - 2), uint(gy - 2))).r) - bl);
+                        float gN  = max(0.0f, float(bayer.read(uint2(uint(gx),     uint(gy - 2))).r) - bl);
+                        float gNE = max(0.0f, float(bayer.read(uint2(uint(gx + 2), uint(gy - 2))).r) - bl);
+                        float gW  = max(0.0f, float(bayer.read(uint2(uint(gx - 2), uint(gy))).r) - bl);
+                        float gE  = max(0.0f, float(bayer.read(uint2(uint(gx + 2), uint(gy))).r) - bl);
+                        float gSW = max(0.0f, float(bayer.read(uint2(uint(gx - 2), uint(gy + 2))).r) - bl);
+                        float gS  = max(0.0f, float(bayer.read(uint2(uint(gx),     uint(gy + 2))).r) - bl);
+                        float gSE = max(0.0f, float(bayer.read(uint2(uint(gx + 2), uint(gy + 2))).r) - bl);
+
+                        float gxSobel = (gNE + 2.0f * gE + gSE) - (gNW + 2.0f * gW + gSW);
+                        float gySobel = (gSW + 2.0f * gS + gSE) - (gNW + 2.0f * gN + gNE);
+                        float locMean = (gNW + gN + gNE + gW + gC + gE + gSW + gS + gSE) * (1.0f / 9.0f);
+
+                        float meanLin = max(0.0f, locMean * invSpanG);
+                        float sigmaLin = sqrt(max(1e-9f, p.noiseAlphaG * meanLin + p.noiseBetaG));
+                        float noiseFloor = p.noiseGateK * (sigmaLin * spanG);
+
+                        float gradMag = max(0.0f, length(float2(gxSobel, gySobel)) - noiseFloor);
+                        float normGrad = gradMag / max(locMean, p.meanFloor);
+                        eSum += normGrad * normGrad;
                         cSum += 1.0f;
                     }
                 }
@@ -4499,7 +3483,8 @@ enum BayerBurstEngine {
             altMeanSum[c] = aSum;
         }
 
-        // Calibrated min-mean shot + read noise variance per CFA site
+        // Calibrated min-mean shot + read noise variance per CFA site (DNG Tag 51041 NoiseProfile / ISO fallback)
+        float sig2Arr[4];
         float diffVar[4];
         float invDiffStd[4];
         for (int c = 0; c < 4; ++c) {
@@ -4507,6 +3492,7 @@ enum BayerBurstEngine {
             float meanAlt = max(0.0f, altMeanSum[c] * 0.0625f);
             float meanMin = min(meanRef, meanAlt);
             float sig2 = max(1e-9f, p.noiseAlpha[c] * meanMin + p.noiseBeta[c]);
+            sig2Arr[c] = sig2;
             diffVar[c] = 2.0f * sig2;
             invDiffStd[c] = rsqrt(diffVar[c]);
         }
@@ -4572,7 +3558,54 @@ enum BayerBurstEngine {
                 work[c][3] = float4(0.0f);
             }
         } else {
-            float kHF = mix(5.0f, 2.2f, smoothstep(0.18f, 0.45f, fracQuad));
+            // Alt-frame 4x4 block HF excess-RMS residual gate (40 orthonormal HF DCT bins: u+v >= 3 across 4 CFA sites).
+            // For perfectly aligned stationary noise: E[work^2 / sig2] = 2.0, so excessRMS = sqrt(max(0, mean(d^2) - 2*sig2)) ≈ 0.
+            // Smoothly rejects misaligned / blurred alt tiles above 0.35*sigma (ISO <= 640) .. 0.60*sigma (ISO >= 1600).
+            float hfSumSqNorm = 0.0f;
+            for (int c = 0; c < 4; ++c) {
+                float invSig2 = 1.0f / sig2Arr[c];
+                float4 w0 = work[c][0];
+                float4 w1 = work[c][1];
+                float4 w2 = work[c][2];
+                float4 w3 = work[c][3];
+                // 10 HF bins where u + v >= 3:
+                // v=0: (3,0); v=1: (2,1),(3,1); v=2: (1,2),(2,2),(3,2); v=3: (0,3),(1,3),(2,3),(3,3)
+                float hfC = w0.w * w0.w
+                          + w1.z * w1.z + w1.w * w1.w
+                          + w2.y * w2.y + w2.z * w2.z + w2.w * w2.w
+                          + dot(w3, w3);
+                hfSumSqNorm += hfC * invSig2;
+            }
+            float hfMeanSqNorm = hfSumSqNorm * (1.0f / 40.0f);
+            float excessNorm = sqrt(max(0.0f, hfMeanSqNorm - 2.0f)); // excessRMS / sigma
+            float tileGate = 1.0f - smoothstep(p.excessResidualThresh, p.excessResidualHigh, excessNorm);
+
+            // ISO- & sub-pixel-shift-aware 3-band DCT shrinkage:
+            //   - u+v <= 1 (DC + LF): full 4-frame SNR/DR boost with conservative outlier taper
+            //   - u+v == 2 (MF):      moderate kMF = mix(2.0, 1.0, smoothstep(0.08, 0.40, fracQuad))
+            //   - u+v >= 3 (HF):      micro-texture preservation gate at ISO <= 640, ramping smoothly to night SNR above 640
+            float kMF = mix(2.0f, 1.0f, smoothstep(0.08f, 0.40f, fracQuad));
+            float fracSmooth = smoothstep(0.05f, 0.35f, fracQuad);
+            float safeISO = max(p.iso, 40.0f);
+            float kHF;
+            float hfTaperLo;
+            float hfTaperHi;
+            if (safeISO <= 640.0f) {
+                float tISO = clamp(1.0f - p.hfTightness, 0.0f, 1.0f);
+                kHF = mix(0.35f, 1.0f, tISO) * mix(1.0f, 0.25f, fracSmooth);
+                hfTaperLo = mix(1.0f, 2.0f, tISO);
+                hfTaperHi = mix(2.2f, 4.0f, tISO);
+            } else {
+                float tHi = clamp(log2(safeISO / 640.0f) / log2(1600.0f / 640.0f), 0.0f, 1.0f);
+                float fracAtten = mix(1.0f, mix(0.25f, 0.50f, tHi), fracSmooth);
+                kHF = mix(1.0f, 2.5f, tHi) * fracAtten;
+                hfTaperLo = mix(2.0f, 2.5f, tHi);
+                hfTaperHi = mix(4.0f, 6.0f, tHi);
+            }
+
+            float lfTileGate = mix(1.0f, tileGate, 0.35f);
+            float mfTileGate = mix(1.0f, tileGate, 0.65f);
+
             for (int v = 0; v < 4; ++v) {
                 float4 jr4 = max(
                     max((work[0][v] * work[0][v]) / diffVar[0], (work[1][v] * work[1][v]) / diffVar[1]),
@@ -4582,10 +3615,13 @@ enum BayerBurstEngine {
                 float wVals[4];
                 for (int u = 0; u < 4; ++u) {
                     float jr = jrVals[u];
-                    if (u + v <= 1) {
-                        wVals[u] = jointPatchGate * (1.0f / (1.0f + 0.25f * jr)) * (1.0f - smoothstep(2.0f, 4.2f, jr));
+                    int freqSum = u + v;
+                    if (freqSum <= 1) {
+                        wVals[u] = jointPatchGate * lfTileGate * (1.0f / (1.0f + 0.5f * jr)) * (1.0f - smoothstep(2.0f, 4.0f, jr));
+                    } else if (freqSum == 2) {
+                        wVals[u] = jointPatchGate * mfTileGate * (kMF / (kMF + jr)) * (1.0f - smoothstep(3.0f, 7.0f, jr));
                     } else {
-                        wVals[u] = jointPatchGate * (kHF / (kHF + jr)) * (1.0f - smoothstep(3.5f, 9.0f, jr));
+                        wVals[u] = jointPatchGate * tileGate * (kHF / (kHF + jr)) * (1.0f - smoothstep(hfTaperLo, hfTaperHi, jr));
                     }
                 }
                 float4 wVec = float4(wVals[0], wVals[1], wVals[2], wVals[3]);
@@ -4638,7 +3674,7 @@ enum BayerBurstEngine {
         }
     }
 
-    /// Signed Float32 linear finalization into .r32Float texture for direct LinearDNGEncoder handoff:
+    /// Signed Float32 linear finalization into .r32Float texture for direct BayerDNGWriter handoff:
     /// preserves unclamped signed `(raw - black) / (white - black)` precision (no zero-clipping bias!)
     /// while detecting any NaN/Inf/absurd values into stats[9].
     kernel void bayerFinalizeLinearF32(

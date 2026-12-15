@@ -1467,6 +1467,52 @@ public enum V18SceneAnalyzer {
         let tone = V18Math.clamp(padTone.isFinite ? padTone : 0.0, -1.0, 1.0)
         let color = V18Math.clamp(padColor.isFinite ? padColor : 0.0, -1.0, 1.0)
 
+        // Neutral stock bypasses V18ControllerMLP, all 4 surgical triggers (including Night Trigger A),
+        // darkK, and halation boost — applying only neutral defaults + explicit user sliders & pad offsets.
+        if look.isNeutral {
+            var k = V18ControllerKnobs.neutral
+            k.ev += tone * 0.34
+            k.contrast = V18Math.clamp(k.contrast - tone * 0.14, 0.92, 1.42)
+            k.shLift = V18Math.clamp(k.shLift + tone * 0.25, 0.0, 0.95)
+            if userEV.isFinite && userEV != 0.0 {
+                k.ev = V18Math.clamp(k.ev + userEV, -3.5, 3.5)
+            }
+            if userWarmth.isFinite && userWarmth != 0.0 {
+                k.wbTemp = V18Math.clamp(k.wbTemp + userWarmth * 0.14, -0.35, 0.35)
+            }
+            if userContrast.isFinite && userContrast != 0.0 {
+                k.contrast = V18Math.clamp(k.contrast + userContrast * 0.28, 0.65, 1.65)
+            }
+            if userShadows.isFinite && userShadows != 0.0 {
+                k.shLift = V18Math.clamp(k.shLift + userShadows * 0.55, 0.0, 1.35)
+            }
+            if userSky.isFinite && userSky != 0.0 {
+                k.skyND = V18Math.clamp(k.skyND + userSky * 0.45, -1.60, 0.60)
+            }
+            if userSaturation.isFinite && userSaturation != 0.0 {
+                k.midVib = V18Math.clamp(k.midVib + userSaturation * 0.25, 0.0, 0.80)
+            }
+            return V18GradingState(
+                lookID: look,
+                rawKnobs: .neutral,
+                resolvedKnobs: k,
+                nightCleanMud: 0.0,
+                halBoost: 0.0,
+                twiArchEV: 0.0,
+                fgKeyEV: 0.0,
+                darkK: 0.0,
+                p20L: 0.18,
+                p55L: 0.45,
+                padTone: tone,
+                padColor: color,
+                skyFrac: 0.0,
+                perFrac: 0.0,
+                diagnosticTag: "neutral-p3",
+                schemaVersion: BetterCamV18Weights.schemaVersion,
+                hasDepthMap: masks.hasDepthDisparity
+            )
+        }
+
         // 1. 32-scope extraction + auxiliary trigger metrics
         let ext = extractScopes32(
             linearSRGBRGBA32F: pixels,
@@ -1786,89 +1832,6 @@ public enum V18SceneAnalyzer {
     }
 }
 
-// MARK: - Lens-Switch Exposure & White-Balance Convergence Gate
-
-/// Pure-Swift convergence gate that holds the outgoing clean viewfinder frame across physical
-/// lens switches until the cold-started incoming sensor has delivered at least
-/// `minIncomingFrames` frames and either AE/AWB has converged or incoming median luma is within
-/// `±maxLumaDeviationEV` of the outgoing lens (capped at `maxHoldDurationSeconds`).
-public struct LensSwitchConvergenceGate: Equatable, Sendable {
-    /// Minimum incoming frames from the new device before opening the gate (1 valid incoming frame enters 100ms GPU crossfade immediately).
-    public static let minIncomingFrames: Int = 1
-    /// Hard 180 ms safety ceiling with >= 1 incoming frame so lens switching never stalls.
-    public static let maxHoldDurationSeconds: TimeInterval = 0.180
-    /// Unconditional 220 ms hard safety ceiling so the viewfinder can never remain held indefinitely.
-    public static let unconditionalCapSeconds: TimeInterval = 0.220
-    /// Acceptable median luma deviation (`±1.5 EV`) relative to the outgoing lens's settled luma.
-    public static let maxLumaDeviationEV: Double = 1.5
-
-    public private(set) var isActive: Bool = false
-    public private(set) var startedAt: TimeInterval = 0.0
-    public private(set) var incomingFrameCount: Int = 0
-    public private(set) var outgoingExpectedLuma: Double? = nil
-
-    public init() {}
-
-    public mutating func begin(at now: TimeInterval, outgoingLuma: Double?) {
-        self.isActive = true
-        self.startedAt = now
-        self.incomingFrameCount = 0
-        self.outgoingExpectedLuma = outgoingLuma
-    }
-
-    public mutating func reset() {
-        self.isActive = false
-        self.startedAt = 0.0
-        self.incomingFrameCount = 0
-        self.outgoingExpectedLuma = nil
-    }
-
-    /// Evaluates an incoming frame from the switched device.
-    /// Returns `true` when the gate opens (safe to enter GPU shader crossfade and unfreeze `LiveGradingPlanner`),
-    /// or `false` while continuing to run the 120Hz GPU zoom-bridge on the outgoing clean frame.
-    public mutating func evaluateIncomingFrame(
-        at now: TimeInterval,
-        isAdjustingExposure: Bool,
-        isAdjustingWhiteBalance: Bool,
-        incomingMedianLuma: Double?
-    ) -> Bool {
-        guard isActive else { return true }
-
-        incomingFrameCount += 1
-        let elapsed = max(0.0, now - startedAt)
-
-        // Hard safety ceiling (180 ms with >= 1 incoming frame, or 220 ms unconditional).
-        if (elapsed >= Self.maxHoldDurationSeconds && incomingFrameCount >= 1)
-            || elapsed >= Self.unconditionalCapSeconds {
-            isActive = false
-            return true
-        }
-
-        // Requirement 1: at least `minIncomingFrames` valid incoming frames from the new sensor.
-        guard incomingFrameCount >= Self.minIncomingFrames else {
-            return false
-        }
-
-        // Requirement 2a: hardware AE & AWB both settled.
-        let sensorsSettled = !isAdjustingWhiteBalance && !isAdjustingExposure
-
-        // Requirement 2b: incoming median luma is within ±1.5 EV of the outgoing lens's expected luma.
-        let lumaWithinTolerance: Bool
-        if let incoming = incomingMedianLuma, incoming.isFinite, incoming > 0.005,
-           let expected = outgoingExpectedLuma, expected.isFinite, expected > 0.005 {
-            lumaWithinTolerance = abs(log2(incoming / expected)) <= Self.maxLumaDeviationEV
-        } else {
-            lumaWithinTolerance = false
-        }
-
-        if sensorsSettled || lumaWithinTolerance {
-            isActive = false
-            return true
-        }
-        return false
-    }
-}
-
 // MARK: - Live ~4 Hz Viewfinder Grading Planner
 
 /// Thread-safe async viewfinder planner running sky segmentation, `.fast` person segmentation,
@@ -1898,8 +1861,6 @@ public final class LiveGradingPlanner: @unchecked Sendable {
     private var lastGeneration: Int = -1
     private var isZoomActive: Bool = false
     private var lastZoomActivityTime: CFTimeInterval = -1e9
-    private var isLensSwitchFrozen: Bool = false
-    private var lensSwitchUnfreezeEpoch: UInt64 = 0
 
     public init(
         targetHz: Double = LiveGradingPlanner.defaultTargetHz,
@@ -1971,31 +1932,6 @@ public final class LiveGradingPlanner: @unchecked Sendable {
         isZoomActive || (now - lastZoomActivityTime) < Self.zoomFreezeCooldownSeconds
     }
 
-    /// Freezes or unfreezes live viewfinder grading ingestion across physical lens switches so cold,
-    /// un-converged startup frames never trigger dark/night adaptive grading tints.
-    public func setLensSwitchFrozen(_ frozen: Bool, now: CFTimeInterval = ProcessInfo.processInfo.systemUptime) {
-        _ = now
-        lock.withLock {
-            if frozen {
-                isLensSwitchFrozen = true
-                epoch &+= 1
-            } else {
-                isLensSwitchFrozen = false
-                lastDispatchTimestamp = 0.0
-                lensSwitchUnfreezeEpoch &+= 1
-            }
-        }
-    }
-
-    /// True while a physical lens switch convergence hold is freezing live grading ingestion.
-    public func isLensSwitchFreezeActive() -> Bool {
-        lock.withLock { isLensSwitchFrozen }
-    }
-
-    internal func currentLensSwitchUnfreezeEpoch() -> UInt64 {
-        lock.withLock { lensSwitchUnfreezeEpoch }
-    }
-
     /// Thread-safe O(1) snapshot for the 60fps Metal viewfinder render pass.
     public func snapshotState(for look: DefinitiveLookID) -> (state: V18GradingState, solvedUserEV: Float, masks: V18ProxyMasks, maskEpoch: UInt64) {
         lock.withLock {
@@ -2040,9 +1976,6 @@ public final class LiveGradingPlanner: @unchecked Sendable {
         let safeUserEV: Float = userEV.isFinite ? userEV : 0.0
 
         let (shouldRun, capturedEpoch): (Bool, UInt64) = lock.withLock {
-            if isLensSwitchFrozen {
-                return (false, epoch)
-            }
             let switchedLook = (activeLook != look)
             if switchedLook {
                 activeLook = look
@@ -2071,31 +2004,36 @@ public final class LiveGradingPlanner: @unchecked Sendable {
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
 
-            let sky = SkySegmentationEngine.shared.predictSkyMaskIfReady(
-                fromLinearSRGBRGBA32F: linearSRGBProxy,
-                width: width,
-                height: height
-            )
-            // Always run person segmentation on the upright, crop-matched, bias-compensated proxy
-            // so viewfinder personMask aligns identically with skyMask and still captures.
-            let person = PersonSegmentationEngine.predictPersonMask(
-                fromLinearSRGBRGBA32F: linearSRGBProxy,
-                width: width,
-                height: height,
-                accurate: false
-            )
+            let masks: V18ProxyMasks
+            if look.isNeutral {
+                masks = .empty
+            } else {
+                let sky = SkySegmentationEngine.shared.predictSkyMaskIfReady(
+                    fromLinearSRGBRGBA32F: linearSRGBProxy,
+                    width: width,
+                    height: height
+                )
+                // Always run person segmentation on the upright, crop-matched, bias-compensated proxy
+                // so viewfinder personMask aligns identically with skyMask and still captures.
+                let person = PersonSegmentationEngine.predictPersonMask(
+                    fromLinearSRGBRGBA32F: linearSRGBProxy,
+                    width: width,
+                    height: height,
+                    accurate: false
+                )
 
-            let masks = V18ProxyMasks(
-                skyMask: sky?.mask ?? [],
-                skyWidth: sky?.width ?? 0,
-                skyHeight: sky?.height ?? 0,
-                personMask: person.mask,
-                personWidth: person.width,
-                personHeight: person.height,
-                depthDisparity: [],
-                depthWidth: 0,
-                depthHeight: 0
-            )
+                masks = V18ProxyMasks(
+                    skyMask: sky?.mask ?? [],
+                    skyWidth: sky?.width ?? 0,
+                    skyHeight: sky?.height ?? 0,
+                    personMask: person.mask,
+                    personWidth: person.width,
+                    personHeight: person.height,
+                    depthDisparity: [],
+                    depthWidth: 0,
+                    depthHeight: 0
+                )
+            }
 
             let solved = V18SceneAnalyzer.solveFrameState(
                 linearSRGBRGBA32F: linearSRGBProxy,
@@ -2111,8 +2049,8 @@ public final class LiveGradingPlanner: @unchecked Sendable {
 
             self.lock.withLock {
                 self.isBusy = false
-                // Discard stale result if lens-switch frozen, look, or epoch changed mid-flight.
-                guard !self.isLensSwitchFrozen, self.epoch == capturedEpoch, self.activeLook == look else {
+                // Discard stale result if look or epoch changed mid-flight.
+                guard self.epoch == capturedEpoch, self.activeLook == look else {
                     return
                 }
 

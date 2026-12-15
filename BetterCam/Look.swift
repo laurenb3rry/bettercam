@@ -22,7 +22,7 @@ struct Recipe: Codable, Equatable {
 
     var version = Recipe.current
     var engine = DefinitiveEngine.engineID
-    var filter = Filter.all[0].id
+    var filter = DefinitiveLookID.captureDefaultLook.rawValue
     var lookRevision = 6
     var exposure = 0.0
     var contrast = 0.0
@@ -163,7 +163,7 @@ struct Recipe: Codable, Equatable {
 enum Look {
     // Core Image converts tagged video and RAW into this extended linear working space.
     static let workingSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-    static let context = CIContext(options: [.workingColorSpace: workingSpace])
+    static let context = CIContext(options: [.workingColorSpace: workingSpace, .cacheIntermediates: false])
     static let previewContext = CIContext(options: [.workingColorSpace: workingSpace, .cacheIntermediates: false])
     private static let exportContext = CIContext(options: [.workingColorSpace: workingSpace, .cacheIntermediates: false])
     private static let exportLock = NSLock()
@@ -172,7 +172,7 @@ enum Look {
     /// Bayer RAW is shot this much under to protect highlights; Recipe.baseExposure restores it when applicable.
     static let rawCompensation = 1.0
     /// Thumbnail file version: bump when rendering changes without recipe units changing.
-    static let version = 87
+    static let version = 88
     /// Cache version tag for BetterCam Definitive (v18 Cinema Drama / System A v3).
     static var cacheVersionTag: String {
         "v\(version)-sysA3"
@@ -264,7 +264,7 @@ enum Look {
         return nil
     }
 
-    private static func isRAWFile(_ url: URL) -> Bool {
+    static func isRAWFile(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         if ext == "dng" || ext == "raw" || ext == "raf" || ext == "orf" || ext == "cr2" || ext == "arw" { return true }
         return UTType(filenameExtension: ext)?.conforms(to: .rawImage) == true
@@ -272,7 +272,7 @@ enum Look {
 
     /// Scene-linear development descriptor (RAW) or upright Display P3 image (non-RAW HEIC / Sport).
     static func rawLinearBase(_ url: URL, _ recipe: Recipe, maxSide: CGFloat? = nil) -> CIImage? {
-        guard recipe.v9Look != nil else { return nil }
+        guard let v9Look = recipe.v9Look else { return nil }
         if isRAWFile(url) {
             let effCrop = recipe.captureProvenanceV9?.effectiveCropRatio ?? recipe.crop
             let defaultSide = Int(guideSide)
@@ -285,7 +285,8 @@ enum Look {
             guard let guide = DefinitiveTechnicalIQEngine.cachedOrDecodeLinearGuide(
                 url: url, crop: recipe.crop, captureBias: recipe.baseExposure,
                 maxSide: reqSide > 0 ? reqSide : defaultSide, config: techCfg,
-                opticalPhysics: recipe.resolvedOpticalPhysics ?? .v18Bypass
+                opticalPhysics: recipe.resolvedOpticalPhysics ?? .v18Bypass,
+                decodeMode: v9Look.isNeutral ? .neutralDisplay : .linearV18
             ) else { return nil }
             let natW = CGFloat(guide.meta.nativeWidth) / CGFloat(max(1.0, recipe.crop))
             let natH = CGFloat(guide.meta.nativeHeight) / CGFloat(max(1.0, recipe.crop))

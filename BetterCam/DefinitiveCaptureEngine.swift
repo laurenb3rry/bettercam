@@ -996,9 +996,10 @@ public enum NativeZoomMapper {
     public static let ultraWideBaseFocalMM: Double = 16.0
     public static let ultraWideBaseCrop: Double = 1.20
 
-    /// Smooth rectilinear Ultra-Wide crop curve across `16.0...21.0 mm` (`1.20x` at `16 mm` -> `1.575x` at `21 mm`).
+    /// Smooth rectilinear Ultra-Wide crop curve across `16.0...23.99 mm` (`1.20x` at `16 mm` -> `1.799x` at `23.99 mm`)
+    /// with zero `[21, 24)` hard-snap dead zone.
     public static func ultraWideCrop(forFocalMM focalMM: Double) -> Double {
-        let clamped = min(max(focalMM, ultraWideBaseFocalMM), 21.0)
+        let clamped = max(focalMM, ultraWideBaseFocalMM)
         return ultraWideBaseCrop * (clamped / ultraWideBaseFocalMM)
     }
 
@@ -1569,11 +1570,52 @@ public struct PreviewFormatCandidate: Equatable, Sendable {
     public let maxPhotoHeight: Int
     public let isVideoHDRSupported: Bool
     public let proRAWConfirmedInSession: Bool
+    public let isVideoBinned: Bool
+    public let isHighestPhotoQualitySupported: Bool
+    public let hasPhaseDetectionAF: Bool
+    public let maxStandardFPS: Double
+    public let minStandardFPS: Double
+
+    public init(
+        index: Int,
+        videoWidth: Int,
+        videoHeight: Int,
+        mediaSubType: OSType,
+        supportsHLGBT2020: Bool,
+        supportsP3D65: Bool,
+        supportsAppleLog: Bool,
+        maxPhotoWidth: Int,
+        maxPhotoHeight: Int,
+        isVideoHDRSupported: Bool,
+        proRAWConfirmedInSession: Bool,
+        isVideoBinned: Bool = false,
+        isHighestPhotoQualitySupported: Bool = false,
+        hasPhaseDetectionAF: Bool = true,
+        maxStandardFPS: Double = 30.0,
+        minStandardFPS: Double = 30.0
+    ) {
+        self.index = index
+        self.videoWidth = videoWidth
+        self.videoHeight = videoHeight
+        self.mediaSubType = mediaSubType
+        self.supportsHLGBT2020 = supportsHLGBT2020
+        self.supportsP3D65 = supportsP3D65
+        self.supportsAppleLog = supportsAppleLog
+        self.maxPhotoWidth = maxPhotoWidth
+        self.maxPhotoHeight = maxPhotoHeight
+        self.isVideoHDRSupported = isVideoHDRSupported
+        self.proRAWConfirmedInSession = proRAWConfirmedInSession
+        self.isVideoBinned = isVideoBinned
+        self.isHighestPhotoQualitySupported = isHighestPhotoQualitySupported
+        self.hasPhaseDetectionAF = hasPhaseDetectionAF
+        self.maxStandardFPS = maxStandardFPS
+        self.minStandardFPS = minStandardFPS
+    }
 }
 
 public struct PreviewFormatSelection: Equatable, Sendable {
     public let tier: Int                         // 1 = 10-bit 4:3 HLG_BT2020, 2 = 8-bit 420f P3_D65
-    public let selectedCandidateIndex: Int?      // nil => use sessionPreset = .photo
+    public let selectedCandidateIndex: Int?      // nil => fallback preset
     public let colorSpaceName: String            // "HLG_BT2020" | "P3_D65" | "sRGB"
     public let enableVideoHDR: Bool              // false for deterministic Tier 2 SDR
     public let enableGlobalToneMapping: Bool     // ALWAYS false (AVCaptureDevice.h:1609)
@@ -1581,36 +1623,68 @@ public struct PreviewFormatSelection: Equatable, Sendable {
 }
 
 public enum PreviewFormatProbe {
+    /// Priority tier for 60fps-first unbinned 4:3 live preview selection:
+    ///   - Tier 0 (best): `maxStandardFPS >= 59.5 && videoWidth >= 2048` (e.g. 3072x2304 / 2880x2160 / 2048x1536 @ 60fps)
+    ///   - Tier 1:        `maxStandardFPS >= 59.5 && videoWidth >= 1920` (e.g. 1920x1440 @ 60fps)
+    ///   - Tier 2:        `maxStandardFPS >= 29.5` (fallback 4032x3024 @ 30fps)
+    ///   - Tier 3:        other lower-rate fallback
+    private static func priorityTier(for c: PreviewFormatCandidate) -> Int {
+        if c.maxStandardFPS >= 59.5 && c.videoWidth >= 2048 { return 0 }
+        if c.maxStandardFPS >= 59.5 && c.videoWidth >= 1920 { return 1 }
+        if c.maxStandardFPS >= 29.5 { return 2 }
+        return 3
+    }
+
+    /// Deterministic strict ordering: prioritizes 60fps 4:3 formats (Tier 0 >=2048px -> Tier 1 >=1920px -> Tier 2 30fps),
+    /// preferring unbinned (`!isVideoBinned`) first, then highest video pixel count, highest photo quality, PDAF, and max photo dims.
+    public static func ranksHigher(_ a: PreviewFormatCandidate, than b: PreviewFormatCandidate) -> Bool {
+        let aTier = priorityTier(for: a)
+        let bTier = priorityTier(for: b)
+        if aTier != bTier { return aTier < bTier }
+        if a.isVideoBinned != b.isVideoBinned { return !a.isVideoBinned }
+        let aVideo = a.videoWidth * a.videoHeight
+        let bVideo = b.videoWidth * b.videoHeight
+        if aVideo != bVideo { return aVideo > bVideo }
+        if a.isHighestPhotoQualitySupported != b.isHighestPhotoQualitySupported {
+            return a.isHighestPhotoQualitySupported
+        }
+        if a.hasPhaseDetectionAF != b.hasPhaseDetectionAF {
+            return a.hasPhaseDetectionAF
+        }
+        let aPhoto = a.maxPhotoWidth * a.maxPhotoHeight
+        let bPhoto = b.maxPhotoWidth * b.maxPhotoHeight
+        if aPhoto != bPhoto { return aPhoto > bPhoto }
+        return a.index < b.index
+    }
+
+    /// Returns valid Tier 1 (4:3 10-bit HLG_BT2020) candidates sorted best-first.
+    public static func rankedTier1Candidates(from candidates: [PreviewFormatCandidate]) -> [PreviewFormatCandidate] {
+        candidates.filter { c in
+            let aspect = Double(c.videoWidth) / Double(max(1, c.videoHeight))
+            let is4x3 = abs(aspect - (4.0 / 3.0)) < 0.03
+            let is10Bit = (c.mediaSubType == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                        || c.mediaSubType == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+            let has12MP4x3 = (c.maxPhotoWidth >= 4000 && c.maxPhotoHeight >= 3000)
+            return is4x3 && is10Bit && c.supportsHLGBT2020 && has12MP4x3 && c.proRAWConfirmedInSession
+        }.sorted(by: ranksHigher)
+    }
+
     /// Selects Tier 1 (4:3 10-bit HLG_BT2020) ONLY when a format preserves 4:3 >= 12MP photo dimensions
-    /// AND confirmed Apple ProRAW support; otherwise selects guaranteed Tier 2 (sessionPreset .photo + P3_D65).
+    /// AND confirmed Bayer/ProRAW support; otherwise selects guaranteed Tier 2 (8-bit 420f P3_D65).
     /// NEVER selects AppleLog/AppleLog2 (deactivates AVCapturePhotoOutput per AVCaptureDevice.h:2175-2178).
     public static func selectBestFormat(
         candidates: [PreviewFormatCandidate],
         preferHighLatitudeHLG: Bool = true
     ) -> PreviewFormatSelection {
         if preferHighLatitudeHLG {
-            let validHLG = candidates.filter { c in
-                let aspect = Double(c.videoWidth) / Double(max(1, c.videoHeight))
-                let is4x3 = abs(aspect - (4.0 / 3.0)) < 0.03
-                let is10Bit = (c.mediaSubType == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                            || c.mediaSubType == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
-                let has12MP4x3 = (c.maxPhotoWidth >= 4000 && c.maxPhotoHeight >= 3000)
-                return is4x3 && is10Bit && c.supportsHLGBT2020 && has12MP4x3 && c.proRAWConfirmedInSession
-            }
-            // Pick highest-resolution 4:3 10-bit HLG format supporting >= 48MP if available, else 12MP
-            if let best = validHLG.max(by: { a, b in
-                let aPhoto = a.maxPhotoWidth * a.maxPhotoHeight
-                let bPhoto = b.maxPhotoWidth * b.maxPhotoHeight
-                if aPhoto != bPhoto { return aPhoto < bPhoto }
-                return (a.videoWidth * a.videoHeight) < (b.videoWidth * b.videoHeight)
-            }) {
+            if let best = rankedTier1Candidates(from: candidates).first {
                 return PreviewFormatSelection(
                     tier: 1,
                     selectedCandidateIndex: best.index,
                     colorSpaceName: "HLG_BT2020",
                     enableVideoHDR: false, // Ignored in HLG_BT2020 (always-on HDR)
                     enableGlobalToneMapping: false,
-                    reason: "tier1_4x3_10bit_hlg_proraw_verified(\(best.videoWidth)x\(best.videoHeight))"
+                    reason: "tier1_4x3_10bit_hlg_unbinned(\(best.videoWidth)x\(best.videoHeight),binned=\(best.isVideoBinned ? 1 : 0))"
                 )
             }
         }
@@ -1620,7 +1694,7 @@ public enum PreviewFormatProbe {
             colorSpaceName: "P3_D65",
             enableVideoHDR: false,
             enableGlobalToneMapping: false,
-            reason: "tier2_photo_preset_8bit_420f_p3_deterministic"
+            reason: "tier2_4x3_8bit_420f_p3_deterministic"
         )
     }
 }
@@ -1762,6 +1836,17 @@ public final class DefinitiveCaptureEngine {
     private var latestWorld: CaptureWorldState?
     private var lastAppliedShutterCap: Double = -1.0
     private var activePreviewTier: Int = 2
+    #if os(iOS)
+    private struct CachedPreviewFormat {
+        let format: AVCaptureDevice.Format?
+        let colorSpace: AVCaptureColorSpace
+        let enableGDC: Bool
+        let dims12: CMVideoDimensions?
+        let selection: PreviewFormatSelection
+    }
+    private var cachedPreviewFormats: [String: CachedPreviewFormat] = [:]
+    private var unifiedRearVideoPixelFormat: OSType? = nil
+    #endif
 
     public init() {}
 
@@ -1991,21 +2076,400 @@ public extension DefinitiveCaptureEngine {
         }
     }
 
-    /// Configures device color space, GDC (Main/Tele OFF, UW ON), preview format tier, and AE defaults.
+    /// Ranks Tier 1 (10-bit 4:3 HLG_BT2020) candidates for a single physical device without mutating hardware state.
+    private static func rankTier1Formats(for device: AVCaptureDevice) -> [PreviewFormatCandidate] {
+        let candidates: [PreviewFormatCandidate] = device.formats.enumerated().compactMap { idx, fmt in
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            let aspect = Double(dims.width) / Double(max(1, dims.height))
+            guard abs(aspect - 4.0 / 3.0) < 0.03 else { return nil }
+            let fourCC = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+            guard fourCC == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+               || fourCC == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange else { return nil }
+            guard fmt.supportedColorSpaces.contains(.HLG_BT2020) else { return nil }
+            let maxP = fmt.supportedMaxPhotoDimensions.max { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
+            guard let maxP, maxP.width >= 4000, maxP.height >= 3000 else { return nil }
+
+            // Reject 120/240fps high-speed formats that clamp activeMaxExposureDuration!
+            let standardRanges = fmt.videoSupportedFrameRateRanges.filter {
+                $0.minFrameRate <= 30.0 && $0.maxFrameRate <= 60.5
+            }
+            guard !standardRanges.isEmpty else { return nil }
+            let maxStdFPS = standardRanges.map(\.maxFrameRate).max() ?? 30.0
+            let minStdFPS = standardRanges.map(\.minFrameRate).min() ?? 30.0
+            let maxExpSec = fmt.maxExposureDuration.seconds
+            if maxExpSec.isFinite && maxExpSec > 0 && maxExpSec < 0.08 {
+                return nil
+            }
+
+            return PreviewFormatCandidate(
+                index: idx,
+                videoWidth: Int(dims.width), videoHeight: Int(dims.height),
+                mediaSubType: fourCC,
+                supportsHLGBT2020: true,
+                supportsP3D65: fmt.supportedColorSpaces.contains(.P3_D65),
+                supportsAppleLog: fmt.supportedColorSpaces.contains(.appleLog),
+                maxPhotoWidth: Int(maxP.width), maxPhotoHeight: Int(maxP.height),
+                isVideoHDRSupported: fmt.isVideoHDRSupported,
+                proRAWConfirmedInSession: true,
+                isVideoBinned: fmt.isVideoBinned,
+                isHighestPhotoQualitySupported: fmt.isHighestPhotoQualitySupported,
+                hasPhaseDetectionAF: fmt.autoFocusSystem == .phaseDetection,
+                maxStandardFPS: maxStdFPS,
+                minStandardFPS: minStdFPS
+            )
+        }
+        let oisReady = candidates.filter { cand in
+            let fmt = device.formats[cand.index]
+            let maxExp = fmt.maxExposureDuration.seconds
+            return cand.minStandardFPS <= 15.0 && (!maxExp.isFinite || maxExp >= 0.10)
+        }
+        return PreviewFormatProbe.rankedTier1Candidates(from: oisReady.isEmpty ? candidates : oisReady)
+    }
+
+    /// Ranks Tier 2 (8-bit 4:3 P3_D65) candidates for a single physical device without mutating hardware state.
+    private static func rankTier2Formats(for device: AVCaptureDevice) -> [PreviewFormatCandidate] {
+        let candidates: [PreviewFormatCandidate] = device.formats.enumerated().compactMap { idx, fmt in
+            let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            let aspect = Double(dims.width) / Double(max(1, dims.height))
+            guard abs(aspect - 4.0 / 3.0) < 0.03 else { return nil }
+            let fourCC = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
+            guard fourCC == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+               || fourCC == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else { return nil }
+            let maxP = fmt.supportedMaxPhotoDimensions.max { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
+            guard let maxP, maxP.width >= 4000, maxP.height >= 3000 else { return nil }
+            let standardRanges = fmt.videoSupportedFrameRateRanges.filter {
+                $0.minFrameRate <= 30.0 && $0.maxFrameRate <= 60.5
+            }
+            guard !standardRanges.isEmpty else { return nil }
+            let maxStdFPS = standardRanges.map(\.maxFrameRate).max() ?? 30.0
+            let minStdFPS = standardRanges.map(\.minFrameRate).min() ?? 30.0
+            let maxExpSec = fmt.maxExposureDuration.seconds
+            if maxExpSec.isFinite && maxExpSec > 0 && maxExpSec < 0.08 {
+                return nil
+            }
+            return PreviewFormatCandidate(
+                index: idx,
+                videoWidth: Int(dims.width), videoHeight: Int(dims.height),
+                mediaSubType: fourCC,
+                supportsHLGBT2020: false,
+                supportsP3D65: fmt.supportedColorSpaces.contains(.P3_D65),
+                supportsAppleLog: false,
+                maxPhotoWidth: Int(maxP.width), maxPhotoHeight: Int(maxP.height),
+                isVideoHDRSupported: fmt.isVideoHDRSupported,
+                proRAWConfirmedInSession: false,
+                isVideoBinned: fmt.isVideoBinned,
+                isHighestPhotoQualitySupported: fmt.isHighestPhotoQualitySupported,
+                hasPhaseDetectionAF: fmt.autoFocusSystem == .phaseDetection,
+                maxStandardFPS: maxStdFPS,
+                minStandardFPS: minStdFPS
+            )
+        }
+        let oisReady = candidates.filter { cand in
+            let fmt = device.formats[cand.index]
+            let maxExp = fmt.maxExposureDuration.seconds
+            return cand.minStandardFPS <= 15.0 && (!maxExp.isFinite || maxExp >= 0.10)
+        }
+        return (oisReady.isEmpty ? candidates : oisReady).sorted(by: PreviewFormatProbe.ranksHigher)
+    }
+
+    private static func best12MPPhotoDims(for format: AVCaptureDevice.Format) -> CMVideoDimensions? {
+        let dims = format.supportedMaxPhotoDimensions
+        func mp(_ x: CMVideoDimensions) -> Int { Int(x.width) * Int(x.height) }
+        return dims.filter { mp($0) <= 14_000_000 }.max { mp($0) < mp($1) }
+            ?? dims.min { mp($0) < mp($1) }
+    }
+
+    private static func formatCacheKey(deviceID: String, preferHLG: Bool, requireProRAW: Bool) -> String {
+        "\(deviceID)|hlg=\(preferHLG ? 1 : 0)|pro=\(requireProRAW ? 1 : 0)"
+    }
+
+    /// Pre-computes, Bayer-RAW-verifies, unifies, caches, and pre-applies the optimal unbinned 60fps 4:3
+    /// `AVCaptureDevice.Format`, `activeColorSpace`, `1/60s..1/15s` frame duration, and GDC across UW, Main,
+    /// Tele (and Front) ONCE at session startup (while `session` is stopped, after outputs are attached).
+    ///
+    /// CRITICAL iPhone 17 Pro invariant: EVERY rear sensor format MUST be verified against
+    /// `photoOutput.availableRawPhotoPixelFormatTypes` (non-ProRAW Bayer RAW) while attached to the session —
+    /// NEVER blindly cache a 10-bit HLG Tier 1 format that lacks Bayer RAW support (which silently forces HEIC!).
+    @discardableResult
+    func prewarmPreviewFormats(
+        session: AVCaptureSession,
+        inputs: [String: AVCaptureDeviceInput],
+        devices: [AVCaptureDevice],
+        photoOutput: AVCapturePhotoOutput,
+        preferHighLatitudeHLG: Bool = true,
+        requireProRAW: Bool = false
+    ) -> OSType {
+        let supportsNonProRAWBayer: () -> Bool = {
+            photoOutput.availableRawPhotoPixelFormatTypes.contains {
+                !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) && AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+            }
+        }
+
+        var rearVerifiedTiers: [Int] = []
+
+        for dev in devices {
+            guard let devInput = inputs[dev.uniqueID] else { continue }
+            let tag = Self.constituentTag(for: dev)
+            let isRear = (dev.position == .back)
+            let enableGDC = (dev.deviceType == .builtInUltraWideCamera) || NativeZoomMapper.shouldEnableGDC(for: tag)
+
+            // Attach input briefly to the stopped session so `photoOutput.availableRawPhotoPixelFormatTypes`
+            // reports the exact real Bayer RAW / ProRAW capability of each candidate format on this sensor.
+            var addedTemporarily = false
+            if !session.inputs.contains(devInput) {
+                session.beginConfiguration()
+                if session.canAddInput(devInput) {
+                    session.addInput(devInput)
+                    addedTemporarily = true
+                }
+                session.commitConfiguration()
+            }
+            guard addedTemporarily || session.inputs.contains(devInput) else { continue }
+            defer {
+                if addedTemporarily {
+                    session.beginConfiguration()
+                    session.removeInput(devInput)
+                    session.commitConfiguration()
+                }
+            }
+
+            let rankedTier1 = preferHighLatitudeHLG ? Self.rankTier1Formats(for: dev) : []
+            let rankedTier2 = Self.rankTier2Formats(for: dev)
+
+            var chosenFmt: AVCaptureDevice.Format? = nil
+            var chosenCS: AVCaptureColorSpace = .P3_D65
+            var selection = PreviewFormatSelection(
+                tier: 2,
+                selectedCandidateIndex: nil,
+                colorSpaceName: "P3_D65",
+                enableVideoHDR: false,
+                enableGlobalToneMapping: false,
+                reason: "prewarm_tier2_default_fallback"
+            )
+            var verifiedBayer = (tag == .front)
+
+            if (try? dev.lockForConfiguration()) != nil {
+                // 1) Try Tier 1 (10-bit 4:3 HLG_BT2020) ONLY if verified to support Bayer RAW (and ProRAW if requested).
+                for cand in rankedTier1 where cand.index < dev.formats.count {
+                    let fmt = dev.formats[cand.index]
+                    if dev.activeFormat != fmt { dev.activeFormat = fmt }
+                    if dev.activeFormat.supportedColorSpaces.contains(.HLG_BT2020), dev.activeColorSpace != .HLG_BT2020 {
+                        dev.activeColorSpace = .HLG_BT2020
+                    }
+                    let bayerOK = (tag == .front) || supportsNonProRAWBayer()
+                    let proRAWOK = (tag == .front) || !requireProRAW || photoOutput.isAppleProRAWSupported
+                    if bayerOK && proRAWOK {
+                        chosenFmt = fmt
+                        chosenCS = .HLG_BT2020
+                        verifiedBayer = true
+                        selection = PreviewFormatSelection(
+                            tier: 1,
+                            selectedCandidateIndex: cand.index,
+                            colorSpaceName: "HLG_BT2020",
+                            enableVideoHDR: false,
+                            enableGlobalToneMapping: false,
+                            reason: "prewarm_tier1_4x3_10bit_hlg(\(cand.videoWidth)x\(cand.videoHeight),binned=\(cand.isVideoBinned ? 1 : 0),maxFPS=\(Int(cand.maxStandardFPS.rounded())))"
+                        )
+                        break
+                    }
+                }
+
+                // 2) Fallback to Tier 2 (unbinned 60fps 4:3 8-bit P3_D65) verified to support Bayer RAW!
+                if chosenFmt == nil {
+                    for cand in rankedTier2 where cand.index < dev.formats.count {
+                        let fmt = dev.formats[cand.index]
+                        if dev.activeFormat != fmt { dev.activeFormat = fmt }
+                        let targetCS: AVCaptureColorSpace = fmt.supportedColorSpaces.contains(.P3_D65) ? .P3_D65 : .sRGB
+                        if dev.activeFormat.supportedColorSpaces.contains(targetCS), dev.activeColorSpace != targetCS {
+                            dev.activeColorSpace = targetCS
+                        }
+                        let bayerOK = (tag == .front) || supportsNonProRAWBayer()
+                        let proRAWOK = (tag == .front) || !requireProRAW || photoOutput.isAppleProRAWSupported
+                        if bayerOK && proRAWOK {
+                            chosenFmt = fmt
+                            chosenCS = targetCS
+                            verifiedBayer = true
+                            selection = PreviewFormatSelection(
+                                tier: 2,
+                                selectedCandidateIndex: cand.index,
+                                colorSpaceName: targetCS == .P3_D65 ? "P3_D65" : "sRGB",
+                                enableVideoHDR: false,
+                                enableGlobalToneMapping: false,
+                                reason: "prewarm_tier2_4x3_8bit(\(cand.videoWidth)x\(cand.videoHeight),binned=\(cand.isVideoBinned ? 1 : 0),maxFPS=\(Int(cand.maxStandardFPS.rounded())))"
+                            )
+                            break
+                        }
+                    }
+                }
+
+                if selection.tier == 2 && dev.activeFormat.isVideoHDRSupported {
+                    if dev.automaticallyAdjustsVideoHDREnabled { dev.automaticallyAdjustsVideoHDREnabled = false }
+                    if dev.isVideoHDREnabled { dev.isVideoHDREnabled = false }
+                }
+                Self.applyLockedPreviewFrameDurationAndExposureCap(on: dev)
+                if dev.activeFormat.isGlobalToneMappingSupported && dev.isGlobalToneMappingEnabled {
+                    dev.isGlobalToneMappingEnabled = false
+                }
+                if dev.isGeometricDistortionCorrectionSupported && dev.isGeometricDistortionCorrectionEnabled != enableGDC {
+                    dev.isGeometricDistortionCorrectionEnabled = enableGDC
+                }
+                if dev.isSmoothAutoFocusSupported {
+                    let wantSmooth = (dev.deviceType == .builtInTelephotoCamera)
+                    if dev.isSmoothAutoFocusEnabled != wantSmooth {
+                        dev.isSmoothAutoFocusEnabled = wantSmooth
+                    }
+                }
+                dev.unlockForConfiguration()
+            }
+
+            if isRear { rearVerifiedTiers.append(selection.tier) }
+            let dims12 = chosenFmt.flatMap { Self.best12MPPhotoDims(for: $0) }
+                ?? Self.best12MPPhotoDims(for: dev.activeFormat)
+
+            if verifiedBayer {
+                let cacheKey = Self.formatCacheKey(deviceID: dev.uniqueID, preferHLG: preferHighLatitudeHLG, requireProRAW: requireProRAW)
+                lock.withLock {
+                    cachedPreviewFormats[cacheKey] = CachedPreviewFormat(
+                        format: chosenFmt,
+                        colorSpace: chosenCS,
+                        enableGDC: enableGDC,
+                        dims12: dims12,
+                        selection: selection
+                    )
+                }
+            }
+            Self.log.notice("SystemA prewarm[\(tag.rawValue, privacy: .public)]: \(selection.reason, privacy: .public) bayerOK=\(verifiedBayer) GDC=\(enableGDC) dims12=\(dims12.map { "\($0.width)x\($0.height)" } ?? "nil", privacy: .public)")
+        }
+
+        let allRearTier1 = !rearVerifiedTiers.isEmpty && rearVerifiedTiers.allSatisfy { $0 == 1 }
+        let unifiedRearPixFmt: OSType = allRearTier1
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+
+        lock.withLock {
+            unifiedRearVideoPixelFormat = unifiedRearPixFmt
+            activePreviewTier = allRearTier1 ? 1 : 2
+        }
+        return unifiedRearPixFmt
+    }
+
+    /// Invalidates a cached preview format entry (safety belt if a cached format ever fails Bayer verification).
+    func invalidateCachedPreviewFormat(deviceID: String, preferHighLatitudeHLG: Bool = true, requireProRAW: Bool = false) {
+        let cacheKey = Self.formatCacheKey(deviceID: deviceID, preferHLG: preferHighLatitudeHLG, requireProRAW: requireProRAW)
+        lock.withLock {
+            _ = cachedPreviewFormats.removeValue(forKey: cacheKey)
+        }
+    }
+
+    /// Applies the unified pixel format to `videoOutput.videoSettings` ONCE (equality-guarded, validated against
+    /// `availableVideoPixelFormatTypes`). Never mutates `videoSettings` across rear UW/Main/Tele switches!
+    func applyUnifiedVideoSettingsIfNeeded(
+        to videoOutput: AVCaptureVideoDataOutput,
+        isRear: Bool,
+        tier: Int,
+        device: AVCaptureDevice
+    ) {
+        let available = videoOutput.availableVideoPixelFormatTypes
+        guard !available.isEmpty else { return }
+        let preferred: [OSType]
+        if isRear, let unified = lock.withLock({ unifiedRearVideoPixelFormat }) {
+            if unified == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange {
+                preferred = [
+                    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                    kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                ]
+            } else {
+                preferred = [
+                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                    kCVPixelFormatType_32BGRA,
+                ]
+            }
+        } else if tier == 1 {
+            let nativeSub = CMFormatDescriptionGetMediaSubType(device.activeFormat.formatDescription)
+            preferred = [
+                nativeSub,
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+            ]
+        } else {
+            preferred = [
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelFormatType_32BGRA,
+            ]
+        }
+        let chosen = preferred.first(where: { available.contains($0) }) ?? available[0]
+        let currentPixFmt = (videoOutput.videoSettings?[kCVPixelBufferPixelFormatTypeKey as String] as? NSNumber)?.uint32Value
+        if currentPixFmt != chosen {
+            videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: chosen]
+        }
+    }
+
+    /// Bare-metal `<200ms` lens-switch fast path: applies the pre-cached format/colorSpace/frameDuration/GDC
+    /// with ZERO `device.formats` scan, ZERO `photoOutput` queries, and ZERO `videoOutput.videoSettings` mutation!
+    func applyPreCachedFormatIfNeeded(
+        input: AVCaptureDeviceInput,
+        preferHighLatitudeHLG: Bool = true,
+        requireProRAW: Bool = false,
+        additionalLockedConfiguration: ((AVCaptureDevice) -> Void)? = nil
+    ) -> (selection: PreviewFormatSelection, dims12: CMVideoDimensions?)? {
+        let device = input.device
+        let cacheKey = Self.formatCacheKey(deviceID: device.uniqueID, preferHLG: preferHighLatitudeHLG, requireProRAW: requireProRAW)
+        guard let cached = lock.withLock({ cachedPreviewFormats[cacheKey] }) else {
+            return nil
+        }
+        if !input.unifiedAutoExposureDefaultsEnabled {
+            input.unifiedAutoExposureDefaultsEnabled = true
+        }
+        if (try? device.lockForConfiguration()) != nil {
+            if let fmt = cached.format, device.activeFormat != fmt {
+                device.activeFormat = fmt
+            }
+            if device.activeFormat.supportedColorSpaces.contains(cached.colorSpace),
+               device.activeColorSpace != cached.colorSpace {
+                device.activeColorSpace = cached.colorSpace
+            }
+            if cached.selection.tier == 2 && device.activeFormat.isVideoHDRSupported {
+                if device.automaticallyAdjustsVideoHDREnabled { device.automaticallyAdjustsVideoHDREnabled = false }
+                if device.isVideoHDREnabled { device.isVideoHDREnabled = false }
+            }
+            Self.applyLockedPreviewFrameDurationAndExposureCap(on: device)
+            if device.activeFormat.isGlobalToneMappingSupported && device.isGlobalToneMappingEnabled {
+                device.isGlobalToneMappingEnabled = false
+            }
+            if device.isGeometricDistortionCorrectionSupported
+                && device.isGeometricDistortionCorrectionEnabled != cached.enableGDC {
+                device.isGeometricDistortionCorrectionEnabled = cached.enableGDC
+            }
+            additionalLockedConfiguration?(device)
+            device.unlockForConfiguration()
+        }
+        lock.withLock { activePreviewTier = cached.selection.tier }
+        return (cached.selection, cached.dims12)
+    }
+
+    /// Configures device color space, GDC (Main/Tele OFF, UW ON), preview format tier, `1/60s..1/15s`
+    /// frame duration & `1/15s` exposure floor, and optional caller device settings inside a SINGLE atomic
+    /// `device.lockForConfiguration()` (caching the chosen `AVCaptureDevice.Format` per `device.uniqueID`).
     /// MUST be called inside `session.beginConfiguration() ... commitConfiguration()`.
     func configureSessionPreviewAndGDC(
         session: AVCaptureSession,
         input: AVCaptureDeviceInput,
         photoOutput: AVCapturePhotoOutput,
         videoOutput: AVCaptureVideoDataOutput,
-        preferHighLatitudeHLG: Bool = true
+        preferHighLatitudeHLG: Bool = true,
+        requireProRAW: Bool = false,
+        mutateVideoSettings: Bool = true,
+        additionalLockedConfiguration: ((AVCaptureDevice) -> Void)? = nil
     ) -> PreviewFormatSelection {
         let device = input.device
         let tag = Self.constituentTag(for: device)
+        let isRear = (device.position == .back)
+        let cacheKey = Self.formatCacheKey(deviceID: device.uniqueID, preferHLG: preferHighLatitudeHLG, requireProRAW: requireProRAW)
 
-        // Probe candidate 4:3 10-bit HLG formats only if requested; verify BOTH non-ProRAW Bayer RAW
-        // (for rear physical sensors) AND slow OIS exposure support (<= 30fps, never 120/240fps!) stay intact.
-        var selection = PreviewFormatSelection(
+        let tier2Default = PreviewFormatSelection(
             tier: 2, selectedCandidateIndex: nil, colorSpaceName: "P3_D65",
             enableVideoHDR: false, enableGlobalToneMapping: false,
             reason: "tier2_photo_preset_8bit_420f_p3_deterministic"
@@ -2013,160 +2477,278 @@ public extension DefinitiveCaptureEngine {
 
         let supportsNonProRAWBayer: () -> Bool = {
             photoOutput.availableRawPhotoPixelFormatTypes.contains {
-                !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
+                !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) && AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
             }
         }
 
-        if preferHighLatitudeHLG {
-            let candidates: [PreviewFormatCandidate] = device.formats.enumerated().compactMap { idx, fmt in
-                let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
-                let aspect = Double(dims.width) / Double(max(1, dims.height))
-                guard abs(aspect - 4.0 / 3.0) < 0.03 else { return nil }
-                let fourCC = CMFormatDescriptionGetMediaSubType(fmt.formatDescription)
-                guard fourCC == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                   || fourCC == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange else { return nil }
-                guard fmt.supportedColorSpaces.contains(.HLG_BT2020) else { return nil }
-                let maxP = fmt.supportedMaxPhotoDimensions.max { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
-                guard let maxP, maxP.width >= 4000, maxP.height >= 3000 else { return nil }
-
-                // Reject 120/240fps high-speed formats that clamp activeMaxExposureDuration!
-                let ranges = fmt.videoSupportedFrameRateRanges
-                let hasStandardFPS = ranges.contains { $0.minFrameRate <= 30.0 && $0.maxFrameRate <= 60.0 }
-                guard hasStandardFPS else { return nil }
-                let maxExpSec = fmt.maxExposureDuration.seconds
-                if maxExpSec.isFinite && maxExpSec > 0 && maxExpSec < 0.08 {
-                    return nil
+        let applyCommonLockedProperties: (AVCaptureDevice, Int) -> Void = { dev, tier in
+            if tier == 2 {
+                if dev.activeFormat.supportedColorSpaces.contains(.P3_D65), dev.activeColorSpace != .P3_D65 {
+                    dev.activeColorSpace = .P3_D65
                 }
-
-                return PreviewFormatCandidate(
-                    index: idx,
-                    videoWidth: Int(dims.width), videoHeight: Int(dims.height),
-                    mediaSubType: fourCC,
-                    supportsHLGBT2020: true,
-                    supportsP3D65: fmt.supportedColorSpaces.contains(.P3_D65),
-                    supportsAppleLog: fmt.supportedColorSpaces.contains(.appleLog),
-                    maxPhotoWidth: Int(maxP.width), maxPhotoHeight: Int(maxP.height),
-                    isVideoHDRSupported: fmt.isVideoHDRSupported,
-                    proRAWConfirmedInSession: true
-                )
-            }
-
-            // Prefer formats that allow minFrameRate <= 15 fps & maxExposureDuration >= 0.10 s for OIS slow shutters
-            let oisReadyCandidates = candidates.filter { cand in
-                let fmt = device.formats[cand.index]
-                let minFPS = fmt.videoSupportedFrameRateRanges.map(\.minFrameRate).min() ?? 30.0
-                let maxExp = fmt.maxExposureDuration.seconds
-                return minFPS <= 15.0 && (!maxExp.isFinite || maxExp >= 0.10)
-            }
-            let rankedCandidates = oisReadyCandidates.isEmpty ? candidates : oisReadyCandidates
-
-            let trial = PreviewFormatProbe.selectBestFormat(candidates: rankedCandidates, preferHighLatitudeHLG: true)
-            if trial.tier == 1, let idx = trial.selectedCandidateIndex, idx < device.formats.count {
-                if (try? device.lockForConfiguration()) != nil {
-                    device.activeFormat = device.formats[idx]
-                    device.activeColorSpace = .HLG_BT2020
-                    device.unlockForConfiguration()
-                }
-                let bayerOK = (tag == .front) || supportsNonProRAWBayer()
-                let proRAWOK = (tag == .front) || photoOutput.isAppleProRAWSupported
-                if bayerOK && proRAWOK {
-                    selection = trial
-                    videoOutput.videoSettings = [
-                        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                    ]
-                } else {
-                    // Revert cleanly to guaranteed Tier 2 (.photo preset) if Bayer RAW or ProRAW disappeared
-                    if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
+                if dev.activeFormat.isVideoHDRSupported {
+                    if dev.automaticallyAdjustsVideoHDREnabled {
+                        dev.automaticallyAdjustsVideoHDREnabled = false
+                    }
+                    if dev.isVideoHDREnabled {
+                        dev.isVideoHDREnabled = false
+                    }
                 }
             }
-        }
-
-        if selection.tier == 2 {
-            if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
-            let pixFmt = videoOutput.availableVideoPixelFormatTypes.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-                ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                : kCVPixelFormatType_32BGRA
-            videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixFmt]
+            Self.applyLockedPreviewFrameDurationAndExposureCap(on: dev)
+            if dev.activeFormat.isGlobalToneMappingSupported && dev.isGlobalToneMappingEnabled {
+                dev.isGlobalToneMappingEnabled = false
+            }
+            if dev.isGeometricDistortionCorrectionSupported {
+                let enableGDC = (dev.deviceType == .builtInUltraWideCamera) || NativeZoomMapper.shouldEnableGDC(for: tag)
+                if dev.isGeometricDistortionCorrectionEnabled != enableGDC {
+                    dev.isGeometricDistortionCorrectionEnabled = enableGDC
+                }
+            }
+            additionalLockedConfiguration?(dev)
         }
 
         // Uniform AE defaults across sessionPreset vs activeFormat (AVCaptureDevice.h:1457)
-        input.unifiedAutoExposureDefaultsEnabled = true
-
-        if (try? device.lockForConfiguration()) != nil {
-            if selection.tier == 2 {
-                if device.activeFormat.supportedColorSpaces.contains(.P3_D65) {
-                    device.activeColorSpace = .P3_D65
-                }
-                if device.activeFormat.isVideoHDRSupported {
-                    device.automaticallyAdjustsVideoHDREnabled = false
-                    device.isVideoHDREnabled = false
-                }
-            }
-
-            // Allow slow OIS exposure durations (1/15 s - 1/10 s) by never locking high preview FPS
-            // and permitting activeVideoMaxFrameDuration down to 1/10 s (or format's longest supported frame duration).
-            let ranges = device.activeFormat.videoSupportedFrameRateRanges
-            if selection.tier == 2 {
-                device.activeVideoMinFrameDuration = .invalid
-                device.activeVideoMaxFrameDuration = .invalid
-            } else if let slowestRange = ranges.min(by: { $0.minFrameRate < $1.minFrameRate }) {
-                let targetMax = CMTime(value: 1, timescale: 10) // 1/10 s headroom for 1/12 s UW & 1/15 s Main
-                let chosenMax: CMTime
-                if CMTimeCompare(targetMax, slowestRange.minFrameDuration) >= 0
-                    && CMTimeCompare(targetMax, slowestRange.maxFrameDuration) <= 0 {
-                    chosenMax = targetMax
-                } else {
-                    chosenMax = slowestRange.maxFrameDuration
-                }
-                let targetMin = CMTime(value: 1, timescale: 60) // Smooth up to 60 fps preview when format supports it
-                let clampedMin: CMTime
-                if CMTimeCompare(targetMin, slowestRange.minFrameDuration) >= 0
-                    && CMTimeCompare(targetMin, chosenMax) <= 0 {
-                    clampedMin = targetMin
-                } else {
-                    clampedMin = slowestRange.minFrameDuration
-                }
-                device.activeVideoMinFrameDuration = clampedMin
-                device.activeVideoMaxFrameDuration = chosenMax
-            } else {
-                device.activeVideoMinFrameDuration = .invalid
-                device.activeVideoMaxFrameDuration = .invalid
-            }
-
-            // NEVER enable globalToneMappingEnabled in RAW/ProRAW mode (disables still fidelity!)
-            if device.activeFormat.isGlobalToneMappingSupported && device.isGlobalToneMappingEnabled {
-                device.isGlobalToneMappingEnabled = false
-            }
-            // Disable GDC on Main/Tele for 1:1 preview-to-RAW FOV & exact secondaryNativeResolutionZoomFactors;
-            // explicitly enable GDC on Ultra-Wide (.uw / .builtInUltraWideCamera) after setting activeFormat
-            // so the live 16mm rectilinear preview has straight verticals and zero fisheye bend.
-            if device.isGeometricDistortionCorrectionSupported {
-                let enableGDC = (device.deviceType == .builtInUltraWideCamera) || NativeZoomMapper.shouldEnableGDC(for: tag)
-                device.isGeometricDistortionCorrectionEnabled = enableGDC
-            }
-            device.unlockForConfiguration()
+        if !input.unifiedAutoExposureDefaultsEnabled {
+            input.unifiedAutoExposureDefaultsEnabled = true
         }
 
-        lock.withLock { activePreviewTier = selection.tier }
+        // Fast path: cached format per device.uniqueID -> zero device.formats scan, zero sessionPreset ping-pong,
+        // single atomic lockForConfiguration() with equality-guarded writes (plus Bayer RAW safety belt!).
+        if let cached = lock.withLock({ cachedPreviewFormats[cacheKey] }) {
+            if cached.selection.tier == 2, cached.format == nil,
+               session.sessionPreset != .photo, session.canSetSessionPreset(.photo) {
+                session.sessionPreset = .photo
+            }
+            if (try? device.lockForConfiguration()) != nil {
+                if let fmt = cached.format, device.activeFormat != fmt {
+                    device.activeFormat = fmt
+                }
+                if device.activeFormat.supportedColorSpaces.contains(cached.colorSpace),
+                   device.activeColorSpace != cached.colorSpace {
+                    device.activeColorSpace = cached.colorSpace
+                }
+                applyCommonLockedProperties(device, cached.selection.tier)
+                device.unlockForConfiguration()
+            }
+            let bayerVerified = (tag == .front) || supportsNonProRAWBayer()
+            let proRAWVerified = (tag == .front) || !requireProRAW || photoOutput.isAppleProRAWSupported
+            if bayerVerified && proRAWVerified {
+                if mutateVideoSettings {
+                    applyUnifiedVideoSettingsIfNeeded(
+                        to: videoOutput,
+                        isRear: isRear,
+                        tier: cached.selection.tier,
+                        device: device
+                    )
+                }
+                lock.withLock { activePreviewTier = cached.selection.tier }
+                return cached.selection
+            } else {
+                Self.log.error("Cached format for \(tag.rawValue, privacy: .public) failed Bayer/ProRAW verification; re-probing")
+                lock.withLock { _ = cachedPreviewFormats.removeValue(forKey: cacheKey) }
+            }
+        }
+
+        // First-visit discovery path: scan device.formats once and cache result for all subsequent switches.
+        let rankedTier1: [PreviewFormatCandidate] = preferHighLatitudeHLG ? Self.rankTier1Formats(for: device) : []
+
+        var selection = tier2Default
+        var cachedFormat: AVCaptureDevice.Format? = nil
+        var cachedColorSpace: AVCaptureColorSpace = .P3_D65
+        var needsTier2Apply = true
+
+        if !rankedTier1.isEmpty {
+            if (try? device.lockForConfiguration()) != nil {
+                // Try best unbinned high-res 4:3 HLG format first; fall down ranked list if a candidate lacks Bayer RAW
+                for cand in rankedTier1 where cand.index < device.formats.count {
+                    let fmt = device.formats[cand.index]
+                    if device.activeFormat != fmt {
+                        device.activeFormat = fmt
+                    }
+                    if device.activeFormat.supportedColorSpaces.contains(.HLG_BT2020),
+                       device.activeColorSpace != .HLG_BT2020 {
+                        device.activeColorSpace = .HLG_BT2020
+                    }
+                    let bayerOK = (tag == .front) || supportsNonProRAWBayer()
+                    // Do NOT require photoOutput.isAppleProRAWSupported in System A .pureRAW Bayer mode!
+                    let proRAWOK = (tag == .front) || !requireProRAW || photoOutput.isAppleProRAWSupported
+                    if bayerOK && proRAWOK {
+                        selection = PreviewFormatSelection(
+                            tier: 1,
+                            selectedCandidateIndex: cand.index,
+                            colorSpaceName: "HLG_BT2020",
+                            enableVideoHDR: false,
+                            enableGlobalToneMapping: false,
+                            reason: "tier1_4x3_10bit_hlg(\(cand.videoWidth)x\(cand.videoHeight),binned=\(cand.isVideoBinned ? 1 : 0),maxFPS=\(Int(cand.maxStandardFPS.rounded())))"
+                        )
+                        cachedFormat = fmt
+                        cachedColorSpace = .HLG_BT2020
+                        needsTier2Apply = false
+                        applyCommonLockedProperties(device, 1)
+                        break
+                    }
+                }
+                device.unlockForConfiguration()
+            }
+            if !needsTier2Apply && mutateVideoSettings {
+                applyUnifiedVideoSettingsIfNeeded(to: videoOutput, isRear: isRear, tier: 1, device: device)
+            }
+        }
+
+        if needsTier2Apply {
+            let tier2Candidates = Self.rankTier2Formats(for: device)
+
+            // CRITICAL AVFoundation ordering: ALWAYS switch device.activeFormat (or sessionPreset = .photo)
+            // back to an 8-bit format FIRST before configuring videoOutput.videoSettings!
+            var matchedTier2 = false
+            if !tier2Candidates.isEmpty, (try? device.lockForConfiguration()) != nil {
+                for cand in tier2Candidates where cand.index < device.formats.count {
+                    let fmt = device.formats[cand.index]
+                    if device.activeFormat != fmt { device.activeFormat = fmt }
+                    let bayerOK = (tag == .front) || supportsNonProRAWBayer()
+                    if bayerOK {
+                        applyCommonLockedProperties(device, 2)
+                        cachedFormat = fmt
+                        cachedColorSpace = .P3_D65
+                        selection = PreviewFormatSelection(
+                            tier: 2, selectedCandidateIndex: cand.index, colorSpaceName: "P3_D65",
+                            enableVideoHDR: false, enableGlobalToneMapping: false,
+                            reason: "tier2_4x3_8bit_inputPriority(\(cand.videoWidth)x\(cand.videoHeight),binned=\(cand.isVideoBinned ? 1 : 0),maxFPS=\(Int(cand.maxStandardFPS.rounded())))"
+                        )
+                        matchedTier2 = true
+                        break
+                    }
+                }
+                device.unlockForConfiguration()
+            }
+            if !matchedTier2 {
+                if session.sessionPreset != .photo, session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
+                if (try? device.lockForConfiguration()) != nil {
+                    applyCommonLockedProperties(device, 2)
+                    device.unlockForConfiguration()
+                }
+            }
+            if mutateVideoSettings {
+                applyUnifiedVideoSettingsIfNeeded(to: videoOutput, isRear: isRear, tier: 2, device: device)
+            }
+        }
+
+        let enableGDC = (device.deviceType == .builtInUltraWideCamera) || NativeZoomMapper.shouldEnableGDC(for: tag)
+        let dims12 = cachedFormat.flatMap { Self.best12MPPhotoDims(for: $0) }
+            ?? Self.best12MPPhotoDims(for: device.activeFormat)
+        lock.withLock {
+            activePreviewTier = selection.tier
+            cachedPreviewFormats[cacheKey] = CachedPreviewFormat(
+                format: cachedFormat,
+                colorSpace: cachedColorSpace,
+                enableGDC: enableGDC,
+                dims12: dims12,
+                selection: selection
+            )
+        }
+        let activeFmt = device.activeFormat
+        let activeDims = CMVideoFormatDescriptionGetDimensions(activeFmt.formatDescription)
+        let activeMaxP = activeFmt.supportedMaxPhotoDimensions.max { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
+        let activeStdMaxFPS = activeFmt.videoSupportedFrameRateRanges
+            .filter { $0.minFrameRate <= 30.0 && $0.maxFrameRate <= 60.5 }
+            .map(\.maxFrameRate).max() ?? (activeFmt.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0.0)
+        let minDurSec = device.activeVideoMinFrameDuration.isNumeric ? device.activeVideoMinFrameDuration.seconds : 0.0
+        let maxDurSec = device.activeVideoMaxFrameDuration.isNumeric ? device.activeVideoMaxFrameDuration.seconds : 0.0
+        let minDurLabel = minDurSec > 0 ? String(format: "%.4fs(%.1ffps)", minDurSec, 1.0 / minDurSec) : "default"
+        let maxDurLabel = maxDurSec > 0 ? String(format: "%.4fs(%.1ffps)", maxDurSec, 1.0 / maxDurSec) : "default"
+        let photoDimsLabel = activeMaxP.map { "\($0.width)x\($0.height)" } ?? "unknown"
         let gdcActive = (device.deviceType == .builtInUltraWideCamera) || NativeZoomMapper.shouldEnableGDC(for: tag)
-        Self.log.notice("SystemA preview configured: \(selection.reason, privacy: .public) GDC=\(gdcActive) bayerRAW=\(supportsNonProRAWBayer())")
+        Self.log.notice("SystemA preview configured: \(selection.reason, privacy: .public) video=\(activeDims.width)x\(activeDims.height) binned=\(activeFmt.isVideoBinned) maxFPS=\(String(format: "%.1f", activeStdMaxFPS), privacy: .public) activeVideoMinFrameDuration=\(minDurLabel, privacy: .public) activeVideoMaxFrameDuration=\(maxDurLabel, privacy: .public) maxPhotoDims=\(photoDimsLabel, privacy: .public) GDC=\(gdcActive) bayerRAW=\(supportsNonProRAWBayer())")
         return selection
+    }
+
+    /// Maps an `AVCaptureDevice` cleanly to `LensRole` (`ConstituentTag`: `.uw`, `.main`, `.tele`, `.front`).
+    static func lensRole(for device: AVCaptureDevice) -> LensRole {
+        constituentTag(for: device)
+    }
+
+    /// Locks live preview frame duration to `1/60s` min (or `1/30s` if 60fps unsupported) and `1/15s` max
+    /// (clamped to supported range), and caps `activeMaxExposureDuration` at `1/15s` (clamped to format range)
+    /// across Ultra-Wide, Main, Telephoto, and Front while `device` is already locked for configuration.
+    static func applyLockedPreviewFrameDurationAndExposureCap(on device: AVCaptureDevice) {
+        // AVFoundation throws NSInvalidArgumentException if activeVideoMin/MaxFrameDuration is set while
+        // isAutoVideoFrameRateEnabled is true (AVCaptureDevice.h:346, 371) or outside Center Stage / Portrait Effect bounds.
+        if #available(iOS 18.0, *), device.isAutoVideoFrameRateEnabled {
+            device.isAutoVideoFrameRateEnabled = false
+        }
+        let canSetFrameDuration: Bool
+        if #available(iOS 26.0, *) {
+            canSetFrameDuration = !device.isVideoFrameDurationLocked && !device.isFollowingExternalSyncDevice
+        } else {
+            canSetFrameDuration = true
+        }
+        if canSetFrameDuration {
+            var effectiveRanges = device.activeFormat.videoSupportedFrameRateRanges
+            if device.isCenterStageActive, let csRange = device.activeFormat.videoFrameRateRangeForCenterStage {
+                effectiveRanges = [csRange]
+            } else if device.isPortraitEffectActive, let peRange = device.activeFormat.videoFrameRateRangeForPortraitEffect {
+                effectiveRanges = [peRange]
+            }
+            let targetMax = CMTime(value: 1, timescale: 15)
+            let targetMin = CMTime(value: 1, timescale: 60)
+            let containing15 = effectiveRanges.filter {
+                CMTimeCompare($0.minFrameDuration, targetMax) <= 0 && CMTimeCompare($0.maxFrameDuration, targetMax) >= 0
+            }
+            let containing15At60 = containing15.filter { $0.maxFrameRate >= 59.5 }
+            let standard60 = effectiveRanges.filter { $0.minFrameRate <= 30.0 && $0.maxFrameRate >= 59.5 }
+            if let bestRange = containing15At60.max(by: { $0.maxFrameRate < $1.maxFrameRate })
+                ?? standard60.max(by: { $0.maxFrameRate < $1.maxFrameRate })
+                ?? containing15.max(by: { $0.maxFrameRate < $1.maxFrameRate })
+                ?? effectiveRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
+                let chosenMax = CMTimeMinimum(CMTimeMaximum(targetMax, bestRange.minFrameDuration), bestRange.maxFrameDuration)
+                let chosenMin = CMTimeMinimum(CMTimeMaximum(targetMin, bestRange.minFrameDuration), chosenMax)
+                let curMin = device.activeVideoMinFrameDuration
+                let curMax = device.activeVideoMaxFrameDuration
+                if curMin.isNumeric && CMTimeCompare(curMin, chosenMax) > 0 {
+                    if CMTimeCompare(curMin, chosenMin) != 0 { device.activeVideoMinFrameDuration = chosenMin }
+                    if CMTimeCompare(curMax, chosenMax) != 0 { device.activeVideoMaxFrameDuration = chosenMax }
+                } else {
+                    if CMTimeCompare(curMax, chosenMax) != 0 { device.activeVideoMaxFrameDuration = chosenMax }
+                    if CMTimeCompare(curMin, chosenMin) != 0 { device.activeVideoMinFrameDuration = chosenMin }
+                }
+            }
+        }
+
+        let role = lensRole(for: device)
+        let previewCapSec = SystemAMeteringEngine.livePreviewMaxExposureSec(for: role)
+        let desiredCap = abs(previewCapSec - (1.0 / 15.0)) < 1e-6
+            ? CMTime(value: 1, timescale: 15)
+            : CMTimeMakeWithSeconds(previewCapSec, preferredTimescale: 1_000_000_000)
+        let fmtMinExp = device.activeFormat.minExposureDuration
+        let fmtMaxExp = device.activeFormat.maxExposureDuration
+        if fmtMinExp.isNumeric && fmtMaxExp.isNumeric && CMTimeCompare(fmtMinExp, fmtMaxExp) <= 0 {
+            let targetCap = CMTimeMinimum(CMTimeMaximum(desiredCap, fmtMinExp), fmtMaxExp)
+            if CMTimeCompare(device.activeMaxExposureDuration, targetCap) != 0 {
+                device.activeMaxExposureDuration = targetCap
+            }
+        }
     }
 
     /// Applies the blur-limiting shutter ceiling onto `device.activeMaxExposureDuration`.
     func applyShutterCeiling(on device: AVCaptureDevice, ceilingSeconds: Double, force: Bool = false) {
-        let minD = device.activeFormat.minExposureDuration.seconds
-        let maxD = device.activeFormat.maxExposureDuration.seconds
+        let fmtMin = device.activeFormat.minExposureDuration
+        let fmtMax = device.activeFormat.maxExposureDuration
+        guard fmtMin.isNumeric, fmtMax.isNumeric, CMTimeCompare(fmtMin, fmtMax) <= 0 else { return }
+        let minD = fmtMin.seconds
+        let maxD = fmtMax.seconds
         let clamped = max(
             (minD.isFinite && minD > 0) ? minD : 1.0 / 10000.0,
             min((maxD.isFinite && maxD > 0) ? maxD : 1.0, ceilingSeconds)
         )
         let prev = lock.withLock { lastAppliedShutterCap }
         guard force || prev <= 0 || abs(clamped - prev) / max(prev, 1e-4) > 0.08 else { return }
+        let rawCM = CMTime(seconds: clamped, preferredTimescale: 1_000_000)
+        let safeCM = CMTimeMinimum(CMTimeMaximum(rawCM, fmtMin), fmtMax)
         if (try? device.lockForConfiguration()) != nil {
-            device.activeMaxExposureDuration = CMTime(seconds: clamped, preferredTimescale: 1_000_000)
+            device.activeMaxExposureDuration = safeCM
             device.unlockForConfiguration()
-            lock.withLock { lastAppliedShutterCap = clamped }
+            lock.withLock { lastAppliedShutterCap = safeCM.seconds }
         }
     }
 
@@ -2203,11 +2785,17 @@ public extension DefinitiveCaptureEngine {
             return
         }
 
-        let minD = device.activeFormat.minExposureDuration.seconds
-        let maxD = device.activeFormat.maxExposureDuration.seconds
-        let clampedDur = max(minD, min(maxD, dur))
+        let fmtMin = device.activeFormat.minExposureDuration
+        let fmtMax = device.activeFormat.maxExposureDuration
+        guard fmtMin.isNumeric, fmtMax.isNumeric, CMTimeCompare(fmtMin, fmtMax) <= 0,
+              device.activeFormat.minISO <= device.activeFormat.maxISO else {
+            applyShutterCeiling(on: device, ceilingSeconds: plan.targetShutterCeilingSec, force: true)
+            fireCapture()
+            return
+        }
+        let rawCM = CMTime(seconds: max(1e-5, dur), preferredTimescale: 1_000_000)
+        let cmDur = CMTimeMinimum(CMTimeMaximum(rawCM, fmtMin), fmtMax)
         let clampedISO = max(device.activeFormat.minISO, min(device.activeFormat.maxISO, iso))
-        let cmDur = CMTime(seconds: clampedDur, preferredTimescale: 1_000_000)
 
         guard (try? device.lockForConfiguration()) != nil else {
             fireCapture()

@@ -6,15 +6,121 @@ import os
 import QuartzCore
 import SwiftUI
 
+// MARK: - Canonical Physical Lens & Single-Source-of-Truth Focal Buckets
+
+enum PhysicalLens: Int, Equatable, Sendable {
+    case uw = 0   // [16.0, 24.0)    -> ultraWideDevice, baseMM = 16.0, baseCrop = 1.20 (1.20x..1.799x)
+    case main = 1 // [24.0, teleMM)  -> wideDevice,      baseMM = 24.0, baseCrop = 1.00 (1.00x..4.16x)
+    case tele = 2 // [teleMM, 200.0] -> teleDevice,      baseMM = teleMM (100), baseCrop = 1.00 (1.00x..2.00x)
+
+    var baseCrop: Double {
+        switch self {
+        case .uw:   return NativeZoomMapper.ultraWideBaseCrop // 1.20
+        case .main: return 1.0
+        case .tele: return 1.0
+        }
+    }
+
+    var tag: String {
+        switch self {
+        case .uw:   return "UW"
+        case .main: return "MAIN"
+        case .tele: return "TELE"
+        }
+    }
+}
+
+enum FocalBuckets {
+    static func lens(
+        for focalMM: Double,
+        teleMM: Double = 100.0,
+        hasUW: Bool = true,
+        hasTele: Bool = true,
+        currentLens: PhysicalLens? = nil,
+        useHysteresis: Bool = false
+    ) -> PhysicalLens {
+        let safeTele = max(teleMM, 50.0)
+        if useHysteresis, let cur = currentLens {
+            switch cur {
+            case .uw:
+                if focalMM >= Camera.wideNativeFocalMM {
+                    return (hasTele && focalMM >= safeTele) ? .tele : .main
+                }
+                return hasUW ? .uw : .main
+            case .main:
+                if hasUW && focalMM < (Camera.wideNativeFocalMM - 0.2) { return .uw }
+                if hasTele && focalMM >= safeTele { return .tele }
+                return .main
+            case .tele:
+                if focalMM < (safeTele - 2.0) {
+                    return (hasUW && focalMM < (Camera.wideNativeFocalMM - 0.2)) ? .uw : .main
+                }
+                return hasTele ? .tele : .main
+            }
+        }
+        if hasUW && focalMM < Camera.wideNativeFocalMM { return .uw }
+        if hasTele && focalMM >= safeTele { return .tele }
+        return .main
+    }
+
+    static func intraLensCrop(
+        for focalMM: Double,
+        on lens: PhysicalLens,
+        teleMM: Double = 100.0
+    ) -> Double {
+        switch lens {
+        case .uw:
+            return NativeZoomMapper.ultraWideCrop(forFocalMM: focalMM) // 16mm=1.20x, 19mm=1.425x, 23.9mm=1.7925x
+        case .main:
+            return max(1.0, focalMM / Camera.wideNativeFocalMM)        // 24mm=1.00x, 28mm=1.167x, 35mm=1.458x, 99.9mm=4.16x
+        case .tele:
+            return max(1.0, focalMM / max(teleMM, 1.0))                // 100mm=1.00x .. 200mm=2.00x
+        }
+    }
+
+    /// Deterministic pill highlight bucket derived solely from `focalMM`:
+    /// `< 21.0 -> 16`, `< 26.0 -> 24`, `< 31.5 -> 28`, `< 65.0 -> 35` (or `48` if exposed in stops & `>= 41.5`), `>= 65.0 -> 100`.
+    static func pillIndex(for focalMM: Double, stops: [Double]) -> Int {
+        guard !stops.isEmpty else { return 0 }
+        let target: Double
+        if focalMM < 21.0 {
+            target = 16.0
+        } else if focalMM < 26.0 {
+            target = 24.0
+        } else if focalMM < 31.5 {
+            target = 28.0
+        } else if focalMM < 65.0 {
+            if stops.contains(where: { abs($0 - 48.0) < 1.0 }) && focalMM >= 41.5 {
+                target = 48.0
+            } else {
+                target = 35.0
+            }
+        } else {
+            target = stops.last ?? 100.0
+        }
+        return stops.indices.min(by: { abs(stops[$0] - target) < abs(stops[$1] - target) }) ?? 0
+    }
+}
+
 // MARK: - Isolated Leaf Viewfinder Stores (Zero Root CameraView.body Invalidation)
 
 @MainActor
 final class ViewfinderZoomUIStore: ObservableObject {
+    /// Single canonical UI source of truth for focal length across pill bar, barrel ruler, top spec badge, and telemetry pill.
+    /// Updated synchronously from user gestures/presets and NEVER overwritten by async `captureOutput` or `use()` completion.
     @Published var focalMM: Double = 24.0
-    @Published var activeLensTag: String = "MAIN 24MM"
-    @Published var isDigitalCropZone: Bool = false
-    @Published var isTransitioningLens: Bool = false
-    @Published var activeLandmarkMM: Double = 24.0
+    @Published var isFrontActive: Bool = false
+    @Published var teleMM: Double = 100.0
+
+    var activeLensTag: String {
+        if isFrontActive { return "FRONT" }
+        return FocalBuckets.lens(for: focalMM, teleMM: teleMM).tag
+    }
+
+    var isDigitalCropZone: Bool {
+        guard !isFrontActive else { return false }
+        return (focalMM > 35.5 && focalMM < teleMM - 0.5) || focalMM > teleMM + 1.0
+    }
 
     nonisolated init() {}
 }
@@ -22,133 +128,97 @@ final class ViewfinderZoomUIStore: ObservableObject {
 @MainActor
 final class ViewfinderHUDStore: ObservableObject {
     @Published var formatLabel: String = ""
-    @Published var activeLensTag: String = "MAIN 24MM"
-    @Published var isDigitalCropZone: Bool = false
-    @Published var peakFrameTimeMs: Double = 0.0
+    var peakFrameTimeMs: Double = 0.0
 
     nonisolated init() {}
 }
 
-/// Lock-protected (`os_unfair_lock`) real-time state shared between gestures/camera threads
-/// and the dedicated 120Hz `CADisplayLink` Metal viewfinder render loop.
-struct ViewfinderZoomBridgeState {
-    // Critically damped spring for intra-lens crop factor (omega = 28 rad/s, zero overshoot, ~140ms settle)
-    var currentCrop: Double = 1.0
-    var targetCrop: Double = 1.0
-    var cropVelocity: Double = 0.0
-    var initializedCrop: Bool = false
+/// Lock-protected (`os_unfair_lock`, strictly leaf-level) 120Hz zero-blackout zoom & physical-switch bridge state
+/// shared between MainActor gestures, `sessionQueue` lens switches, and `CADisplayLink` Metal rendering.
+/// Invariants: `displayAlpha` is ALWAYS `1.0`, `crop` is ALWAYS `>= 1.0`, zero darkening/blackout ever.
+struct ZoomRenderState {
+    var targetFocalMM: Double = 24.0
+    var renderedFocalMM: Double = 24.0
+    var focalLogVelocity: Double = 0.0
+    var isDragging: Bool = false
+    var initialized: Bool = false
+    var isFrontActive: Bool = false
+    var usesVirtualRear: Bool = false
+    var teleMM: Double = 100.0
 
-    // GPU lens-switch zoom-bridge (runs at 120fps on outgoing graded texture during physical AVCaptureSession swap)
-    var isLensBridging: Bool = false
-    var bridgeStartScale: Double = 1.0
-    var bridgeCurrentScale: Double = 1.0
-    var bridgeTargetScale: Double = 1.0
-    var bridgeStartTime: Double = 0.0
-    var bridgeDuration: Double = 0.160
-    var bridgeOutgoingMM: Double = 24.0
-    var bridgeTargetMM: Double = 24.0
+    // Physical hardware ownership
+    var desiredLens: PhysicalLens = .main
+    var activeHardwareLens: PhysicalLens = .main
+    var activeGeneration: Int = 0
+    var isSwitchInFlight: Bool = false
 
-    // 100ms GPU shader crossfade once first converged incoming sensor frame arrives
-    var isCrossfading: Bool = false
-    var crossfadeStartTime: Double = 0.0
-    var crossfadeDuration: Double = 0.100
+    // Last rendered crop factor (always >= 1.0)
+    var lastRenderedCrop: Double = 1.0
 
-    static let springOmega: Double = 28.0
-    static let springStiffness: Double = springOmega * springOmega // 784.0
-    static let springDamping: Double = 2.0 * springOmega           // 56.0
-    static let settleEpsilon: Double = 0.0005
-    static let bridgeSafetyTimeout: Double = 0.600
+    static let tapSpringOmega: Double = 32.0
+    static let settleEpsilonLog: Double = 0.0005
 
     struct StepResult {
         let crop: Double
-        let bridgeScale: Float
-        let crossfadeAlpha: Float
+        let renderedFocalMM: Double
         let isAnimating: Bool
-        let isBridgeOnly: Bool
-        let transitionJustFinished: Bool
-        let bridgeDisplayMM: Double?
     }
 
-    /// Exact analytical critically damped spring + smooth GPU zoom-bridge / crossfade step for display-link `dt`.
-    mutating func step(dt rawDt: Double, now: Double) -> StepResult {
+    /// Integrates `renderedFocalMM` toward `targetFocalMM` in log2 focal space (0ms direct tracking during active drag;
+    /// smooth critically damped `omega = 32 rad/s` spring on discrete taps).
+    private mutating func integrateRenderedFocal(dt: Double) -> Bool {
+        let safeTarget = max(12.0, targetFocalMM)
+        if !initialized || isDragging {
+            renderedFocalMM = safeTarget
+            focalLogVelocity = 0.0
+            initialized = true
+            return false
+        }
+        let curLog = log2(max(12.0, renderedFocalMM))
+        let tgtLog = log2(safeTarget)
+        let disp = curLog - tgtLog
+        if abs(disp) > Self.settleEpsilonLog || abs(focalLogVelocity) > Self.settleEpsilonLog {
+            let omega = Self.tapSpringOmega
+            let expTerm = exp(-omega * dt)
+            let c2 = focalLogVelocity + omega * disp
+            let newDisp = (disp + c2 * dt) * expTerm
+            let newVel = (focalLogVelocity - omega * c2 * dt) * expTerm
+            renderedFocalMM = max(12.0, exp2(tgtLog + newDisp))
+            focalLogVelocity = newVel
+            if abs(newDisp) <= Self.settleEpsilonLog && abs(newVel) <= Self.settleEpsilonLog {
+                renderedFocalMM = safeTarget
+                focalLogVelocity = 0.0
+                return false
+            }
+            return true
+        }
+        renderedFocalMM = safeTarget
+        focalLogVelocity = 0.0
+        return false
+    }
+
+    mutating func step(dt rawDt: Double, now: Double, sampleLens: PhysicalLens) -> StepResult {
+        _ = now
+        if isFrontActive || usesVirtualRear {
+            lastRenderedCrop = 1.0
+            return StepResult(
+                crop: 1.0,
+                renderedFocalMM: renderedFocalMM,
+                isAnimating: false
+            )
+        }
+
         let dt = min(1.0 / 30.0, max(1.0 / 240.0, rawDt))
-        var animating = false
-        var transitionJustFinished = false
-        var displayMM: Double? = nil
-
-        // 1. Critically damped spring integration for intra-lens crop factor
-        if !initializedCrop {
-            currentCrop = max(1.0, targetCrop)
-            cropVelocity = 0.0
-            initializedCrop = true
-        } else {
-            let disp = currentCrop - targetCrop
-            if abs(disp) > Self.settleEpsilon || abs(cropVelocity) > Self.settleEpsilon {
-                let expTerm = exp(-Self.springOmega * dt)
-                let c2 = cropVelocity + Self.springOmega * disp
-                let newDisp = (disp + c2 * dt) * expTerm
-                let newVel = (cropVelocity - Self.springOmega * c2 * dt) * expTerm
-                currentCrop = max(1.0, targetCrop + newDisp)
-                cropVelocity = newVel
-                if abs(currentCrop - targetCrop) <= Self.settleEpsilon && abs(cropVelocity) <= Self.settleEpsilon {
-                    currentCrop = max(1.0, targetCrop)
-                    cropVelocity = 0.0
-                } else {
-                    animating = true
-                }
-            } else {
-                currentCrop = max(1.0, targetCrop)
-                cropVelocity = 0.0
-            }
-        }
-
-        // 2. Safety timeout so a stalled session switch can never hold the bridge indefinitely
-        if isLensBridging && !isCrossfading && (now - bridgeStartTime) >= Self.bridgeSafetyTimeout {
-            isLensBridging = false
-            bridgeCurrentScale = 1.0
-            transitionJustFinished = true
-        }
-
-        // 3. GPU zoom-bridge ease-out glide toward target FOV ratio
-        if isLensBridging {
-            let tRaw = (now - bridgeStartTime) / max(bridgeDuration, 0.04)
-            let t = min(1.0, max(0.0, tRaw))
-            let eased = 1.0 - pow(1.0 - t, 3.0)
-            bridgeCurrentScale = bridgeStartScale + (bridgeTargetScale - bridgeStartScale) * eased
-            if bridgeOutgoingMM > 0 && bridgeTargetMM > 0 {
-                displayMM = exp(log(bridgeOutgoingMM) + (log(bridgeTargetMM) - log(bridgeOutgoingMM)) * eased)
-            }
-            if t < 1.0 || !isCrossfading {
-                animating = true
-            }
-        }
-
-        // 4. 100ms GPU shader crossfade progression once incoming sensor frame arrives
-        var alpha: Float = 1.0
-        if isCrossfading {
-            let tRaw = (now - crossfadeStartTime) / max(crossfadeDuration, 0.02)
-            if tRaw >= 1.0 {
-                alpha = 1.0
-                isCrossfading = false
-                isLensBridging = false
-                bridgeCurrentScale = 1.0
-                transitionJustFinished = true
-            } else {
-                alpha = Float(max(0.0, tRaw))
-                animating = true
-            }
-        } else if isLensBridging {
-            alpha = 0.0
-        }
-
+        let prevCrop = lastRenderedCrop
+        let springMoving = integrateRenderedFocal(dt: dt)
+        let crop = max(1.0, FocalBuckets.intraLensCrop(for: renderedFocalMM, on: sampleLens, teleMM: teleMM))
+        lastRenderedCrop = crop
+        let cropChanged = abs(crop - prevCrop) > 0.0002
+        let focalPending = abs(renderedFocalMM - targetFocalMM) > 0.01
         return StepResult(
-            crop: max(1.0, currentCrop),
-            bridgeScale: Float(max(0.35, bridgeCurrentScale)),
-            crossfadeAlpha: alpha,
-            isAnimating: animating,
-            isBridgeOnly: isLensBridging && !isCrossfading,
-            transitionJustFinished: transitionJustFinished,
-            bridgeDisplayMM: displayMM
+            crop: crop,
+            renderedFocalMM: renderedFocalMM,
+            isAnimating: springMoving || cropChanged || focalPending
         )
     }
 }
@@ -281,7 +351,7 @@ final class CaptureLatencyTelemetry: @unchecked Sendable {
 /// ProRAW by default, with Bayer and HEIC paths according to device capability.
 /// The live viewfinder renders zero-copy on Metal (`MTKView`) directly from the V2 Look engine,
 /// eliminating GPU-to-CPU readback so live preview stays 60fps and rapid multi-shot bursts stay lag-free.
-final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCapturePhotoOutputReadinessCoordinatorDelegate {
+final class Camera: NSObject, ObservableObject, @unchecked Sendable, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCapturePhotoOutputReadinessCoordinatorDelegate {
     /// A 35mm-equivalent photographic focal-length stop (e.g. 28mm, 35mm, 50mm, 100mm).
     struct Stop: Identifiable, Equatable {
         let id: String
@@ -331,11 +401,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let v9CaptureBiasEV: Double
         let padTone: Float
         let padColor: Float
+        let lens: PhysicalLens
         let generation: Int
-        let crossfade: Bool
         let enqueuedUptime: TimeInterval
 
-        init(image: CIImage, generation: Int, crossfade: Bool = false, enqueuedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        init(image: CIImage, lens: PhysicalLens = .main, generation: Int, enqueuedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
             self.image = image
             self.pixelBuffer = nil
             self.v9Look = nil
@@ -346,12 +416,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.v9CaptureBiasEV = 0.0
             self.padTone = 0.0
             self.padColor = 0.0
+            self.lens = lens
             self.generation = generation
-            self.crossfade = crossfade
             self.enqueuedUptime = enqueuedUptime
         }
 
-        init(v9PixelBuffer: CVPixelBuffer, pts: Double, look: DefinitiveLookID, crop: Double, exposureEV: Double, captureBiasEV: Double = 0.0, physicalEV100: Float, padTone: Float = 0.0, padColor: Float = 0.0, generation: Int, crossfade: Bool = false, enqueuedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        init(v9PixelBuffer: CVPixelBuffer, pts: Double, look: DefinitiveLookID, crop: Double, exposureEV: Double, captureBiasEV: Double = 0.0, physicalEV100: Float, padTone: Float = 0.0, padColor: Float = 0.0, lens: PhysicalLens = .main, generation: Int, enqueuedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
             self.image = nil
             self.pixelBuffer = v9PixelBuffer
             self.v9Look = look
@@ -362,8 +432,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.v9CaptureBiasEV = captureBiasEV
             self.padTone = padTone
             self.padColor = padColor
+            self.lens = lens
             self.generation = generation
-            self.crossfade = crossfade
             self.enqueuedUptime = enqueuedUptime
         }
     }
@@ -409,7 +479,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private(set) var activeLensTag: String = "MAIN"
     private(set) var isDigitalCropZone: Bool = false
     @Published private(set) var minFocalMM: Double = DefinitiveEngine.isActive ? 16.0 : 14.0
-    @Published private(set) var maxFocalMM: Double = DefinitiveEngine.isActive ? 100.0 : 200.0
+    @Published private(set) var maxFocalMM: Double = 200.0
     @Published private(set) var teleFocalMM: Double = 100.0
     /// Isolated leaf observable stores so 60-120Hz zoom gestures, lens-switch bridges, and HUD/metering
     /// updates never force SwiftUI to re-evaluate the root `CameraView.body`.
@@ -437,9 +507,6 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private struct HUDThrottleState {
         var lastPublishTime: TimeInterval = 0
         var pendingFormatLabel: String = ""
-        var pendingLensTag: String = "MAIN"
-        var pendingIsDigitalCropZone: Bool = false
-        var pendingPeakFrameTimeMs: Double = 0.0
     }
     private struct PeakFrameTimeWindow {
         var samples: [(uptime: TimeInterval, ms: Double)] = []
@@ -450,17 +517,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     var lastPeakViewfinderFrameMs: Double {
         peakFrameTimeLock.withLock { $0.rollingPeakMs }
     }
-    /// Lock-free (`os_unfair_lock`) spring zoom + GPU lens-switch bridge state read at 120Hz by `CADisplayLink`.
-    private let zoomBridgeLock = OSAllocatedUnfairLock(initialState: ViewfinderZoomBridgeState())
-
-    private func nearestDiscreteLandmarkMM(for mm: Double) -> Double {
-        let marks = availableDiscreteFocalLandmarks
-        guard !marks.isEmpty else {
-            let fallback: [Double] = [16, 24, 28, 35, 100]
-            return fallback.min { abs($0 - mm) < abs($1 - mm) } ?? 24.0
-        }
-        return marks.map(Double.init).min { abs($0 - mm) < abs($1 - mm) } ?? 24.0
-    }
+    /// Lock-free (`os_unfair_lock`, strictly leaf-level) 120Hz zero-blackout zoom & physical-switch bridge state.
+    private let zoomBridgeLock = OSAllocatedUnfairLock(initialState: ZoomRenderState())
+    /// Main-actor 45ms settle debounce timer used ONLY during active continuous scrubbing across physical boundaries.
+    private var boundaryDebounceWorkItem: DispatchWorkItem?
+    private var pendingDebounceTargetLens: PhysicalLens?
 
     private func runOnMainActor(_ work: @escaping @MainActor () -> Void) {
         if Thread.isMainThread {
@@ -474,64 +535,40 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
     private func syncZoomUIStore(
         focalMM: Double? = nil,
-        lensTag: String? = nil,
-        isDigitalCropZone: Bool? = nil,
-        isTransitioningLens: Bool? = nil,
-        activeLandmarkMM: Double? = nil
+        isFrontActive: Bool? = nil,
+        teleMM: Double? = nil
     ) {
         runOnMainActor {
-            if let f = focalMM, abs(self.zoomUIStore.focalMM - f) > 0.01 {
+            if let f = focalMM, abs(self.zoomUIStore.focalMM - f) > 0.005 {
                 self.zoomUIStore.focalMM = f
             }
-            if let tag = lensTag, self.zoomUIStore.activeLensTag != tag {
-                self.zoomUIStore.activeLensTag = tag
+            if let front = isFrontActive, self.zoomUIStore.isFrontActive != front {
+                self.zoomUIStore.isFrontActive = front
             }
-            if let cropFlag = isDigitalCropZone, self.zoomUIStore.isDigitalCropZone != cropFlag {
-                self.zoomUIStore.isDigitalCropZone = cropFlag
-            }
-            if let trans = isTransitioningLens, self.zoomUIStore.isTransitioningLens != trans {
-                self.zoomUIStore.isTransitioningLens = trans
-            }
-            if let mark = activeLandmarkMM, abs(self.zoomUIStore.activeLandmarkMM - mark) > 0.01 {
-                self.zoomUIStore.activeLandmarkMM = mark
+            if let t = teleMM, abs(self.zoomUIStore.teleMM - t) > 0.01 {
+                self.zoomUIStore.teleMM = t
             }
         }
     }
 
-    /// Throttles `hudStore` updates to <= 8 Hz (>= 0.125s interval), with immediate flush when `force == true`
-    /// (discrete lens/format transition completion).
+    /// Throttles `hudStore.formatLabel` updates to <= 8 Hz (>= 0.125s interval), with immediate flush when `force == true`.
     private func syncHUDStore(
         formatLabel: String? = nil,
-        lensTag: String? = nil,
-        isDigitalCropZone: Bool? = nil,
-        peakFrameTimeMs: Double? = nil,
         force: Bool = false
     ) {
         let now = ProcessInfo.processInfo.systemUptime
-        let snapshot: (format: String, tag: String, crop: Bool, peakMs: Double)? = hudThrottleLock.withLock { st in
+        let snapshot: String? = hudThrottleLock.withLock { st in
             if let formatLabel { st.pendingFormatLabel = formatLabel }
-            if let lensTag { st.pendingLensTag = lensTag }
-            if let isDigitalCropZone { st.pendingIsDigitalCropZone = isDigitalCropZone }
-            if let peakFrameTimeMs { st.pendingPeakFrameTimeMs = peakFrameTimeMs }
             if !force && (now - st.lastPublishTime) < 0.125 {
                 return nil
             }
             st.lastPublishTime = now
-            return (st.pendingFormatLabel, st.pendingLensTag, st.pendingIsDigitalCropZone, st.pendingPeakFrameTimeMs)
+            return st.pendingFormatLabel
         }
         guard let snap = snapshot else { return }
         runOnMainActor {
-            if self.hudStore.formatLabel != snap.format {
-                self.hudStore.formatLabel = snap.format
-            }
-            if self.hudStore.activeLensTag != snap.tag {
-                self.hudStore.activeLensTag = snap.tag
-            }
-            if self.hudStore.isDigitalCropZone != snap.crop {
-                self.hudStore.isDigitalCropZone = snap.crop
-            }
-            if abs(self.hudStore.peakFrameTimeMs - snap.peakMs) >= 0.1 {
-                self.hudStore.peakFrameTimeMs = snap.peakMs
+            if self.hudStore.formatLabel != snap {
+                self.hudStore.formatLabel = snap
             }
         }
     }
@@ -539,7 +576,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func recordViewfinderFrameTime(_ ms: Double) {
         guard ms.isFinite && ms >= 0 else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        let peakMs: Double = peakFrameTimeLock.withLock { win in
+        peakFrameTimeLock.withLock { win in
             win.samples.append((uptime: now, ms: ms))
             let cutoff = now - 2.0
             if let firstValid = win.samples.firstIndex(where: { $0.uptime >= cutoff }) {
@@ -555,119 +592,33 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             var mx = 0.0
             for s in win.samples where s.ms > mx { mx = s.ms }
             win.rollingPeakMs = mx
-            return mx
         }
-        syncHUDStore(peakFrameTimeMs: peakMs, force: false)
     }
 
-    private func setSpringTargetCrop(_ crop: Double, snap: Bool = false) {
-        let clamped = max(1.0, crop)
+    func stepZoomBridge(dt: Double, now: TimeInterval, sampleLens: PhysicalLens) -> ZoomRenderState.StepResult {
         zoomBridgeLock.withLock { st in
-            st.targetCrop = clamped
-            if snap || !st.initializedCrop {
-                st.currentCrop = clamped
-                st.cropVelocity = 0.0
-                st.initializedCrop = true
-            }
+            st.step(dt: dt, now: now, sampleLens: sampleLens)
         }
     }
 
-    private func beginPhysicalLensSwitchBridge(fromMM: Double, toMM: Double, targetCrop: Double) {
-        let now = ProcessInfo.processInfo.systemUptime
-        let captured = DefinitiveGradingEngine.captureOutgoingViewfinderBridgeFrame()
-        let safeFrom = max(1.0, fromMM)
-        let safeTo = max(1.0, toMM)
-        let targetScale = min(1.85, max(0.55, safeTo / safeFrom))
+    private func resetZoomTransitionPhase() {
         zoomBridgeLock.withLock { st in
-            let safeCrop = max(1.0, targetCrop)
-            st.targetCrop = safeCrop
-            st.currentCrop = safeCrop
-            st.cropVelocity = 0.0
-            st.initializedCrop = true
-            guard captured else { return }
-            if st.isLensBridging && !st.isCrossfading {
-                // Already bridging (e.g. rapid consecutive lens taps): glide smoothly from current scale.
-                st.bridgeStartScale = st.bridgeCurrentScale
-                st.bridgeOutgoingMM = safeFrom
-            } else {
-                st.bridgeStartScale = 1.0
-                st.bridgeCurrentScale = 1.0
-                st.bridgeOutgoingMM = safeFrom
-            }
-            st.isLensBridging = true
-            st.isCrossfading = false
-            st.bridgeTargetScale = targetScale
-            st.bridgeStartTime = now
-            st.bridgeDuration = 0.160
-            st.bridgeTargetMM = safeTo
-        }
-        if captured {
-            let targetLandmark = nearestDiscreteLandmarkMM(for: safeTo)
-            syncZoomUIStore(
-                isTransitioningLens: true,
-                activeLandmarkMM: targetLandmark
-            )
-        }
-    }
-
-    func beginIncomingLensCrossfade(at now: TimeInterval, targetCrop: Double) {
-        zoomBridgeLock.withLock { st in
-            let safeCrop = max(1.0, targetCrop)
-            st.targetCrop = safeCrop
-            st.currentCrop = safeCrop
-            st.cropVelocity = 0.0
-            st.initializedCrop = true
-            guard st.isLensBridging else { return }
-            st.isCrossfading = true
-            st.crossfadeStartTime = now
-            st.crossfadeDuration = 0.100
-        }
-    }
-
-    func stepZoomBridge(dt: Double, now: TimeInterval) -> ViewfinderZoomBridgeState.StepResult {
-        zoomBridgeLock.withLock { st in
-            st.step(dt: dt, now: now)
-        }
-    }
-
-    func updateLensBridgeHUDFocalMM(_ displayMM: Double) {
-        guard displayMM.isFinite, displayMM > 0 else { return }
-        syncZoomUIStore(focalMM: displayMM)
-    }
-
-    func finishLensSwitchTransitionUI() {
-        DefinitiveGradingEngine.clearOutgoingViewfinderBridgeFrame()
-        let (finalMM, isFront) = lock.withLock { (lockedFocalMM, lockedFrontActive) }
-        let tag = isFront ? "FRONT" : Self.lensTag(forFocalMM: finalMM, teleMM: teleFocalMM)
-        let landmark = isFront ? 24.0 : nearestDiscreteLandmarkMM(for: finalMM)
-        syncZoomUIStore(
-            focalMM: isFront ? 24.0 : finalMM,
-            lensTag: tag,
-            isTransitioningLens: false,
-            activeLandmarkMM: landmark
-        )
-        syncHUDStore(lensTag: tag, force: true)
-    }
-
-    private func clearLensSwitchBridge() {
-        let wasActive: Bool = zoomBridgeLock.withLock { st in
-            let active = st.isLensBridging || st.isCrossfading
-            st.isLensBridging = false
-            st.isCrossfading = false
-            st.bridgeCurrentScale = 1.0
-            return active
-        }
-        DefinitiveGradingEngine.clearOutgoingViewfinderBridgeFrame()
-        if wasActive {
-            syncZoomUIStore(isTransitioningLens: false)
+            st.isSwitchInFlight = false
         }
     }
 
     private func publishSystemATelemetry(_ telemetry: SystemAHUDTelemetry, force: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         DispatchQueue.main.async {
+            if telemetry.bv.isFinite {
+                if !self.telemetryStore.isLowLight && telemetry.bv < -1.0 {
+                    self.telemetryStore.isLowLight = true
+                } else if self.telemetryStore.isLowLight && telemetry.bv > -0.4 {
+                    self.telemetryStore.isLowLight = false
+                }
+            }
             let current = self.telemetryStore.telemetry
-            let visuallyChanged = telemetry.formattedPill != current.formattedPill
+            let visuallyChanged = telemetry.formattedMeteringPill != current.formattedMeteringPill
                 || telemetry.isProRAWFallback != current.isProRAWFallback
                 || (telemetry.highlightBiasEV <= -0.1) != (current.highlightBiasEV <= -0.1)
             guard visuallyChanged else { return }
@@ -683,7 +634,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var flashAvailable = false
     private(set) var format = ""
     @Published private(set) var shutterCount = 0
-    @Published private(set) var burstCaptureProgress: Double? = nil
+    @Published private(set) var burstCaptureProgress: Double = 0.0
+    @Published private(set) var isNightStackEnabled: Bool = false
+    @Published private(set) var isNightStackBurstActive: Bool = false
     @Published private(set) var isRecording = false
     @Published private(set) var recordingDuration: TimeInterval = 0
     @Published private(set) var sportMode = false
@@ -703,6 +656,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     var onVideoCapture: ((VideoRecorder.Result, String) async -> Void)?
     /// Lazy filtered CIImage frames delivered straight to the zero-copy Metal viewfinder.
     var onFrame: ((PreviewSample) -> Void)?
+    /// Notifies `PreviewView.LayerView` on MainActor to pause/resume its `CADisplayLink` immediately when Gallery opens/closes.
+    var onPauseChanged: (@MainActor (Bool) -> Void)?
+    /// Notifies the Hasselblad barrel ruler at 120Hz on MainActor with the exact `renderedFocalMM` drawn by Metal.
+    var onRenderedFocalTick: (@MainActor (Double) -> Void)?
+    /// Synchronously cancels active barrel-ruler momentum/drag on discrete preset taps or external focal jumps.
+    var onCancelUserScroll: (@MainActor () -> Void)?
 
     var filter: String {
         get { lock.withLock { _filter } }
@@ -723,7 +682,27 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     var exposure: Double {
         get { lock.withLock { _exposure } }
-        set { lock.withLock { _exposure = newValue } }
+        set {
+            let clamped = newValue.isFinite ? newValue : 0.0
+            let shouldDispatch: Bool = lock.withLock {
+                let changed = abs(_exposure - clamped) > 1e-4
+                _exposure = clamped
+                guard changed, !exposureBiasSyncScheduled else { return false }
+                exposureBiasSyncScheduled = true
+                return true
+            }
+            meteringEngine.setUserManualEVBias(Float(clamped))
+            guard shouldDispatch else { return }
+            queue.async { [weak self] in
+                guard let self else { return }
+                let (evToApply, isBursting): (Float, Bool) = self.lock.withLock {
+                    self.exposureBiasSyncScheduled = false
+                    return (Float(self._exposure), self.isCapturingMultiBatchBurst)
+                }
+                guard !isBursting, let device = self.input?.device else { return }
+                self.meteringEngine.applyUserExposureBias(evToApply, on: device)
+            }
+        }
     }
     var padTone: Float {
         get { lock.withLock { _padTone } }
@@ -742,21 +721,19 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     var paused: Bool {
         get { lock.withLock { _paused } }
         set {
-            let shouldUnfreeze: Bool = lock.withLock {
+            let changed: Bool = lock.withLock {
+                let diff = (_paused != newValue)
                 _paused = newValue
-                if newValue && lensSwitchGate.isActive {
-                    lensSwitchGate.reset()
-                    needsLensSwitchCrossfade = false
-                    return true
-                }
-                return false
-            }
-            if shouldUnfreeze {
-                DefinitiveGradingEngine.setLensSwitchFrozen(false)
+                return diff
             }
             if newValue {
                 latestPreviewLock.withLock { $0 = nil }
-                clearLensSwitchBridge()
+                resetZoomTransitionPhase()
+            }
+            if changed {
+                runOnMainActor { [weak self] in
+                    self?.onPauseChanged?(newValue)
+                }
             }
         }
     }
@@ -772,7 +749,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 guard let stop = self.active else { return }
                 let resolved: Stop
                 if !stop.isFront && DefinitiveEngine.isActive && self.wideDevice != nil {
-                    let clampedMM = self.guardrailedFocalMM(stop.focalMM)
+                    let clampedMM = self.clampedFocalMM(stop.focalMM)
                     resolved = self.makePhysicalStop(forFocalMM: clampedMM)
                 } else {
                     resolved = stop
@@ -865,15 +842,6 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         .cacheIntermediates: false,
     ])
 
-    private static func snapshotOrientation(for orientation: OrientationMonitor.DeviceOrientation) -> DefinitiveGradingEngine.SnapshotOrientation {
-        switch orientation {
-        case .portrait:           return .portrait
-        case .landscapeRight:     return .rotate90CW
-        case .portraitUpsideDown: return .rotate180
-        case .landscapeLeft:      return .rotate90CCW
-        }
-    }
-
     private static func orientSnapshotCGImage(_ cg: CGImage, orientation: OrientationMonitor.DeviceOrientation) -> CGImage {
         if orientation == .portrait {
             return cg
@@ -929,13 +897,17 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }()
     private let lock = NSLock()
     // lock-protected
-    private var _filter = Filter.all[0].id
+    private var _filter = DefinitiveLookID.captureDefaultLook.rawValue
     private var _exposure = 0.0
     private var _padTone: Float = 0.0
     private var _padColor: Float = 0.0
     private var _paused = false
     private var _crop = 1.0
     private var _activeLensNativeMM = Camera.wideNativeFocalMM
+    private var lockedHardwareLens: PhysicalLens = .main
+    private var isCommittingSwitch: Bool = false
+    private var commitEndUptime: TimeInterval = 0
+    private var systemAStaticPhotoOutputConfigured: Bool = false
     private var lockedFrontActive = false
     private var lockedActiveDevice: AVCaptureDevice?
     private var _lastZoomActivity: TimeInterval = 0
@@ -956,8 +928,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private let captureEngineV9 = DefinitiveCaptureEngine()
     private let meteringEngine = SystemAMeteringEngine()
     private var v9PreviewTier: Int = 2
+    private var lockedNightStackEnabled: Bool = false
+    private var lockedProRAWActive: Bool = false
+    private var captureReservationActive: Bool = false
+    private var inFlightMergeCount: Int = 0
+    private var abortedMultiBatchIDs: Set<Int64> = []
+    private var lockedCaptureReadiness: AVCapturePhotoOutput.CaptureReadiness = .sessionNotRunning
     private var isCapturingMultiBatchBurst = false
-    private var meteringUpdateInFlight = false
+    private var lastCaptureEndUptime: TimeInterval = -1e9
+    private var exposureBiasSyncScheduled = false
     private var lastSystemABurstFrames: Int = 4
     private var nextMultiBatchBurstID: Int64 = 1_000_000
     private var activeMultiBatchBurst: MultiBatchBayerBurst?
@@ -984,12 +963,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var pendingFocalImmediate = false
     private var focalDrainScheduled = false
     private var generation = 0
-    private var lensSwitchGate = LensSwitchConvergenceGate()
-    private var lastCleanPreviewMedianLuma: Double? = nil
-    private var needsLensSwitchCrossfade: Bool = false
     private var pending: [Int64: Pending] = [:]
     // camera queue
     private var input: AVCaptureDeviceInput?
+    private var cachedInputs: [String: AVCaptureDeviceInput] = [:]
     private var active: Stop?
     private var lensSwitchWorkItem: DispatchWorkItem?
     private var dims12: CMVideoDimensions?
@@ -997,6 +974,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var proRAWActive = false
     // video queue
     private var frameCount = 0
+    private var lastLiveHUDTelemetryTime: TimeInterval = 0
     /// Allow rapid multi-shot bursts (up to 6 overlapping captures in flight without shutter stalls).
     private static let maxInFlight = 6
 
@@ -1029,6 +1007,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let lockedISO: Float
         let decision: SystemAExposureDecision
         let constituent: ConstituentTag
+        let lensRole: LensRole
         let cropFactor: Double
         let focalMM: Double
         let lensTag: String
@@ -1049,6 +1028,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let device: AVCaptureDevice
         let earlySnapID: Int64?
         let telemetry: CaptureLatencyTelemetry
+        let lockFocusOnly: Bool
 
         var activeBatchUniqueIDs: Set<Int64> = []
         var allBatchUniqueIDs: [Int64] = []
@@ -1102,7 +1082,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             device: AVCaptureDevice,
             earlySnapID: Int64? = nil,
             shutterPulsed: Bool = false,
-            telemetry: CaptureLatencyTelemetry
+            telemetry: CaptureLatencyTelemetry,
+            lockFocusOnly: Bool = false
         ) {
             self.burstID = burstID
             self.totalTargetFrames = totalTargetFrames
@@ -1113,6 +1094,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.lockedISO = lockedISO
             self.decision = decision
             self.constituent = constituent
+            self.lensRole = DefinitiveCaptureEngine.lensRole(for: device)
             self.cropFactor = cropFactor
             self.focalMM = focalMM
             self.lensTag = lensTag
@@ -1134,6 +1116,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.earlySnapID = earlySnapID
             self.shutterPulsed = shutterPulsed
             self.telemetry = telemetry
+            self.lockFocusOnly = lockFocusOnly
         }
     }
 
@@ -1213,7 +1196,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     func start(preferred: String, mode: Mode) {
-        lock.withLock { _mode = mode }
+        lock.withLock {
+            _mode = mode
+            lockedCaptureReadiness = readiness.captureReadiness
+        }
         readiness.delegate = self
         DispatchQueue.global(qos: .utility).async { Self.log.notice("\(Look.rendererDescription, privacy: .public)") }
         observeSession()
@@ -1232,75 +1218,136 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
     /// Select one of the discrete Leica focal-length preset stops (or front camera).
     func select(_ stop: Stop) {
+        let now = ProcessInfo.processInfo.systemUptime
+        boundaryDebounceWorkItem?.cancel()
+        boundaryDebounceWorkItem = nil
+        pendingDebounceTargetLens = nil
+        // Immediately kill any active UIScrollView barrel momentum before starting the spring.
+        runOnMainActor { self.onCancelUserScroll?() }
+
         let resolvedStop: Stop
-        if !stop.isFront && DefinitiveEngine.isActive && wideDevice != nil {
-            let clampedMM = guardrailedFocalMM(stop.focalMM)
-            if abs(clampedMM - stop.focalMM) > 0.25 {
-                resolvedStop = makePhysicalStop(forFocalMM: clampedMM)
-            } else {
-                resolvedStop = stop
-            }
+        if !stop.isFront && wideDevice != nil {
+            let clamped = clampedFocalMM(stop.focalMM)
+            let lens = FocalBuckets.lens(
+                for: clamped,
+                teleMM: teleActualFocalMM,
+                hasUW: ultraWideDevice != nil,
+                hasTele: teleDevice != nil
+            )
+            resolvedStop = makePhysicalStop(forLens: lens, focalMM: clamped)
         } else {
             resolvedStop = stop
         }
-        let (prevFocalMM, prevDevice, prevFront) = lock.withLock { (lockedFocalMM, lockedActiveDevice, lockedFrontActive) }
+
+        let prevFront = lock.withLock { lockedFrontActive }
         selected = resolvedStop
-        let nextTag = resolvedStop.isFront ? "FRONT" : Self.lensTag(forFocalMM: resolvedStop.focalMM, teleMM: teleFocalMM)
+        let nextTag = resolvedStop.isFront ? "FRONT" : FocalBuckets.lens(
+            for: resolvedStop.focalMM,
+            teleMM: teleFocalMM,
+            hasUW: ultraWideDevice != nil,
+            hasTele: teleDevice != nil
+        ).tag
         if !resolvedStop.isFront {
             focalMM = resolvedStop.focalMM
         }
         activeLensTag = nextTag
-        let nextLandmark = resolvedStop.isFront ? 24.0 : nearestDiscreteLandmarkMM(for: resolvedStop.focalMM)
 
-        let switchingPhysicalDevice = (prevDevice != nil) && (prevDevice !== resolvedStop.device || prevFront != resolvedStop.isFront)
-        if switchingPhysicalDevice && !resolvedStop.isFront && !prevFront {
-            beginPhysicalLensSwitchBridge(
-                fromMM: prevFocalMM,
-                toMM: resolvedStop.focalMM,
-                targetCrop: resolvedStop.crop
-            )
-            syncZoomUIStore(
-                lensTag: nextTag,
-                isTransitioningLens: true,
-                activeLandmarkMM: nextLandmark
-            )
-        } else {
-            // Same physical lens (e.g. 24 <-> 28 <-> 35): drive critically damped 120Hz spring zoom immediately!
-            if !resolvedStop.isFront {
-                setSpringTargetCrop(resolvedStop.crop, snap: prevFront != resolvedStop.isFront)
+        // Synchronously update single source of truth on MainActor — NEVER overwritten by async use() or captureOutput!
+        syncZoomUIStore(
+            focalMM: resolvedStop.isFront ? nil : resolvedStop.focalMM,
+            isFrontActive: resolvedStop.isFront
+        )
+
+        meteringEngine.setZoomActive(false, now: now)
+        DefinitiveGradingEngine.setZoomActive(false, now: now)
+
+        if resolvedStop.isFront {
+            zoomBridgeLock.withLock { st in
+                st.isDragging = false
+                st.isFrontActive = true
             }
-            syncZoomUIStore(
-                focalMM: resolvedStop.isFront ? 24.0 : resolvedStop.focalMM,
-                lensTag: nextTag,
-                isTransitioningLens: false,
-                activeLandmarkMM: nextLandmark
-            )
+            let request = lock.withLock { () -> Int in
+                selection += 1
+                return selection
+            }
+            queue.async {
+                guard self.lock.withLock({ self.selection == request }) else { return }
+                self.use(resolvedStop, request: request, tap: now)
+            }
+            return
         }
-        syncHUDStore(lensTag: nextTag, force: true)
 
-        let tap = ProcessInfo.processInfo.systemUptime
-        meteringEngine.setZoomActive(false, now: tap)
-        DefinitiveGradingEngine.setZoomActive(false, now: tap)
-        let request = lock.withLock {
+        let targetLens = FocalBuckets.lens(
+            for: resolvedStop.focalMM,
+            teleMM: teleActualFocalMM,
+            hasUW: ultraWideDevice != nil,
+            hasTele: teleDevice != nil
+        )
+        let (needsPhysicalSwitch, usesVirtual): (Bool, Bool) = zoomBridgeLock.withLock { st in
+            st.isDragging = false
+            st.isFrontActive = false
+            st.targetFocalMM = resolvedStop.focalMM
+            st.desiredLens = targetLens
+            if prevFront {
+                st.renderedFocalMM = resolvedStop.focalMM
+                st.focalLogVelocity = 0.0
+                st.initialized = true
+            }
+            return (targetLens != st.activeHardwareLens, st.usesVirtualRear)
+        }
+
+        let request = lock.withLock { () -> Int in
             selection += 1
-            if !resolvedStop.isFront {
-                lockedFocalMM = resolvedStop.focalMM
-                if !switchingPhysicalDevice && !_usesVirtualRear {
-                    _crop = resolvedStop.crop
-                }
+            lockedFocalMM = resolvedStop.focalMM
+            if !needsPhysicalSwitch && !prevFront && !_usesVirtualRear {
+                _crop = resolvedStop.crop
             }
             return selection
         }
-        queue.async {
-            guard self.lock.withLock({ self.selection == request }) else { return }
-            self.use(resolvedStop, request: request, tap: tap)
+
+        if prevFront || usesVirtual {
+            queue.async {
+                guard self.lock.withLock({ self.selection == request }) else { return }
+                self.use(resolvedStop, request: request, tap: now)
+            }
+        } else if needsPhysicalSwitch {
+            // Discrete pill tap across physical lens boundary: immediate 0ms coalesced hardware switch!
+            dispatchCoalescedHardwareSwitch(isDiscreteTap: true)
+        } else {
+            // Same physical lens (e.g. 24 <-> 28 <-> 35): critically damped 120Hz spring in log2 space + zero session teardown!
+            queue.async {
+                guard self.lock.withLock({ self.selection == request }) else { return }
+                self.active = resolvedStop
+                self.lock.withLock { self._crop = resolvedStop.crop }
+                let preset = self.stops.first { abs($0.focalMM - resolvedStop.focalMM) < 0.6 }
+                DispatchQueue.main.async {
+                    if self.current != preset { self.current = preset }
+                }
+            }
         }
     }
 
-    /// Signals the start of an active pinch or barrel-ruler zoom gesture, freezing live AE highlight bias
-    /// and viewfinder grading updates until release + 250 ms cooldown.
+    /// Signals the start of an active pinch or barrel-ruler zoom gesture, enabling direct 0ms-latency GPU zoom
+    /// and freezing live AE highlight bias / grading updates until release + cooldown.
     func beginFocalDrag() {
         let now = ProcessInfo.processInfo.systemUptime
+        boundaryDebounceWorkItem?.cancel()
+        boundaryDebounceWorkItem = nil
+        pendingDebounceTargetLens = nil
+        let hasUW = (ultraWideDevice != nil)
+        let hasTele = (teleDevice != nil)
+        let teleMM = teleActualFocalMM
+        zoomBridgeLock.withLock { st in
+            st.isDragging = true
+            st.targetFocalMM = st.renderedFocalMM
+            st.focalLogVelocity = 0.0
+            st.desiredLens = FocalBuckets.lens(
+                for: st.renderedFocalMM,
+                teleMM: teleMM,
+                hasUW: hasUW,
+                hasTele: hasTele
+            )
+        }
         meteringEngine.setZoomActive(true, now: now)
         DefinitiveGradingEngine.setZoomActive(true, now: now)
     }
@@ -1308,18 +1355,44 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     /// Commits any debounced hardware lens handoff immediately when the user lifts their finger from the ruler or pinch.
     func finishFocalDrag() {
         let now = ProcessInfo.processInfo.systemUptime
+        boundaryDebounceWorkItem?.cancel()
+        boundaryDebounceWorkItem = nil
+        pendingDebounceTargetLens = nil
+
+        let needsSwitch: Bool = zoomBridgeLock.withLock { st in
+            st.isDragging = false
+            return !st.isFrontActive && !st.usesVirtualRear && st.desiredLens != st.activeHardwareLens
+        }
         meteringEngine.setZoomActive(false, now: now)
         DefinitiveGradingEngine.setZoomActive(false, now: now)
-        queue.async {
-            self.commitPendingLensSwitchIfNeeded()
+        if needsSwitch {
+            dispatchCoalescedHardwareSwitch(isDiscreteTap: false)
+        } else {
+            queue.async {
+                self.commitPendingLensSwitchIfNeeded()
+            }
         }
     }
 
     static func lensTag(forFocalMM mm: Double, teleMM: Double) -> String {
-        if mm < wideNativeFocalMM - 0.15 { return "UW" }
-        if mm >= teleMM - 0.5 { return "TELE" }
-        if mm >= wideNativeFocalMM * 1.98 { return "2×" }
+        if mm < wideNativeFocalMM { return "UW" }
+        if mm >= teleMM { return "TELE" }
         return "MAIN"
+    }
+
+    private func physicalLens(for device: AVCaptureDevice?) -> PhysicalLens {
+        guard let device else { return .main }
+        if device == ultraWideDevice || device.deviceType == .builtInUltraWideCamera { return .uw }
+        if device == teleDevice || device.deviceType == .builtInTelephotoCamera { return .tele }
+        return .main
+    }
+
+    private func device(for lens: PhysicalLens) -> AVCaptureDevice? {
+        switch lens {
+        case .uw:   return ultraWideDevice ?? wideDevice
+        case .main: return wideDevice
+        case .tele: return teleDevice ?? wideDevice
+        }
     }
 
     /// Runtime probe for native >=12MP 48mm non-ProRAW Bayer RAW capability on the physical wide sensor.
@@ -1394,13 +1467,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard wideDevice != nil else { return }
         let updatedStops = buildRearStops(for: mode, supportsNativeBayer: supportsNativeBayer)
         let updatedLandmarks = updatedStops.map { Int($0.focalMM.rounded()) }
-        let updatedMaxF: Double
-        if DefinitiveEngine.isActive {
-            let wideMax = mainMaxFocalMM(for: mode, supportsNativeBayer: supportsNativeBayer)
-            updatedMaxF = teleDevice != nil ? teleActualFocalMM : wideMax
-        } else {
-            updatedMaxF = teleDevice != nil ? min(200.0, teleActualFocalMM * 2.0) : 120.0
-        }
+        let updatedMaxF: Double = teleDevice != nil ? max(200.0, teleActualFocalMM * 2.0) : 96.0
         DispatchQueue.main.async {
             self.stops = updatedStops
             self.availableDiscreteFocalLandmarks = updatedLandmarks
@@ -1408,118 +1475,134 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    /// Enforces System A Leica-grade physical focal & crop guardrails:
-    ///   - Rectilinear Ultra-Wide (`16mm..21mm`): `< 21.0mm` routes to `.builtInUltraWideCamera` clamped cleanly
-    ///     to `16.0...21.0mm` (`1.20x...1.575x` clean rectilinear center crop with GDC + DNG WarpRectilinear, physical
-    ///     `videoZoomFactor == 1.0`, yielding crisp `3360x2520 = 8.47 MP` at 16mm with zero fisheye bend!).
-    ///   - `[21.0, 24.0)`: snaps cleanly to `24.0mm` on physical Main (`wideDevice`).
-    ///   - Main (`24–35mm` in 12MP-capped Bayer RAW, or `24–48mm` when native >=12MP 48mm is supported):
-    ///     caps Main software crop strictly at `35mm` (`1.46x` -> crisp `5.7 MP`) in System A Bayer so it NEVER
-    ///     creates a blurry `3.0 MP` (`2.0x`) 48mm crop.
-    ///   - Telephoto (`100mm`): scrubbing past `wideMax` holds cleanly at `wideMax` until the logarithmic midpoint
-    ///     (`~59.2mm` between 35mm and 100mm), then transitions cleanly to native `1.0x` Tele (`teleActualFocalMM`).
-    private func guardrailedFocalMM(_ requestedMM: Double) -> Double {
-        guard DefinitiveEngine.isActive else {
-            return min(max(requestedMM, minFocalMM), maxFocalMM)
-        }
-        let (curMode, supports48) = lock.withLock { (_mode, lockSupports48mmNativeBayer) }
-        return guardrailedFocalMM(requestedMM, mode: curMode, supportsNativeBayer: supports48)
+    /// Clamps requested focal length cleanly into the continuous physical range `[16.0, 200.0]` with ZERO dead zones:
+    ///   - Ultra-Wide: `[16.0, 24.0)` (`1.20x..1.799x`)
+    ///   - Main:       `[24.0, teleMM)` (`1.00x..4.16x`)
+    ///   - Telephoto:  `[teleMM, 200.0]` (`1.00x..2.00x`)
+    private func clampedFocalMM(_ requestedMM: Double) -> Double {
+        let minF = ultraWideDevice != nil ? 16.0 : Self.wideNativeFocalMM
+        let maxF = teleDevice != nil ? max(200.0, teleActualFocalMM * 2.0) : 96.0
+        return min(max(requestedMM, minF), maxF)
     }
 
-    /// Lock-free core guardrail calculation (safe to call with pre-fetched `mode` & `supportsNativeBayer`).
-    private func guardrailedFocalMM(_ requestedMM: Double, mode curMode: Mode, supportsNativeBayer supports48: Bool) -> Double {
-        guard DefinitiveEngine.isActive else {
-            return min(max(requestedMM, minFocalMM), maxFocalMM)
-        }
-        let wideMin = Self.wideNativeFocalMM       // 24.0
-        let wideMax = mainMaxFocalMM(for: curMode, supportsNativeBayer: supports48) // 35.0 in 12MP Bayer, 48.0 if native 12MP
-        let minF = ultraWideDevice != nil ? 16.0 : wideMin
-        let maxF = teleDevice != nil ? teleActualFocalMM : wideMax
-        let mm = min(max(requestedMM, minF), maxF)
-
-        if mm < wideMin {
-            guard ultraWideDevice != nil else { return wideMin }
-            if mm < 21.0 {
-                return min(max(mm, 16.0), 21.0)
-            } else {
-                return wideMin
-            }
-        }
-
-        if mm <= wideMax {
-            return mm
-        }
-
-        if teleDevice != nil {
-            let teleSwitch = teleSwitchThresholdMM(wideMax: wideMax)
-            return (mm < teleSwitch) ? wideMax : teleActualFocalMM
-        }
-        return wideMax
-    }
-
-    /// Continuous smooth radial dial / pinch focal length control.
-    /// In Definitive System A mode, enforces Leica physical focal/crop guardrails and drives the
-    /// lock-free 120Hz critically damped spring zoom in Metal while keeping the physical sensor locked at `videoZoomFactor == 1.0`.
+    /// Continuous 0ms-latency focal control driven at 120Hz by the Hasselblad barrel ruler or pinch gesture.
+    /// Synchronously updates `zoomUIStore.focalMM` (single source of truth) and lock-free `zoomBridgeLock.targetFocalMM`,
+    /// uses 45ms settle debounce ONLY when crossing into a new physical sensor zone during rapid scrubbing
+    /// (skipping intermediate Main teardown on rapid `16 -> 100` sweeps), and runs a single coalesced hardware switch loop.
     func setFocal(_ requestedMM: Double, immediate: Bool = false) {
         guard !isFrontActive else { return }
-        let clamped = DefinitiveEngine.isActive
-            ? guardrailedFocalMM(requestedMM)
-            : min(max(requestedMM, minFocalMM), maxFocalMM)
+        if immediate {
+            runOnMainActor { self.onCancelUserScroll?() }
+        }
+        let clamped = clampedFocalMM(requestedMM)
         if !immediate && abs(focalMM - clamped) < 0.015 { return }
-        let prevMM = focalMM
+
         focalMM = clamped
-        let tag = Self.lensTag(forFocalMM: clamped, teleMM: teleFocalMM)
-        if activeLensTag != tag { activeLensTag = tag }
         let matchedPreset = stops.first { abs($0.focalMM - clamped) < 0.6 }
         if selected != matchedPreset { selected = matchedPreset }
 
-        let landmark = nearestDiscreteLandmarkMM(for: clamped)
-        syncZoomUIStore(
-            focalMM: clamped,
-            lensTag: tag,
-            activeLandmarkMM: landmark
-        )
-        syncHUDStore(lensTag: tag, force: immediate)
-
+        let hasUW = (ultraWideDevice != nil)
+        let hasTele = (teleDevice != nil)
+        let teleMM = teleActualFocalMM
         let now = ProcessInfo.processInfo.systemUptime
+
+        // Update single UI source of truth synchronously on MainActor
+        let tag = FocalBuckets.lens(for: clamped, teleMM: teleMM, hasUW: hasUW, hasTele: hasTele).tag
+        if activeLensTag != tag { activeLensTag = tag }
+        syncZoomUIStore(focalMM: clamped, isFrontActive: false)
+
         if !immediate {
             meteringEngine.noteZoomScrub(now: now)
             DefinitiveGradingEngine.noteZoomScrub(now: now)
         }
-        let (shouldSchedule, springCropToSet): (Bool, Double?) = lock.withLock {
+
+        // Leaf-level lock update (< 1us, never nested with `lock`)
+        let bridgeInfo: (desiredLens: PhysicalLens, activeLens: PhysicalLens, needsSwitch: Bool, switchInFlight: Bool, usesVirtual: Bool) = zoomBridgeLock.withLock { st in
+            let nextDesired = FocalBuckets.lens(
+                for: clamped,
+                teleMM: teleMM,
+                hasUW: hasUW,
+                hasTele: hasTele,
+                currentLens: st.activeHardwareLens,
+                useHysteresis: !immediate && st.isDragging
+            )
+            st.targetFocalMM = clamped
+            if st.isDragging {
+                st.renderedFocalMM = clamped
+                st.focalLogVelocity = 0.0
+            }
+            st.desiredLens = nextDesired
+            let needs = !st.isFrontActive && !st.usesVirtualRear && (nextDesired != st.activeHardwareLens)
+            return (nextDesired, st.activeHardwareLens, needs, st.isSwitchInFlight, st.usesVirtualRear)
+        }
+
+        let liveCrop = bridgeInfo.usesVirtual
+            ? 1.0
+            : FocalBuckets.intraLensCrop(for: clamped, on: bridgeInfo.activeLens, teleMM: teleMM)
+
+        let shouldDrainVirtual: Bool = lock.withLock {
             lockedFocalMM = clamped
+            _lastZoomActivity = now
+            if !_usesVirtualRear {
+                _crop = liveCrop
+            }
+            guard _usesVirtualRear else { return false }
             pendingFocalMM = clamped
             pendingFocalImmediate = immediate
-            _lastZoomActivity = now
-            var updatedCrop: Double? = nil
-            if !_usesVirtualRear {
-                // Instant 0ms GPU spring-zoom target update on the active physical lens — zero stutter while scrubbing!
-                let rawCrop = max(1.0, clamped / max(_activeLensNativeMM, 1.0))
-                let computedCrop: Double
-                if DefinitiveEngine.isActive {
-                    if _activeLensNativeMM < 18.0 {
-                        computedCrop = NativeZoomMapper.ultraWideCrop(forFocalMM: clamped)
-                    } else if _activeLensNativeMM >= 70.0 {
-                        computedCrop = 1.0
-                    } else {
-                        let maxMainCrop = mainMaxCrop(for: _mode, supportsNativeBayer: lockSupports48mmNativeBayer)
-                        computedCrop = min(maxMainCrop, rawCrop)
-                    }
-                } else {
-                    computedCrop = rawCrop
-                }
-                _crop = computedCrop
-                updatedCrop = computedCrop
-            }
-            if focalDrainScheduled { return (false, updatedCrop) }
+            if focalDrainScheduled { return false }
             focalDrainScheduled = true
-            return (true, updatedCrop)
+            return true
         }
-        if let springCropToSet {
-            setSpringTargetCrop(springCropToSet, snap: false)
-        }
-        guard shouldSchedule else { return }
 
+        if bridgeInfo.usesVirtual {
+            if shouldDrainVirtual {
+                drainVirtualZoomLoop()
+            }
+            return
+        }
+
+        if !bridgeInfo.needsSwitch {
+            // Staying on active physical sensor: cancel any pending boundary switch, 0ms GPU zoom!
+            boundaryDebounceWorkItem?.cancel()
+            boundaryDebounceWorkItem = nil
+            pendingDebounceTargetLens = nil
+            return
+        }
+
+        if immediate {
+            boundaryDebounceWorkItem?.cancel()
+            boundaryDebounceWorkItem = nil
+            pendingDebounceTargetLens = nil
+            dispatchCoalescedHardwareSwitch(isDiscreteTap: true)
+            return
+        }
+
+        if bridgeInfo.switchInFlight {
+            // Hardware switch is already in flight on `queue`; `drainHardwareLensSwitchLoop` will pick up `st.desiredLens` automatically.
+            boundaryDebounceWorkItem?.cancel()
+            boundaryDebounceWorkItem = nil
+            pendingDebounceTargetLens = nil
+            return
+        }
+
+        // 45ms settle debounce ONLY when entering a DIFFERENT target physical sensor zone:
+        //   - Rapid `16 -> 100` drag crosses Main -> Tele in <45ms: cancels `.main` timer & switches straight to `.tele`!
+        //   - Slow `24 -> 16 -> 19 -> 23` drag stays in `.uw`: does NOT reset the `.uw` timer, so `.uw` fires cleanly at 45ms!
+        if pendingDebounceTargetLens != bridgeInfo.desiredLens {
+            boundaryDebounceWorkItem?.cancel()
+            pendingDebounceTargetLens = bridgeInfo.desiredLens
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.boundaryDebounceWorkItem = nil
+                self.pendingDebounceTargetLens = nil
+                self.dispatchCoalescedHardwareSwitch(isDiscreteTap: false)
+            }
+            boundaryDebounceWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045, execute: work)
+        }
+    }
+
+    private func drainVirtualZoomLoop() {
         queue.async {
             while true {
                 let next: (mm: Double, immediate: Bool)? = self.lock.withLock {
@@ -1533,64 +1616,74 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     return nil
                 }
                 guard let (mm, isImmediate) = next else { break }
-                guard let active = self.active, !active.isFront else { continue }
-                if self.usesVirtualRear, let device = self.virtualRear {
-                    let physTarget = self.makePhysicalStop(forFocalMM: mm)
-                    if isImmediate && !self.wantsVirtualRear(for: physTarget) {
-                        self.use(physTarget)
-                        continue
-                    }
-                    let targetFactor = self.virtualZoomFactor(forFocalMM: mm)
-                    if (try? device.lockForConfiguration()) != nil {
-                        if isImmediate && abs(device.videoZoomFactor - targetFactor) > 0.02 {
-                            // Smooth cinema glide instead of jarring fast snap
-                            device.ramp(toVideoZoomFactor: targetFactor, withRate: 4.5)
-                        } else {
-                            if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
-                            device.videoZoomFactor = targetFactor
-                        }
-                        device.unlockForConfiguration()
-                    }
-                    let updated = self.makeVirtualStop(focalMM: mm, device: active.device)
-                    self.active = updated
-                    self.lock.withLock { self._crop = 1.0 }
-                    self.setSpringTargetCrop(1.0, snap: true)
-                    let preset = self.stops.first { abs($0.focalMM - mm) < 0.6 }
-                    DispatchQueue.main.async {
-                        if self.current != preset { self.current = preset }
-                    }
-                } else {
-                    let target = self.makePhysicalStop(forFocalMM: mm)
-                    let needsDeviceSwitch = (target.device != active.device) || self.wantsVirtualRear(for: target)
-                    if !needsDeviceSwitch {
-                        // Staying on the same physical camera: cancel any pending switch, zero session teardown!
-                        self.lensSwitchWorkItem?.cancel()
-                        self.lensSwitchWorkItem = nil
-                        self.active = target
-                        self.lock.withLock { self._crop = target.crop }
-                        self.setSpringTargetCrop(target.crop, snap: false)
-                        let preset = self.stops.first { abs($0.focalMM - mm) < 0.6 }
-                        DispatchQueue.main.async {
-                            if self.current != preset { self.current = preset }
-                        }
-                    } else {
-                        // Never tear down AVCaptureSession mid-drag! Defer physical/virtual switch by 65ms
-                        // (or execute immediately on explicit preset tap).
-                        if isImmediate {
-                            self.lensSwitchWorkItem?.cancel()
-                            self.lensSwitchWorkItem = nil
-                            self.beginPhysicalLensSwitchBridge(fromMM: prevMM, toMM: target.focalMM, targetCrop: target.crop)
-                            self.use(target)
-                        } else {
-                            self.lensSwitchWorkItem?.cancel()
-                            let work = DispatchWorkItem { [weak self] in
-                                self?.commitPendingLensSwitchIfNeeded()
-                            }
-                            self.lensSwitchWorkItem = work
-                            self.queue.asyncAfter(deadline: .now() + 0.065, execute: work)
-                        }
-                    }
+                guard let active = self.active, !active.isFront, self.usesVirtualRear, let device = self.virtualRear else { continue }
+                let physTarget = self.makePhysicalStop(forFocalMM: mm)
+                if isImmediate && !self.wantsVirtualRear(for: physTarget) {
+                    self.use(physTarget)
+                    continue
                 }
+                let targetFactor = self.clampedVideoZoomFactor(self.virtualZoomFactor(forFocalMM: mm), for: device)
+                if (try? device.lockForConfiguration()) != nil {
+                    if isImmediate && abs(device.videoZoomFactor - targetFactor) > 0.02 {
+                        device.ramp(toVideoZoomFactor: targetFactor, withRate: 4.5)
+                    } else {
+                        if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+                        device.videoZoomFactor = targetFactor
+                    }
+                    device.unlockForConfiguration()
+                }
+                let updated = self.makeVirtualStop(focalMM: mm, device: active.device)
+                self.active = updated
+                self.lock.withLock { self._crop = 1.0 }
+                let preset = self.stops.first { abs($0.focalMM - mm) < 0.6 }
+                DispatchQueue.main.async {
+                    if self.current != preset { self.current = preset }
+                }
+            }
+        }
+    }
+
+    /// Dispatches AT MOST ONE in-flight coalesced physical lens switch loop onto `queue`.
+    private func dispatchCoalescedHardwareSwitch(isDiscreteTap: Bool) {
+        _ = isDiscreteTap
+        let shouldDispatch: Bool = zoomBridgeLock.withLock { st in
+            guard !st.isFrontActive, !st.usesVirtualRear, st.desiredLens != st.activeHardwareLens else {
+                return false
+            }
+            if st.isSwitchInFlight {
+                return false
+            }
+            st.isSwitchInFlight = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        queue.async { [weak self] in
+            self?.drainHardwareLensSwitchLoop()
+        }
+    }
+
+    /// Runs on serial `queue`: performs physical sensor switch(es), looping immediately if the user
+    /// crossed another physical boundary while `session.commitConfiguration()` was running.
+    private func drainHardwareLensSwitchLoop() {
+        while true {
+            let nextTarget: (lens: PhysicalLens, focalMM: Double)? = zoomBridgeLock.withLock { st in
+                if st.isFrontActive || st.usesVirtualRear || st.desiredLens == st.activeHardwareLens {
+                    st.isSwitchInFlight = false
+                    return nil
+                }
+                return (st.desiredLens, st.targetFocalMM)
+            }
+            guard let (targetLens, targetMM) = nextTarget else { break }
+            let targetStop = makePhysicalStop(forLens: targetLens, focalMM: targetMM)
+            let beforeLens = zoomBridgeLock.withLock { $0.activeHardwareLens }
+            use(targetStop, tap: ProcessInfo.processInfo.systemUptime)
+            let afterLens = zoomBridgeLock.withLock { $0.activeHardwareLens }
+            if afterLens == beforeLens && afterLens != targetLens {
+                // Hardware switch failed or was skipped — clear in-flight cleanly to avoid spinning.
+                zoomBridgeLock.withLock { st in
+                    st.isSwitchInFlight = false
+                }
+                break
             }
         }
     }
@@ -1602,7 +1695,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     /// In BetterCam Definitive System A (`.pureRAW`, the 100% default), ALWAYS bind directly to the 3 physical
-    /// rear sensors (`ultraWideDevice` 18mm rectilinear, `wideDevice` 24/28/35mm, `teleDevice` 100mm) regardless of crop
+    /// rear sensors (`ultraWideDevice` 16mm rectilinear, `wideDevice` 24/28/35mm, `teleDevice` 100mm) regardless of crop
     /// factor or thermal state — NEVER silently falling back to virtual `builtInTripleCamera` or Apple ProRAW.
     /// ProRAW (`.proRAW12` / `.proRAW48`) is strictly an explicit manual user toggle.
     private func prefersPhysicalBayerSession(for stop: Stop) -> Bool {
@@ -1616,24 +1709,76 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         return true
     }
 
-    private func commitPendingLensSwitchIfNeeded() {
+    @discardableResult
+    private func commitPendingLensSwitchIfNeeded() -> Bool {
         lensSwitchWorkItem?.cancel()
         lensSwitchWorkItem = nil
-        guard let active, !active.isFront else { return }
-        let mm = lock.withLock { lockedFocalMM }
-        let target = makePhysicalStop(forFocalMM: mm)
+        guard let active, !active.isFront else { return false }
+
+        let (liveMM, desiredLens, activeLens, usesVirt): (Double, PhysicalLens, PhysicalLens, Bool) = zoomBridgeLock.withLock { st in
+            (st.targetFocalMM, st.desiredLens, st.activeHardwareLens, st.usesVirtualRear)
+        }
+        let target = makePhysicalStop(forLens: desiredLens, focalMM: liveMM)
         let wantsVirt = wantsVirtualRear(for: target)
-        if usesVirtualRear {
+        if usesVirt || usesVirtualRear {
             if !wantsVirt {
                 use(target)
+                return true
             }
-            return
+            return false
         }
-        if target.device != active.device || wantsVirt {
-            use(target)
+        if desiredLens != activeLens || target.device != active.device || wantsVirt {
+            zoomBridgeLock.withLock { st in
+                if !st.isSwitchInFlight {
+                    st.isSwitchInFlight = true
+                }
+            }
+            drainHardwareLensSwitchLoop()
+            return true
         } else {
-            self.active = target
-            lock.withLock { _crop = target.crop }
+            let syncedStop = makePhysicalStop(forLens: activeLens, focalMM: liveMM)
+            self.active = syncedStop
+            lock.withLock {
+                _crop = syncedStop.crop
+                lockedFocalMM = syncedStop.focalMM
+            }
+            return false
+        }
+    }
+
+    /// Toggles opt-in Night Stack (`12f` Main/UW/Front, `16f` Tele in dark night vs default instant `4f` burst).
+    func setNightStackEnabled(_ enabled: Bool) {
+        let changed: Bool = lock.withLock {
+            guard lockedNightStackEnabled != enabled else { return false }
+            lockedNightStackEnabled = enabled
+            return true
+        }
+        runOnMainActor {
+            if self.isNightStackEnabled != enabled {
+                self.isNightStackEnabled = enabled
+            }
+        }
+        guard changed else { return }
+        queue.async { [weak self] in
+            guard let self, let device = self.input?.device, let stop = self.active else { return }
+            let (focal, crop) = self.lock.withLock { (self.lockedFrontActive ? 24.0 : self.lockedFocalMM, self._crop) }
+            let tag = DefinitiveCaptureEngine.constituentTag(for: device)
+            let telemetry = self.meteringEngine.makeLiveHUDTelemetry(
+                for: device,
+                constituent: tag,
+                focalMM: focal,
+                lensTag: tag.rawValue,
+                cropFactor: crop,
+                isNightStackEnabled: enabled,
+                isProRAWFallback: self.proRAWActive
+            )
+            self.lock.withLock {
+                self._bias = 0.0
+                self.lastSystemABurstFrames = telemetry.burstFrames
+            }
+            self.publishSystemATelemetry(telemetry, force: true)
+            self.publishFormat(stop)
+            self.updateBusy()
         }
     }
 
@@ -1698,35 +1843,40 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             desiredSeconds = min(1.0 / 400.0, max(1.0 / 1000.0, needed))
         }
         let desired = CMTime(seconds: desiredSeconds, preferredTimescale: 100_000)
-        if minD.isValid && maxD.isValid && CMTimeCompare(minD, maxD) <= 0 {
+        if minD.isNumeric && maxD.isNumeric && CMTimeCompare(minD, maxD) <= 0 {
             return CMTimeMinimum(CMTimeMaximum(desired, minD), maxD)
         }
         return desired
     }
 
     private func setSportFreezeExposureLimit(on device: AVCaptureDevice, target: CMTime) {
+        let minD = device.activeFormat.minExposureDuration
+        let maxD = device.activeFormat.maxExposureDuration
+        guard minD.isNumeric, maxD.isNumeric, CMTimeCompare(minD, maxD) <= 0 else { return }
+        let safeTarget = CMTimeMinimum(CMTimeMaximum(target, minD), maxD)
         guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
-        device.activeMaxExposureDuration = target
+        device.activeMaxExposureDuration = safeTarget
     }
 
     private func resetSportExposureLimit(on device: AVCaptureDevice) {
-        let (focal, crop) = lock.withLock { (lockedFrontActive ? 24.0 : lockedFocalMM, _crop) }
+        let (focal, crop, nightStack) = lock.withLock { (lockedFrontActive ? 24.0 : lockedFocalMM, _crop, lockedNightStackEnabled) }
         let tag = DefinitiveCaptureEngine.constituentTag(for: device)
         meteringEngine.resetForLensChange()
-        let decision = meteringEngine.evaluateExposure(for: device, constituent: tag, focalMM: focal)
-        meteringEngine.applyLiveMeteringPreview(on: device, decision: decision, constituent: tag, focalMM: focal)
-        lock.withLock {
-            _bias = Float(decision.highlightBiasEV)
-            lastSystemABurstFrames = decision.burstFrameCount
-        }
-        let telemetry = meteringEngine.makeHUDTelemetry(
+        meteringEngine.restoreAfterBurst(device: device, lens: tag)
+        let telemetry = meteringEngine.makeLiveHUDTelemetry(
+            for: device,
+            constituent: tag,
             focalMM: focal,
             lensTag: tag.rawValue,
             cropFactor: crop,
-            decision: decision,
+            isNightStackEnabled: nightStack,
             isProRAWFallback: proRAWActive
         )
+        lock.withLock {
+            _bias = 0.0
+            lastSystemABurstFrames = telemetry.burstFrames
+        }
         publishSystemATelemetry(telemetry, force: true)
     }
 
@@ -1856,8 +2006,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
 
-    /// Fast `< 8 ms` lightweight CPU/CI fallback thumbnail directly from the cached `CVPixelBuffer`
-    /// when `vfGradedRing` misses (e.g. immediately after lens switch), avoiding 8-pass GPU contention.
+    /// Fast `< 8 ms` lightweight CI thumbnail directly from the cached `CVPixelBuffer` (zero GPU viewfinder contention).
     private static func fastFallbackSnapshot(
         from pb: CVPixelBuffer,
         crop: Double,
@@ -1886,12 +2035,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         return fastSnapContext.createCGImage(fitted, from: fitted.extent, format: .RGBA8, colorSpace: Look.outputSpace)
     }
 
-    /// Zero-cost `< 5 ms` non-blocking graded viewfinder snapshot at `t = 0 ms`:
-    /// 1. Fast path: extracts an already-graded `<= 1024px` Display P3 CGImage (with UV-space rotation, ZERO CIContext)
-    ///    directly from `DefinitiveGradingEngine`'s 2-slot `.bgr10a2Unorm` ring buffer via `cb.addCompletedHandler`
-    ///    (NEVER blocks `previewSnapQueue` on `waitUntilCompleted()`), plus a `< 1 ms` CPU `<= 320px` square corner thumb.
-    /// 2. Fallback path: on ring miss (e.g. lens switch or stale), immediately renders a lightweight `< 8 ms` CI thumbnail
-    ///    directly from `cachedSnapshot.buffer` without stalling behind the full 8-pass GPU viewfinder shader.
+    /// Instant non-blocking viewfinder snapshot at `t = 0 ms` directly from `cachedSnapshot.buffer`
+    /// plus a `< 1 ms` CPU `<= 320px` square corner thumb (zero viewfinder ring buffer or GPU contention).
     private func captureInstantAndPublishDefinitiveSnapshot(
         snapID: Int64,
         expectedGeneration: Int,
@@ -1904,11 +2049,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         padTone: Float,
         padColor: Float
     ) {
-        let v9Look = DefinitiveLookID.resolve(filter) ?? .defaultLook
+        let v9Look = DefinitiveLookID.resolve(filter) ?? .captureDefaultLook
         let snapCrop = max(1.0, crop)
         let snapEV = exposureEV - bias
-        let snapOri = Self.snapshotOrientation(for: orientation)
-        _ = (padTone, padColor)
+        _ = (expectedGeneration, padTone, padColor)
 
         let finishWithCG: (CGImage) -> Void = { [weak self] cg in
             guard let self else { return }
@@ -1934,37 +2078,22 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
         previewSnapQueue.async { [weak self] in
             guard let self else { return }
-            DefinitiveGradingEngine.captureInstantGradedViewfinderSnapshotAsync(
-                maxSide: 1024,
-                orientation: snapOri,
-                expectedGeneration: expectedGeneration,
-                maxAgeSeconds: 1.5
-            ) { [weak self] ringCG in
-                guard let self else { return }
-                if let ringCG {
-                    finishWithCG(ringCG)
-                    return
-                }
-                self.previewSnapQueue.async { [weak self] in
-                    guard let self else { return }
-                    if let cached = cachedSnapshot,
-                       let fastCG = Self.fastFallbackSnapshot(
-                           from: cached.buffer,
-                           crop: snapCrop,
-                           orientation: orientation,
-                           maxSide: 1024
-                       ) {
-                        finishWithCG(fastCG)
-                    } else {
-                        Self.log.warning("provisional snapshot missed both instant graded ring and cached CVPixelBuffer (snapID=\(snapID), hasCached=\(cachedSnapshot != nil))")
-                        self.lock.withLock {
-                            let resolvedID = self.resolveSnapIDLocked(snapID)
-                            if let st = self.provisionalStates[resolvedID] ?? self.provisionalStates[snapID],
-                               !st.completed, !st.inserted {
-                                st.snapshotDispatched = false
-                                self.pendingSnapRequest = (resolvedID, orientation, snapCrop)
-                            }
-                        }
+            if let cached = cachedSnapshot,
+               let fastCG = Self.fastFallbackSnapshot(
+                   from: cached.buffer,
+                   crop: snapCrop,
+                   orientation: orientation,
+                   maxSide: 1024
+               ) {
+                finishWithCG(fastCG)
+            } else {
+                Self.log.warning("provisional snapshot missed cached CVPixelBuffer (snapID=\(snapID), hasCached=\(cachedSnapshot != nil))")
+                self.lock.withLock {
+                    let resolvedID = self.resolveSnapIDLocked(snapID)
+                    if let st = self.provisionalStates[resolvedID] ?? self.provisionalStates[snapID],
+                       !st.completed, !st.inserted {
+                        st.snapshotDispatched = false
+                        self.pendingSnapRequest = (resolvedID, orientation, snapCrop)
                     }
                 }
             }
@@ -2029,7 +2158,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         padTone: Float,
         padColor: Float
     ) {
-        let v9Look = DefinitiveLookID.resolve(filter) ?? .defaultLook
+        let v9Look = DefinitiveLookID.resolve(filter) ?? .captureDefaultLook
         let snapCrop = max(1.0, crop)
         let snapEV = exposureEV - bias
         _ = (padTone, padColor)
@@ -2162,6 +2291,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let pressed = ProcessInfo.processInfo.systemUptime
         let telemetry = CaptureLatencyTelemetry(tTap: pressed)
         let cachedFrame = DefinitiveEngine.isActive ? latestPreviewLock.withLock { $0 } : nil
+        let zoomSnap: (renderedCrop: Double, targetFocalMM: Double, desiredLens: PhysicalLens, switchPending: Bool) = zoomBridgeLock.withLock { st in
+            let pending = !st.isFrontActive && !st.usesVirtualRear
+                && (st.desiredLens != st.activeHardwareLens || st.isSwitchInFlight)
+            return (max(1.0, st.lastRenderedCrop), st.targetFocalMM, st.desiredLens, pending)
+        }
+        let switchPending = zoomSnap.switchPending
+        let liveRenderedCrop: Double = switchPending
+            ? max(1.0, FocalBuckets.intraLensCrop(for: zoomSnap.targetFocalMM, on: zoomSnap.desiredLens, teleMM: teleActualFocalMM))
+            : zoomSnap.renderedCrop
+        let currentReadiness = readiness.captureReadiness
         struct CapturePreArm {
             let filter: String
             let exposure: Double
@@ -2176,6 +2315,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let cachedSnapshot: LatestPreviewFrame?
         }
         let preArm: CapturePreArm = lock.withLock {
+            lockedCaptureReadiness = currentReadiness
             let f = _filter
             let e = _exposure
             let b = Double(_bias)
@@ -2183,14 +2323,17 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let pc = _padColor
             let sp = sportActive
             let gen = generation
-            guard !sp, !captureBusy(), !sportExposureOpen, !sportFreezePending, session.isRunning else {
+            guard !sp, currentReadiness == .ready, !captureBusy(), !sportExposureOpen, !sportFreezePending, session.isRunning else {
                 return CapturePreArm(
                     filter: f, exposure: e, bias: b, padTone: pt, padColor: pc,
                     isSport: sp, preArmedSnapID: nil, preArmedCrop: 1.0,
                     shutterPrePulsed: false, generation: gen, cachedSnapshot: nil
                 )
             }
-            let snapCrop = _usesVirtualRear ? 1.0 : _crop
+            // Atomically reserve the capture pipeline so rapid back-to-back taps never race past captureBusy()
+            // and trigger AVFoundation's "The photo couldn't be captured" rejection.
+            captureReservationActive = true
+            let snapCrop = _usesVirtualRear ? 1.0 : max(1.0, liveRenderedCrop)
             let isSystemABayer = DefinitiveEngine.isActive && !flash && !lockedFrontActive && _mode == .pureRAW && !_usesVirtualRear
             let provCrop = isSystemABayer ? 1.0 : snapCrop
             let focusPt: [Double]? = {
@@ -2212,7 +2355,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                       (pressed - c.uptime) < 1.5 else { return nil }
                 return c
             }()
-            let dispatchInstantNow = DefinitiveEngine.isActive
+            let dispatchInstantNow = DefinitiveEngine.isActive && !switchPending
             let state = ProvisionalCaptureState(
                 shotID: Library.makeProvisionalID(),
                 filter: f,
@@ -2227,7 +2370,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 snapshotDispatched: dispatchInstantNow
             )
             provisionalStates[token] = state
-            if !dispatchInstantNow {
+            if !dispatchInstantNow && !switchPending {
                 // Non-Definitive fallback: wait for next live viewfinder frame.
                 pendingSnapRequest = (token, orientation, snapCrop)
             }
@@ -2237,18 +2380,23 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 shutterPrePulsed: true, generation: gen, cachedSnapshot: validCached
             )
         }
-        // Instant Leica Q3 ~90ms shutter-blink at t=0ms for accepted non-sport presses (willCapturePhotoFor skips double-blink).
+        // Gracefully ignore/coalesce rapid taps arriving while sensor/readiness is busy — zero error alert.
+        if !preArm.isSport && preArm.preArmedSnapID == nil {
+            return
+        }
+        // Instant 40ms Leica shutter-blink at t=0ms for accepted non-sport presses (willCapturePhotoFor skips double-blink).
         if preArm.shutterPrePulsed {
             if Thread.isMainThread {
                 self.shutterCount += 1
             } else {
                 DispatchQueue.main.async { self.shutterCount += 1 }
             }
+            updateBusy()
         }
         // Hot path at t=0ms (BEFORE session queue / AF / lockForBurst):
         // 1-pass <2ms GPU downsample + UV rotation straight from the already-graded viewfinder ring buffer
-        // (falling back to cached CVPixelBuffer only if ring buffer is empty/stale).
-        if DefinitiveEngine.isActive, let snapID = preArm.preArmedSnapID {
+        // (skipped when a physical lens switch is pending so we never snapshot the outgoing sensor!).
+        if DefinitiveEngine.isActive && !switchPending, let snapID = preArm.preArmedSnapID {
             captureInstantAndPublishDefinitiveSnapshot(
                 snapID: snapID,
                 expectedGeneration: preArm.generation,
@@ -2271,92 +2419,144 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let preArmedCrop = preArm.preArmedCrop
         let shutterPrePulsed = preArm.shutterPrePulsed
         queue.async {
-            self.commitPendingLensSwitchIfNeeded()
-            guard let stop = self.active, self.session.isRunning else {
-                self.cancelProvisional(forKey: preArmedSnapID)
-                return
-            }
-            guard !self.lock.withLock({ self.captureBusy() || self.sportExposureOpen || self.sportFreezePending }),
-                  !self.wants48(stop) || self.lock.withLock({ self.pending.isEmpty && self.writing.isEmpty }) else {
-                self.cancelProvisional(forKey: preArmedSnapID)
-                return
-            }
-            if let free = Self.freeSpaceMB(), free < 300 {
-                self.cancelProvisional(forKey: preArmedSnapID)
-                return self.fail("Storage is almost full (\(free) MB free). Free some space to keep shooting.")
-            }
-            if isSport {
-                self.cancelProvisional(forKey: preArmedSnapID)
-                self.startSportExposure(stop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure, padTone: padTone, padColor: padColor)
-            } else {
-                let snapCrop = self.usesVirtualRear ? 1.0 : stop.crop
-                let earlySnapID: Int64?
-                if let preArmed = preArmedSnapID {
-                    if abs(snapCrop - preArmedCrop) > 0.02 {
-                        self.lock.withLock {
-                            if let st = self.provisionalStates[preArmed], !st.completed, !st.snapshotDispatched, !st.inserted {
-                                self.pendingSnapRequest = (preArmed, orientation, snapCrop)
-                            }
-                        }
-                    }
-                    earlySnapID = preArmed
-                } else {
-                    earlySnapID = self.lock.withLock {
-                        let token = self.nextEarlySnapID
-                        self.nextEarlySnapID -= 1
-                        let isSystemABayer = DefinitiveEngine.isActive && !flash && !stop.isFront && self._mode == .pureRAW && !self.usesVirtualRear
-                        let state = ProvisionalCaptureState(
-                            shotID: Library.makeProvisionalID(),
-                            filter: filter,
-                            exposure: exposure,
-                            padTone: padTone,
-                            padColor: padColor,
-                            crop: isSystemABayer ? 1.0 : snapCrop,
-                            rawExt: "dng",
-                            focusPoint: nil,
-                            pressed: pressed,
-                            telemetry: telemetry
-                        )
-                        self.provisionalStates[token] = state
-                        self.pendingSnapRequest = (token, orientation, snapCrop)
-                        return token
+            let switchedDevice = self.commitPendingLensSwitchIfNeeded()
+            if !isSport, switchPending, let preArmed = preArmedSnapID, let postStop = self.active {
+                let postSwitchCrop = self.usesVirtualRear ? 1.0 : postStop.crop
+                self.lock.withLock {
+                    if let st = self.provisionalStates[preArmed], !st.completed, !st.snapshotDispatched, !st.inserted {
+                        self.pendingSnapRequest = (preArmed, orientation, postSwitchCrop)
                     }
                 }
-
-                if let dev = self.input?.device, dev.isAdjustingFocus {
-                    // Wait cleanly up to 80 ms (polling every 10 ms) so close/mid focus and multi-frame Bayer brackets
-                    // settle AF crisply without adding > 80 ms shutter lag; lock focus immediately before Frame 0.
-                    self.lock.withLock { self.afWaitInFlight = true }
-                    self.waitForAFStabilization(device: dev, deadline: pressed + 0.080, pollInterval: 0.010) { afWaitMs in
-                        self.lock.withLock { self.afWaitInFlight = false }
-                        telemetry.recordAF(ms: afWaitMs)
-                        guard self.session.isRunning else {
-                            self.cancelProvisional(forKey: earlySnapID)
-                            return
-                        }
-                        let settledStop = (self.active?.device === dev) ? (self.active ?? stop) : stop
-                        if afWaitMs > 30.0, let earlyID = earlySnapID {
-                            let refreshedCrop = self.usesVirtualRear ? 1.0 : settledStop.crop
+            }
+            let executeCaptureOnQueue: () -> Void = {
+                guard let stop = self.active, self.session.isRunning else {
+                    if !isSport { self.releaseCaptureReservation() }
+                    self.cancelProvisional(forKey: preArmedSnapID)
+                    return
+                }
+                let readyNow = self.readiness.captureReadiness
+                let isBusyNow: Bool = self.lock.withLock {
+                    self.lockedCaptureReadiness = readyNow
+                    return self.captureBusy(ignoringReservation: !isSport) || self.sportExposureOpen || self.sportFreezePending
+                }
+                guard (isSport || readyNow == .ready),
+                      !isBusyNow,
+                      !self.wants48(stop) || self.lock.withLock({ self.pending.isEmpty && self.writing.isEmpty }) else {
+                    if !isSport { self.releaseCaptureReservation() }
+                    self.cancelProvisional(forKey: preArmedSnapID)
+                    return
+                }
+                if let free = Self.freeSpaceMB(), free < 300 {
+                    if !isSport { self.releaseCaptureReservation() }
+                    self.cancelProvisional(forKey: preArmedSnapID)
+                    return self.fail("Storage is almost full (\(free) MB free). Free some space to keep shooting.")
+                }
+                if isSport {
+                    self.cancelProvisional(forKey: preArmedSnapID)
+                    self.startSportExposure(stop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure, padTone: padTone, padColor: padColor)
+                } else {
+                    let snapCrop = self.usesVirtualRear ? 1.0 : stop.crop
+                    let earlySnapID: Int64?
+                    if let preArmed = preArmedSnapID {
+                        if switchPending || abs(snapCrop - preArmedCrop) > 0.02 {
                             self.lock.withLock {
-                                if let st = self.provisionalStates[earlyID], !st.completed, !st.snapshotDispatched, !st.inserted {
-                                    self.pendingSnapRequest = (earlyID, orientation, refreshedCrop)
+                                if let st = self.provisionalStates[preArmed], !st.completed, !st.snapshotDispatched, !st.inserted {
+                                    self.pendingSnapRequest = (preArmed, orientation, snapCrop)
                                 }
                             }
                         }
-                        self.shoot(settledStop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure,
+                        earlySnapID = preArmed
+                    } else {
+                        earlySnapID = self.lock.withLock {
+                            let token = self.nextEarlySnapID
+                            self.nextEarlySnapID -= 1
+                            let isSystemABayer = DefinitiveEngine.isActive && !flash && !stop.isFront && self._mode == .pureRAW && !self.usesVirtualRear
+                            let state = ProvisionalCaptureState(
+                                shotID: Library.makeProvisionalID(),
+                                filter: filter,
+                                exposure: exposure,
+                                padTone: padTone,
+                                padColor: padColor,
+                                crop: isSystemABayer ? 1.0 : snapCrop,
+                                rawExt: "dng",
+                                focusPoint: nil,
+                                pressed: pressed,
+                                telemetry: telemetry
+                            )
+                            self.provisionalStates[token] = state
+                            self.pendingSnapRequest = (token, orientation, snapCrop)
+                            return token
+                        }
+                    }
+
+                    if let dev = self.input?.device, dev.isAdjustingFocus {
+                        // Ultra-Wide (220ms) and Telephoto 100mm (180ms) need extra AF settle time to prevent mid-sweep blur;
+                        // Main/Front stay crisp at <= 80ms.
+                        let afBudgetSec: TimeInterval
+                        switch dev.deviceType {
+                        case .builtInUltraWideCamera:
+                            afBudgetSec = 0.220
+                        case .builtInTelephotoCamera:
+                            afBudgetSec = 0.180
+                        default:
+                            afBudgetSec = 0.080
+                        }
+                        self.lock.withLock { self.afWaitInFlight = true }
+                        self.waitForAFStabilization(device: dev, deadline: pressed + afBudgetSec, pollInterval: 0.010) { afWaitMs in
+                            self.lock.withLock { self.afWaitInFlight = false }
+                            telemetry.recordAF(ms: afWaitMs)
+                            guard self.session.isRunning else {
+                                self.releaseCaptureReservation()
+                                self.cancelProvisional(forKey: earlySnapID)
+                                return
+                            }
+                            let settledStop = (self.active?.device === dev) ? (self.active ?? stop) : stop
+                            if afWaitMs > 30.0, let earlyID = earlySnapID {
+                                let refreshedCrop = self.usesVirtualRear ? 1.0 : settledStop.crop
+                                self.lock.withLock {
+                                    if let st = self.provisionalStates[earlyID], !st.completed, !st.snapshotDispatched, !st.inserted {
+                                        self.pendingSnapRequest = (earlyID, orientation, refreshedCrop)
+                                    }
+                                }
+                            }
+                            self.shoot(settledStop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure,
+                                       padTone: padTone, padColor: padColor,
+                                       isAdjustingFocusAtPress: true, afWaitMs: afWaitMs, earlySnapID: earlySnapID,
+                                       shutterPrePulsed: shutterPrePulsed, telemetry: telemetry)
+                        }
+                    } else {
+                        telemetry.recordAF(ms: 0.0)
+                        self.shoot(stop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure,
                                    padTone: padTone, padColor: padColor,
-                                   isAdjustingFocusAtPress: true, afWaitMs: afWaitMs, earlySnapID: earlySnapID,
+                                   isAdjustingFocusAtPress: false, afWaitMs: 0.0, earlySnapID: earlySnapID,
                                    shutterPrePulsed: shutterPrePulsed, telemetry: telemetry)
                     }
-                } else {
-                    telemetry.recordAF(ms: 0.0)
-                    self.shoot(stop, flash: flash, orientation: orientation, pressed: pressed, filter: filter, exposure: exposure,
-                               padTone: padTone, padColor: padColor,
-                               isAdjustingFocusAtPress: false, afWaitMs: 0.0, earlySnapID: earlySnapID,
-                               shutterPrePulsed: shutterPrePulsed, telemetry: telemetry)
                 }
             }
+
+            if switchedDevice && !isSport {
+                // Never fire capturePhoto at 0ms on a just-switched cold sensor: wait up to 120ms for readiness == .ready.
+                self.waitForCaptureReadiness(deadline: ProcessInfo.processInfo.systemUptime + 0.120, completion: executeCaptureOnQueue)
+            } else {
+                executeCaptureOnQueue()
+            }
         }
+    }
+
+    private func waitForCaptureReadiness(deadline: TimeInterval, pollInterval: TimeInterval = 0.015, completion: @escaping () -> Void) {
+        if readiness.captureReadiness == .ready || ProcessInfo.processInfo.systemUptime >= deadline || !session.isRunning {
+            completion()
+            return
+        }
+        queue.asyncAfter(deadline: .now() + pollInterval) { [weak self] in
+            guard let self else { return }
+            self.waitForCaptureReadiness(deadline: deadline, pollInterval: pollInterval, completion: completion)
+        }
+    }
+
+    private func releaseCaptureReservation() {
+        lock.withLock { captureReservationActive = false }
+        updateBusy()
     }
 
     /// Two-Phase Real Optical Sport Capture:
@@ -2559,27 +2759,80 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             // Convert landscape sensor coordinates back to upright portrait top-left [x, y] for optical focus tracking.
             let nx = min(max(Double(isFront ? point.y : (1.0 - point.y)), 0.0), 1.0)
             let ny = min(max(Double(point.x), 0.0), 1.0)
+            let liveCrop = self.zoomBridgeLock.withLock { max(1.0, $0.lastRenderedCrop) }
             let k = self.lock.withLock {
                 self.lastFocusTap = (CGPoint(x: nx, y: ny), now, self.generation)
-                return self._crop
+                return max(1.0, liveCrop)
             }
             if DefinitiveEngine.isActive {
                 self.captureEngineV9.recordFocusTap(now: now)
             }
-            let point = CGPoint(x: 0.5 + (point.x - 0.5) / k, y: 0.5 + (point.y - 0.5) / k)
+            let rawX = 0.5 + (point.x - 0.5) / k
+            let rawY = 0.5 + (point.y - 0.5) / k
+            let point = CGPoint(
+                x: rawX.isFinite ? min(max(rawX, 0.0), 1.0) : 0.5,
+                y: rawY.isFinite ? min(max(rawY, 0.0), 1.0) : 0.5
+            )
+            if d.isSmoothAutoFocusSupported {
+                let wantSmoothAF = (d.deviceType == .builtInTelephotoCamera)
+                if d.isSmoothAutoFocusEnabled != wantSmoothAF {
+                    d.isSmoothAutoFocusEnabled = wantSmoothAF
+                }
+            }
+            if !d.isSubjectAreaChangeMonitoringEnabled {
+                d.isSubjectAreaChangeMonitoringEnabled = true
+            }
             if d.deviceType == .builtInUltraWideCamera && d.isAutoFocusRangeRestrictionSupported {
                 d.autoFocusRangeRestriction = Self.preferredAutoFocusRangeRestriction(for: d.deviceType)
             }
             if d.isFocusPointOfInterestSupported {
                 d.focusPointOfInterest = point
-                d.focusMode = d.isFocusModeSupported(.continuousAutoFocus) ? .continuousAutoFocus : .autoFocus
+                if d.isFocusModeSupported(.continuousAutoFocus) {
+                    d.focusMode = .continuousAutoFocus
+                } else if d.isFocusModeSupported(.autoFocus) {
+                    d.focusMode = .autoFocus
+                }
             }
-            if d.isExposurePointOfInterestSupported { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure }
+            if d.isExposurePointOfInterestSupported {
+                d.exposurePointOfInterest = point
+                if d.isExposureModeSupported(.continuousAutoExposure) {
+                    d.exposureMode = .continuousAutoExposure
+                }
+            }
             d.unlockForConfiguration()
         }
     }
 
     // MARK: - Private (camera queue)
+
+    /// Clamps a requested `videoZoomFactor` strictly within the device's currently available zoom bounds
+    /// (prevents `NSRangeException` on Center Stage front cameras or restricted virtual zoom windows).
+    private func clampedVideoZoomFactor(_ desired: CGFloat, for device: AVCaptureDevice) -> CGFloat {
+        let minZ = max(1.0, device.minAvailableVideoZoomFactor)
+        let maxZ = max(minZ, min(device.maxAvailableVideoZoomFactor, device.activeFormat.videoMaxZoomFactor))
+        let finite = desired.isFinite ? desired : minZ
+        return min(max(finite, minZ), maxZ)
+    }
+
+    /// Safely applies `maxPhotoDimensions` onto `AVCapturePhotoSettings` ONLY if supported by the active format
+    /// and within `output.maxPhotoDimensions` (prevents `NSInvalidArgumentException`).
+    private func applySafeMaxPhotoDimensions(_ desired: CMVideoDimensions?, to settings: AVCapturePhotoSettings, device: AVCaptureDevice) {
+        guard let d = desired else { return }
+        let outMax = output.maxPhotoDimensions
+        guard d.width > 0, d.height > 0,
+              d.width <= outMax.width, d.height <= outMax.height,
+              device.activeFormat.supportedMaxPhotoDimensions.contains(where: { $0.width == d.width && $0.height == d.height }) else {
+            return
+        }
+        settings.maxPhotoDimensions = d
+    }
+
+    private func makeProcessedPhotoSettings() -> AVCapturePhotoSettings {
+        if output.availablePhotoCodecTypes.contains(.hevc) {
+            return AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+        }
+        return AVCapturePhotoSettings()
+    }
 
     /// Strictly smooth, monotonic focal-to-zoom mapping across UltraWide -> Wide (24/28/35/48mm) -> Telephoto.
     /// Enforces exact hardware optical switchover floors (+0.006 epsilon) at 24mm (Main) and 100mm (Tele) so
@@ -2601,56 +2854,29 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         Stop(id: "focal@\(Int(focalMM.rounded()))mm", label: "\(Int(focalMM.rounded()))", focalMM: focalMM, device: device, crop: 1)
     }
 
+    private func makePhysicalStop(forLens lens: PhysicalLens, focalMM rawMM: Double) -> Stop {
+        let mm = clampedFocalMM(rawMM)
+        let dev = device(for: lens) ?? wideDevice!
+        let resolvedLens = physicalLens(for: dev)
+        let crop = FocalBuckets.intraLensCrop(for: mm, on: resolvedLens, teleMM: teleActualFocalMM)
+        return Stop(
+            id: "focal@\(Int(mm.rounded()))mm",
+            label: "\(Int(mm.rounded()))",
+            focalMM: mm,
+            device: dev,
+            crop: crop
+        )
+    }
+
     private func makePhysicalStop(forFocalMM rawMM: Double) -> Stop {
-        if DefinitiveEngine.isActive {
-            let (curMode, supports48) = lock.withLock { (_mode, lockSupports48mmNativeBayer) }
-            let wideMax = mainMaxFocalMM(for: curMode, supportsNativeBayer: supports48)
-            let maxMainCrop = wideMax / Self.wideNativeFocalMM
-            let teleSwitch = teleSwitchThresholdMM(wideMax: wideMax)
-            let mm = guardrailedFocalMM(rawMM, mode: curMode, supportsNativeBayer: supports48)
-            if let tele = teleDevice, mm >= teleSwitch {
-                return Stop(
-                    id: "focal@\(Int(teleActualFocalMM.rounded()))mm",
-                    label: "\(Int(teleActualFocalMM.rounded()))",
-                    focalMM: teleActualFocalMM,
-                    device: tele,
-                    crop: 1.0
-                )
-            }
-            if let uw = ultraWideDevice, mm < 21.0 {
-                let uwMM = min(max(mm, 16.0), 21.0)
-                let crop = NativeZoomMapper.ultraWideCrop(forFocalMM: uwMM)
-                return Stop(
-                    id: "focal@\(Int(uwMM.rounded()))mm",
-                    label: "\(Int(uwMM.rounded()))",
-                    focalMM: uwMM,
-                    device: uw,
-                    crop: crop
-                )
-            }
-            let wide = wideDevice!
-            let clampedWide = min(max(mm, Self.wideNativeFocalMM), wideMax)
-            let crop = min(maxMainCrop, max(1.0, clampedWide / Self.wideNativeFocalMM))
-            return Stop(
-                id: "focal@\(Int(clampedWide.rounded()))mm",
-                label: "\(Int(clampedWide.rounded()))",
-                focalMM: clampedWide,
-                device: wide,
-                crop: crop
-            )
-        }
-        let mm = rawMM
-        if let tele = teleDevice, mm >= teleActualFocalMM * 0.96 {
-            let crop = max(1.0, mm / teleActualFocalMM)
-            return Stop(id: "focal@\(Int(mm.rounded()))mm", label: "\(Int(mm.rounded()))", focalMM: mm, device: tele, crop: crop)
-        }
-        if let uw = ultraWideDevice, mm < Self.wideNativeFocalMM * 0.96 {
-            let crop = max(1.0, mm / ultraWideFocalMM)
-            return Stop(id: "focal@\(Int(mm.rounded()))mm", label: "\(Int(mm.rounded()))", focalMM: mm, device: uw, crop: crop)
-        }
-        let wide = wideDevice!
-        let crop = max(1.0, mm / Self.wideNativeFocalMM)
-        return Stop(id: "focal@\(Int(mm.rounded()))mm", label: "\(Int(mm.rounded()))", focalMM: mm, device: wide, crop: crop)
+        let mm = clampedFocalMM(rawMM)
+        let lens = FocalBuckets.lens(
+            for: mm,
+            teleMM: teleActualFocalMM,
+            hasUW: ultraWideDevice != nil,
+            hasTele: teleDevice != nil
+        )
+        return makePhysicalStop(forLens: lens, focalMM: mm)
     }
 
     private func waitForAFStabilization(
@@ -2681,7 +2907,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                        telemetry: CaptureLatencyTelemetry? = nil) {
         if usesVirtualRear, let v = virtualRear, v.isRampingVideoZoom, (try? v.lockForConfiguration()) != nil {
             v.cancelVideoZoomRamp()
-            v.videoZoomFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
+            v.videoZoomFactor = clampedVideoZoomFactor(virtualZoomFactor(forFocalMM: stop.focalMM), for: v)
             v.unlockForConfiguration()
         }
         let isSport = sportGroupID != nil
@@ -2834,7 +3060,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                                "supportedColorSpaces": d.activeFormat.supportedColorSpaces.map(\.rawValue),
                                "requestUptime": requested]
         }
+        let readyForShot = readiness.captureReadiness
+        guard isSport || readyForShot == .ready else {
+            if !isSport { releaseCaptureReservation() }
+            cancelProvisional(forKey: earlySnapID)
+            return
+        }
         lock.withLock {
+            if !isSport { captureReservationActive = false }
+            lockedCaptureReadiness = readyForShot
             pending[settings.uniqueID] = request0
             if shutterPrePulsed {
                 pulsedShutters.insert(settings.uniqueID)
@@ -2881,6 +3115,25 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         updateBusy()
     }
 
+    /// Bracket OIS policy per iOS 26.5 SDK (`AVCaptureStillImageOutput.h:312`):
+    ///   - Ultra-Wide: always `false` (no hardware OIS)
+    ///   - Telephoto: always `true` (eliminates 100mm post-capture OIS recoil / defocus)
+    ///   - Main / Front: `shutter > 1/30s` (avoids OIS centering stall on fast handheld shots)
+    private static func shouldEnableBracketOISForCapture(
+        shutterSec: Double,
+        constituent: ConstituentTag
+    ) -> Bool {
+        guard shutterSec.isFinite && shutterSec > 0.0 else { return false }
+        switch constituent {
+        case .uw:
+            return false
+        case .tele:
+            return true
+        case .main, .front:
+            return shutterSec > (1.0 / 30.0)
+        }
+    }
+
     /// Builds System A RAW-only capture settings (paired companion requested ONLY when Diagnostics.enabled).
     /// Promotes 6-frame `bayerBurst` at 1x static/handheld, falls back cleanly to stripped 12MP ProRAW,
     /// and enforces crash-safe `AVDepthData` delivery rules (NEVER enabled on `bayerBurst` or 48MP).
@@ -2909,12 +3162,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let s = AVCapturePhotoBracketSettings(rawPixelFormatType: bayer, processedFormat: nil, bracketedSettings: bracket)
             s.photoQualityPrioritization = .speed
             if output.isLensStabilizationDuringBracketedCaptureSupported {
-                s.isLensStabilizationEnabled = SystemAMeteringEngine.shouldEnableBracketOIS(
+                s.isLensStabilizationEnabled = Self.shouldEnableBracketOISForCapture(
                     shutterSec: activeDev.exposureDuration.seconds,
                     constituent: DefinitiveCaptureEngine.constituentTag(for: activeDev)
                 )
             }
-            if let d = dims12 { s.maxPhotoDimensions = d }
+            applySafeMaxPhotoDimensions(dims12, to: s, device: activeDev)
             // Never enable isDepthDataDeliveryEnabled on bracketed Bayer RAW bursts (crashes AVFoundation).
             Self.log.info("v9 request mode=bayerBurst(\(burstCount)x) fmt=\(Self.fourCC(bayer), privacy: .public) max=\(s.maxPhotoDimensions.width)x\(s.maxPhotoDimensions.height) depth=false")
             return s
@@ -2934,9 +3187,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             ? bayer
             : (proRAW ?? (canUseSingleBayer ? bayer : nil))
         guard let raw = chosenRaw else {
-            let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+            let s = makeProcessedPhotoSettings()
             s.photoQualityPrioritization = DefinitiveCaptureEngine.avPrioritization(plan.prioritization, maxAllowed: output.maxPhotoQualityPrioritization)
-            if let dims12 { s.maxPhotoDimensions = dims12 }
+            applySafeMaxPhotoDimensions(dims12, to: s, device: activeDev)
             if enableDepth {
                 s.isDepthDataDeliveryEnabled = true
                 s.isDepthDataFiltered = true
@@ -2956,7 +3209,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         s.photoQualityPrioritization = isBayerSingle
             ? .speed
             : DefinitiveCaptureEngine.avPrioritization(plan.prioritization, maxAllowed: output.maxPhotoQualityPrioritization)
-        if let d = plan.use48MP ? dims48 : dims12 { s.maxPhotoDimensions = d }
+        applySafeMaxPhotoDimensions(plan.use48MP ? dims48 : dims12, to: s, device: activeDev)
         if enableDepth && !isBayerSingle {
             s.isDepthDataDeliveryEnabled = true
             s.isDepthDataFiltered = true
@@ -2971,29 +3224,41 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     /// strictly honors our `1/400s–1/1000s` fast shutter cap, preserves full 12MP at 48mm (2× quad-pixel crop),
     /// and delivers rapid 3-frame freeze bursts in ~90ms!
     private func makeSportSettings(_ stop: Stop) -> AVCapturePhotoSettings {
-        let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+        let s = makeProcessedPhotoSettings()
         s.photoQualityPrioritization = .speed
-        if let dims12 { s.maxPhotoDimensions = dims12 }
+        applySafeMaxPhotoDimensions(dims12, to: s, device: input?.device ?? stop.device)
         Self.log.info("request SportSpeed12 \(stop.label, privacy: .public) max=\(s.maxPhotoDimensions.width)x\(s.maxPhotoDimensions.height) prio=speed")
         return s
     }
 
     func readinessCoordinator(_ coordinator: AVCapturePhotoOutputReadinessCoordinator,
                               captureReadinessDidChange captureReadiness: AVCapturePhotoOutput.CaptureReadiness) {
+        lock.withLock { lockedCaptureReadiness = captureReadiness }
         updateBusy()
     }
 
     private func updateBusy() {
         DispatchQueue.main.async {
             let state = self.readiness.captureReadiness
-            let busy = state == .sessionNotRunning || state == .notReadyWaitingForCapture
-                || self.lock.withLock { self.captureBusy() }
+            let busy = state != .ready
+                || self.lock.withLock {
+                    self.lockedCaptureReadiness = state
+                    return self.captureBusy()
+                }
             if self.busy != busy { self.busy = busy }
         }
     }
 
-    private func captureBusy() -> Bool {
-        if afWaitInFlight || isCapturingMultiBatchBurst || activeMultiBatchBurst != nil { return true }
+    private func captureBusy(ignoringReservation: Bool = false) -> Bool {
+        if (!ignoringReservation && captureReservationActive)
+            || afWaitInFlight
+            || isCapturingMultiBatchBurst
+            || activeMultiBatchBurst != nil {
+            return true
+        }
+        if lockedCaptureReadiness != .ready { return true }
+        let maxInFlightMerges = lockedNightStackEnabled ? 1 : 2
+        if inFlightMergeCount >= maxInFlightMerges { return true }
         return Set(pending.keys).union(writing).count >= Self.maxInFlight || pending.values.contains(where: \.size48)
             || (writing.count > 0 && _mode == .proRAW48)
     }
@@ -3008,8 +3273,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let bayer = formats.first(where: AVCapturePhotoOutput.isBayerRAWPixelFormat)
         let proRAW = formats.first(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat)
 
+        let activeDev = input?.device ?? stop.device
         if !proRAWActive, mode.bayerBurst, !flash,
            let bayer,
+           !output.isZeroShutterLagEnabled,
+           !output.isResponsiveCaptureEnabled,
+           !output.isDepthDataDeliveryEnabled,
            output.maxBracketedCapturePhotoCount >= 2 {
             let burstCount = min(6, output.maxBracketedCapturePhotoCount)
             let bracket = (0..<burstCount).map { _ in
@@ -3022,22 +3291,23 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 processedFormat: nil,
                 bracketedSettings: bracket
             )
+            settings.photoQualityPrioritization = .speed
             if output.isLensStabilizationDuringBracketedCaptureSupported {
-                settings.isLensStabilizationEnabled = SystemAMeteringEngine.shouldEnableBracketOIS(
-                    shutterSec: stop.device.exposureDuration.seconds,
-                    constituent: DefinitiveCaptureEngine.constituentTag(for: stop.device)
+                settings.isLensStabilizationEnabled = Self.shouldEnableBracketOISForCapture(
+                    shutterSec: activeDev.exposureDuration.seconds,
+                    constituent: DefinitiveCaptureEngine.constituentTag(for: activeDev)
                 )
             }
-            if let d = dims12 { settings.maxPhotoDimensions = d }
+            applySafeMaxPhotoDimensions(dims12, to: settings, device: activeDev)
             applyOptionalCalibrationDelivery(to: settings)
-            Self.log.info("request PureRAWBurst(\(burstCount)x) \(stop.label, privacy: .public) fmt=\(Self.fourCC(bayer), privacy: .public) max=\(settings.maxPhotoDimensions.width)x\(settings.maxPhotoDimensions.height) bias=\(stop.device.exposureTargetBias)")
+            Self.log.info("request PureRAWBurst(\(burstCount)x) \(stop.label, privacy: .public) fmt=\(Self.fourCC(bayer), privacy: .public) max=\(settings.maxPhotoDimensions.width)x\(settings.maxPhotoDimensions.height) bias=\(activeDev.exposureTargetBias)")
             return settings
         }
 
         guard let raw = proRAWActive ? (proRAW ?? bayer) : (bayer ?? proRAW) else {
-            let s = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
-            s.photoQualityPrioritization = .balanced
-            if let dims12 { s.maxPhotoDimensions = dims12 }
+            let s = makeProcessedPhotoSettings()
+            s.photoQualityPrioritization = DefinitiveCaptureEngine.avPrioritization(.balanced, maxAllowed: output.maxPhotoQualityPrioritization)
+            applySafeMaxPhotoDimensions(dims12, to: s, device: activeDev)
             return s
         }
         let settings = AVCapturePhotoSettings(rawPixelFormatType: raw)
@@ -3046,7 +3316,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         } else {
             settings.photoQualityPrioritization = .speed
         }
-        if let d = size48 ? dims48 : dims12 { settings.maxPhotoDimensions = d }
+        applySafeMaxPhotoDimensions(size48 ? dims48 : dims12, to: settings, device: activeDev)
         applyOptionalCalibrationDelivery(to: settings)
         Self.log.info("request \(self.mode.rawValue, privacy: .public) \(stop.label, privacy: .public) fmt=\(Self.fourCC(raw), privacy: .public) paired=\(settings.processedFileType != nil) max=\(settings.maxPhotoDimensions.width)x\(settings.maxPhotoDimensions.height) prio=\(settings.photoQualityPrioritization.rawValue) bias=\(stop.device.exposureTargetBias)")
         return settings
@@ -3115,18 +3385,80 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let frontDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
         let front = frontDevice.map { Stop(id: $0.uniqueID, label: "24", focalMM: 24, device: $0, crop: 1) }
 
-        // Strict System A Leica focal bounds: rectilinear 16mm UW (8.47 MP) to native 100mm Tele (or 35mm Main when no Tele & 12MP Bayer).
-        let wideMax = mainMaxFocalMM(for: activeMode, supportsNativeBayer: native48Bayer)
+        // Continuous physical focal bounds: 16mm UW .. 200mm Tele (zero [21, 24) or (35, 100) snap dead zones).
         let minF = ultraWideDevice != nil ? 16.0 : Self.wideNativeFocalMM
-        let maxF = teleDevice != nil ? teleActualFocalMM : wideMax
+        let maxF = teleDevice != nil ? max(200.0, teleActualFocalMM * 2.0) : 96.0
 
+        // Pre-create & cache AVCaptureDeviceInput for all physical sensors once at startup (avoids HAL open on switch).
+        let allPhysicalDevices = [ultraWideDevice, wideDevice, teleDevice, frontDevice].compactMap { $0 }
+        for dev in allPhysicalDevices {
+            if cachedInputs[dev.uniqueID] == nil, let created = try? AVCaptureDeviceInput(device: dev) {
+                created.unifiedAutoExposureDefaultsEnabled = true
+                cachedInputs[dev.uniqueID] = created
+            }
+        }
         session.beginConfiguration()
-        session.sessionPreset = .photo
+        // Prevent AVFoundation from mutating activeFormat/activeColorSpace on input swap (AVCaptureSession.h:597).
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
+        if session.canSetSessionPreset(.inputPriority) {
+            session.sessionPreset = .inputPriority
+        }
         if session.canAddOutput(output) { session.addOutput(output) }
+        if DefinitiveEngine.isActive && activeMode == .pureRAW {
+            // Configure System A static photo output flags ONCE at startup (never mutated on rear lens switches).
+            if output.isAppleProRAWEnabled { output.isAppleProRAWEnabled = false }
+            if output.isFastCapturePrioritizationEnabled { output.isFastCapturePrioritizationEnabled = false }
+            if output.isResponsiveCaptureEnabled { output.isResponsiveCaptureEnabled = false }
+            if output.isZeroShutterLagEnabled { output.isZeroShutterLagEnabled = false }
+            if output.isDepthDataDeliveryEnabled { output.isDepthDataDeliveryEnabled = false }
+            if output.maxPhotoQualityPrioritization != .speed { output.maxPhotoQualityPrioritization = .speed }
+        }
         video.alwaysDiscardsLateVideoFrames = true
+        // Deliver crisp full-resolution 4:3 frames from the unbinned activeFormat (fixes 16mm/35mm preview blur!).
+        video.automaticallyConfiguresOutputBufferDimensions = false
+        video.deliversPreviewSizedOutputBuffers = false
         video.setSampleBufferDelegate(self, queue: videoQueue)
         if session.canAddOutput(video) { session.addOutput(video) }
+        if #available(iOS 26.0, *) {
+            if video.isDeferredStartEnabled {
+                video.isDeferredStartEnabled = false
+            }
+            if output.isDeferredStartSupported && !output.isDeferredStartEnabled {
+                output.isDeferredStartEnabled = true
+            }
+        }
         session.commitConfiguration()
+
+        // Pre-compute, Bayer-RAW-verify, unify, cache, and pre-configure optimal unbinned 60fps 4:3 formats
+        // across UW/Main/Tele ONCE while the session is stopped and photoOutput is attached!
+        captureEngineV9.prewarmPreviewFormats(
+            session: session,
+            inputs: cachedInputs,
+            devices: allPhysicalDevices,
+            photoOutput: output,
+            preferHighLatitudeHLG: true,
+            requireProRAW: activeMode.proRAW
+        )
+
+        // Default to 24mm (1x native Main for Definitive Bayer Burst) or 35mm (legacy), or restore user's previous preset.
+        let launchMM = DefinitiveEngine.isActive ? NativeZoomMapper.defaultFocalMM : Self.defaultFocalMM
+        let defaultStop = stops.first { abs($0.focalMM - launchMM) < 1 } ?? stops[0]
+        let initial = (stops + [front].compactMap { $0 }).first { $0.id == preferred } ?? defaultStop
+        let initialLens = initial.isFront ? PhysicalLens.main : physicalLens(for: initial.device)
+        let initialFocal = initial.isFront ? 24.0 : clampedFocalMM(initial.focalMM)
+        let resolvedTeleMM = teleMM
+
+        zoomBridgeLock.withLock { st in
+            st.teleMM = resolvedTeleMM
+            st.isFrontActive = initial.isFront
+            st.targetFocalMM = initialFocal
+            st.renderedFocalMM = initialFocal
+            st.focalLogVelocity = 0.0
+            st.initialized = true
+            st.desiredLens = initialLens
+            st.activeHardwareLens = initialLens
+            st.lastRenderedCrop = initial.isFront ? 1.0 : FocalBuckets.intraLensCrop(for: initialFocal, on: initialLens, teleMM: resolvedTeleMM)
+        }
 
         DispatchQueue.main.async {
             self.supports48mmNativeBayer = native48Bayer
@@ -3135,26 +3467,30 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.front = front
             self.minFocalMM = minF
             self.maxFocalMM = maxF
-            self.teleFocalMM = teleMM
+            self.teleFocalMM = resolvedTeleMM
+            if !initial.isFront {
+                self.focalMM = initialFocal
+            }
+            self.zoomUIStore.teleMM = resolvedTeleMM
+            self.zoomUIStore.isFrontActive = initial.isFront
+            if !initial.isFront {
+                self.zoomUIStore.focalMM = initialFocal
+            }
         }
 
-        // Default to 24mm (1x native Main for Definitive Bayer Burst) or 35mm (legacy), or restore user's previous preset.
-        let launchMM = DefinitiveEngine.isActive ? NativeZoomMapper.defaultFocalMM : Self.defaultFocalMM
-        let defaultStop = stops.first { abs($0.focalMM - launchMM) < 1 } ?? stops[0]
-        let initial = (stops + [front].compactMap { $0 }).first { $0.id == preferred } ?? defaultStop
-        use(initial)
+        use(initial, isInitialSetup: true)
         session.startRunning()
         startUnifiedGyroUpdatesIfNeeded(preferSportRate: false)
     }
 
-    private func use(_ stop: Stop, formatChanged: Bool = false, request: Int? = nil, tap: TimeInterval? = nil) {
+    private func use(_ stop: Stop, formatChanged: Bool = false, request: Int? = nil, tap: TimeInterval? = nil, isInitialSetup: Bool = false) {
         let wantsVirtual = wantsVirtualRear(for: stop)
         let device = wantsVirtual ? virtualRear! : stop.device
         let switchingDevice = input?.device != device
         let sameStop = active == stop && !formatChanged && !switchingDevice
         if sameStop {
             if wantsVirtual, (try? device.lockForConfiguration()) != nil {
-                let targetFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
+                let targetFactor = clampedVideoZoomFactor(virtualZoomFactor(forFocalMM: stop.focalMM), for: device)
                 if abs(device.videoZoomFactor - targetFactor) > 0.02 {
                     device.ramp(toVideoZoomFactor: targetFactor, withRate: 4.5)
                 }
@@ -3174,113 +3510,233 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         }
 
-        let hadOutgoingDevice = switchingDevice && (input?.device != nil)
-        var outgoingSceneEV100: Double? = nil
-        var outgoingBiasEV: Double = 0.0
-        if switchingDevice, let outgoingDev = input?.device {
-            let n = max(1.0, Double(outgoingDev.lensAperture))
-            let t = max(1e-6, outgoingDev.exposureDuration.seconds)
-            let iso = max(12.5, Double(outgoingDev.iso))
-            let rawOffset = Double(outgoingDev.exposureTargetOffset)
-            let rawBias = Double(outgoingDev.exposureTargetBias)
-            let safeOffset = rawOffset.isFinite ? max(-6.0, min(6.0, rawOffset)) : 0.0
-            let safeBias = rawBias.isFinite ? max(-4.0, min(4.0, rawBias)) : 0.0
-            if t.isFinite && t > 0 && n.isFinite && iso.isFinite {
-                let ev100 = log2((n * n) / t) - log2(iso / 100.0) + safeOffset + safeBias
-                if ev100.isFinite {
-                    outgoingSceneEV100 = max(-6.0, min(20.0, ev100))
-                }
-            }
-            if DefinitiveEngine.isActive {
-                let smoothed = meteringEngine.currentSmoothedHighlightBiasEV()
-                outgoingBiasEV = smoothed.isFinite ? smoothed : safeBias
-            } else {
-                outgoingBiasEV = safeBias
-            }
-        }
+        let switchedLens: PhysicalLens = stop.isFront ? .main : physicalLens(for: stop.device)
+        let nativeMM = stop.isFront ? 24.0 : nativeFocalMM(for: stop.device)
+        var committedGen: Int? = nil
 
         if switchingDevice || formatChanged {
             latestPreviewLock.withLock { $0 = nil }
             if let inFlight = lock.withLock({ activeMultiBatchBurst }) {
                 abortActiveMultiBatchBurst(inFlight, reason: "lens_or_format_switch")
             }
-            let new = switchingDevice ? try? AVCaptureDeviceInput(device: device) : input
-            guard let new else { return fail("Couldn't open that camera.") }
+            let new: AVCaptureDeviceInput?
+            if switchingDevice {
+                if let cached = cachedInputs[device.uniqueID] {
+                    new = cached
+                } else if let created = try? AVCaptureDeviceInput(device: device) {
+                    created.unifiedAutoExposureDefaultsEnabled = true
+                    cachedInputs[device.uniqueID] = created
+                    new = created
+                } else {
+                    new = nil
+                }
+            } else {
+                new = input
+            }
+            guard var resolvedInput = new else { return fail("Couldn't open that camera.") }
+
+            let wasFront = lock.withLock { lockedFrontActive }
+            let isRearSystemABareMetal = DefinitiveEngine.isActive
+                && !stop.isFront
+                && !wantsVirtual
+                && mode == .pureRAW
+                && !isInitialSetup
+                && !formatChanged
+                && systemAStaticPhotoOutputConfigured
+                && !wasFront
+            let userManualEV = Float(lock.withLock { _exposure })
+
+            let applyDeviceState: (AVCaptureDevice) -> Void = { dev in
+                // Single atomic lockForConfiguration() with equality-guarded writes: crisp AF/AE/AWB & zero redundant rebuilds!
+                if dev.isSmoothAutoFocusSupported {
+                    let wantSmoothAF = (dev.deviceType == .builtInTelephotoCamera)
+                    if dev.isSmoothAutoFocusEnabled != wantSmoothAF {
+                        dev.isSmoothAutoFocusEnabled = wantSmoothAF
+                    }
+                }
+                if dev.isAutoFocusRangeRestrictionSupported {
+                    let range = Self.preferredAutoFocusRangeRestriction(for: dev.deviceType)
+                    if dev.autoFocusRangeRestriction != range {
+                        dev.autoFocusRangeRestriction = range
+                    }
+                }
+                if dev.isSubjectAreaChangeMonitoringEnabled {
+                    dev.isSubjectAreaChangeMonitoringEnabled = false
+                }
+                if switchingDevice {
+                    let center = CGPoint(x: 0.5, y: 0.5)
+                    if dev.isFocusPointOfInterestSupported {
+                        dev.focusPointOfInterest = center
+                    }
+                    if dev.isExposurePointOfInterestSupported {
+                        dev.exposurePointOfInterest = center
+                    }
+                }
+                if dev.isFocusModeSupported(.continuousAutoFocus) && dev.focusMode != .continuousAutoFocus {
+                    dev.focusMode = .continuousAutoFocus
+                }
+                if dev.isExposureModeSupported(.continuousAutoExposure) && dev.exposureMode != .continuousAutoExposure {
+                    dev.exposureMode = .continuousAutoExposure
+                }
+                if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) && dev.whiteBalanceMode != .continuousAutoWhiteBalance {
+                    dev.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+                if dev.minExposureTargetBias <= dev.maxExposureTargetBias {
+                    let clampedUserEV = max(dev.minExposureTargetBias, min(dev.maxExposureTargetBias, userManualEV.isFinite ? userManualEV : 0.0))
+                    if abs(dev.exposureTargetBias - clampedUserEV) > 0.001 {
+                        dev.setExposureTargetBias(clampedUserEV, completionHandler: nil)
+                    }
+                }
+                if wantsVirtual {
+                    if dev.isVirtualDevice && dev.primaryConstituentDeviceSwitchingBehavior != .unsupported {
+                        dev.setPrimaryConstituentDeviceSwitchingBehavior(.restricted, restrictedSwitchingBehaviorConditions: [.videoZoomChanged])
+                    }
+                    let targetFactor = self.clampedVideoZoomFactor(self.virtualZoomFactor(forFocalMM: stop.focalMM), for: dev)
+                    if dev.isRampingVideoZoom { dev.cancelVideoZoomRamp() }
+                    if abs(dev.videoZoomFactor - targetFactor) > 0.001 {
+                        dev.videoZoomFactor = targetFactor
+                    }
+                } else {
+                    // CRITICAL System A rule: physical sensor ALWAYS captures at videoZoomFactor == 1.0 (or minAvailableVideoZoomFactor if Center Stage restricts it)
+                    // so 14-bit Bayer RAW stays intact for 16mm / 28mm / 35mm / 100mm (crop framed in live Metal viewfinder & DNG DefaultCrop).
+                    let targetZoom = self.clampedVideoZoomFactor(1.0, for: dev)
+                    if dev.isRampingVideoZoom { dev.cancelVideoZoomRamp() }
+                    if abs(dev.videoZoomFactor - targetZoom) > 0.001 {
+                        dev.videoZoomFactor = targetZoom
+                    }
+                }
+            }
+
+            // Drop frames arriving while beginConfiguration..commitConfiguration executes;
+            // do NOT bump generation or lockedHardwareLens until AFTER commitConfiguration() returns!
+            lock.withLock { isCommittingSwitch = true }
+
             session.beginConfiguration()
             if switchingDevice {
                 if let input { session.removeInput(input) }
-                guard session.canAddInput(new) else {
+                if !session.canAddInput(resolvedInput), let fresh = try? AVCaptureDeviceInput(device: device) {
+                    fresh.unifiedAutoExposureDefaultsEnabled = true
+                    cachedInputs[device.uniqueID] = fresh
+                    resolvedInput = fresh
+                }
+                guard session.canAddInput(resolvedInput) else {
                     if let input, session.canAddInput(input) { session.addInput(input) }
                     session.commitConfiguration()
+                    lock.withLock { isCommittingSwitch = false }
                     return fail("Couldn't open that camera.")
                 }
-                session.addInput(new)
-                input = new
+                session.addInput(resolvedInput)
+                input = resolvedInput
             }
-            // Deliver crisp preview-sized (~1440x1080 / 1920x1440) 4:3 buffers matching the Retina viewfinder
-            // instead of 12.2MP 4032x3024 video frames (~5x less memory bandwidth & GPU sampling cost,
-            // while keeping 12MP Bayer RAW AVCapturePhotoOutput 100% untouched).
-            video.automaticallyConfiguresOutputBufferDimensions = false
-            video.deliversPreviewSizedOutputBuffers = true
-            let sel = captureEngineV9.configureSessionPreviewAndGDC(
-                session: session, input: new, photoOutput: output, videoOutput: video, preferHighLatitudeHLG: true
-            )
-            lock.withLock { v9PreviewTier = sel.tier }
-            Task { @MainActor in DefinitiveEngineStatus.shared.updatePreviewTier(sel.tier) }
-            configureRaw(device, virtual: wantsVirtual)
-            if (try? device.lockForConfiguration()) != nil {
-                if device.isAutoFocusRangeRestrictionSupported {
-                    device.autoFocusRangeRestriction = Self.preferredAutoFocusRangeRestriction(for: device.deviceType)
+
+            var usedBareMetalFastPath = false
+            if isRearSystemABareMetal,
+               let fast = captureEngineV9.applyPreCachedFormatIfNeeded(
+                   input: resolvedInput,
+                   preferHighLatitudeHLG: true,
+                   requireProRAW: false,
+                   additionalLockedConfiguration: applyDeviceState
+               ) {
+                let hasBayerOnCached = output.availableRawPhotoPixelFormatTypes.contains {
+                    !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) && AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
                 }
-                if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
-                if device.deviceType == .builtInUltraWideCamera && device.isGeometricDistortionCorrectionSupported {
-                    device.isGeometricDistortionCorrectionEnabled = true
+                if hasBayerOnCached {
+                    // Bare-metal <200ms path: ZERO device.formats probe, ZERO configureRaw, ZERO videoSettings mutation!
+                    // Only update output.maxPhotoDimensions if dimensions actually differ (UW/Main/Tele are all 4032x3024).
+                    if let d12 = fast.dims12 {
+                        dims12 = d12
+                        if output.maxPhotoDimensions.width != d12.width || output.maxPhotoDimensions.height != d12.height {
+                            output.maxPhotoDimensions = d12
+                        }
+                    }
+                    lock.withLock { v9PreviewTier = fast.selection.tier }
+                    usedBareMetalFastPath = true
+                } else {
+                    Self.log.error("Bare-metal cached format on \(device.deviceType.rawValue, privacy: .public) lacked Bayer RAW; falling back to verified discovery")
+                    captureEngineV9.invalidateCachedPreviewFormat(deviceID: device.uniqueID, preferHighLatitudeHLG: true, requireProRAW: false)
                 }
-                if wantsVirtual {
-                    device.setPrimaryConstituentDeviceSwitchingBehavior(.restricted, restrictedSwitchingBehaviorConditions: [.videoZoomChanged])
-                    let targetFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
-                    if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
-                    if abs(device.videoZoomFactor - targetFactor) > 0.001 {
-                        device.videoZoomFactor = targetFactor
+            }
+            if !usedBareMetalFastPath {
+                let sel = captureEngineV9.configureSessionPreviewAndGDC(
+                    session: session,
+                    input: resolvedInput,
+                    photoOutput: output,
+                    videoOutput: video,
+                    preferHighLatitudeHLG: true,
+                    requireProRAW: mode.proRAW,
+                    mutateVideoSettings: isInitialSetup || formatChanged || stop.isFront || wasFront,
+                    additionalLockedConfiguration: applyDeviceState
+                )
+                lock.withLock { v9PreviewTier = sel.tier }
+                Task { @MainActor in DefinitiveEngineStatus.shared.updatePreviewTier(sel.tier) }
+                configureRaw(device, virtual: wantsVirtual)
+                systemAStaticPhotoOutputConfigured = DefinitiveEngine.isActive
+                    && !stop.isFront
+                    && !wantsVirtual
+                    && mode == .pureRAW
+            }
+
+            // Rear sensors deliver native landscape buffers rotated at 0ms GPU cost in vfNeutralPassthrough (no VTP stage!).
+            // Front camera retains hardware mirroring + 90deg portrait rotation.
+            if let c = video.connection(with: .video) {
+                if stop.isFront {
+                    if c.isVideoMirroringSupported {
+                        if c.automaticallyAdjustsVideoMirroring { c.automaticallyAdjustsVideoMirroring = false }
+                        if !c.isVideoMirrored { c.isVideoMirrored = true }
+                    }
+                    if c.isVideoRotationAngleSupported(90) && c.videoRotationAngle != 90 {
+                        c.videoRotationAngle = 90
                     }
                 } else {
-                    // CRITICAL System A rule: physical sensor ALWAYS captures at videoZoomFactor == 1.0
-                    // so 14-bit Bayer RAW stays intact for 16mm / 28mm / 35mm / 48mm (crop framed in live Metal viewfinder & DNG DefaultCrop).
-                    if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
-                    if abs(device.videoZoomFactor - 1.0) > 0.001 {
-                        device.videoZoomFactor = 1.0
+                    if c.isVideoMirroringSupported && c.isVideoMirrored {
+                        if c.automaticallyAdjustsVideoMirroring { c.automaticallyAdjustsVideoMirroring = false }
+                        c.isVideoMirrored = false
+                    }
+                    if c.isVideoRotationAngleSupported(0) && c.videoRotationAngle != 0 {
+                        c.videoRotationAngle = 0
                     }
                 }
-                device.unlockForConfiguration()
             }
-            if let uw = ultraWideDevice, uw != device, (try? uw.lockForConfiguration()) != nil {
-                if uw.isGeometricDistortionCorrectionSupported { uw.isGeometricDistortionCorrectionEnabled = true }
-                uw.unlockForConfiguration()
-            }
-            if hadOutgoingDevice {
-                let outgoingMM = active?.focalMM ?? lock.withLock { lockedFocalMM }
-                if !stop.isFront && !(active?.isFront ?? false) {
-                    beginPhysicalLensSwitchBridge(fromMM: outgoingMM, toMM: stop.focalMM, targetCrop: stop.crop)
-                }
-                let freezeNow = ProcessInfo.processInfo.systemUptime
-                DefinitiveGradingEngine.setLensSwitchFrozen(true, now: freezeNow)
-                lock.withLock {
-                    lensSwitchGate.begin(at: freezeNow, outgoingLuma: lastCleanPreviewMedianLuma)
-                    needsLensSwitchCrossfade = true
-                }
-            }
+
             session.commitConfiguration()
+
+            // Stamp commitEndUptime & advance generation/lockedHardwareLens strictly AFTER commitConfiguration() finishes
+            // so trailing outgoing-sensor frames can NEVER be stamped with the incoming sensor's lens/generation!
+            let commitEnd = CACurrentMediaTime()
+            let postCommitTargetMM = zoomBridgeLock.withLock { $0.targetFocalMM }
+            let postCommitMM: Double = stop.isFront
+                ? 24.0
+                : clampedFocalMM(isInitialSetup ? stop.focalMM : postCommitTargetMM)
+            let postCommitCrop: Double = (wantsVirtual || stop.isFront)
+                ? 1.0
+                : FocalBuckets.intraLensCrop(for: postCommitMM, on: switchedLens, teleMM: teleActualFocalMM)
+            let newCommittedGen: Int = lock.withLock {
+                isCommittingSwitch = false
+                commitEndUptime = commitEnd
+                generation += 1
+                _crop = postCommitCrop
+                _activeLensNativeMM = nativeMM
+                lockedHardwareLens = switchedLens
+                lockedFrontActive = stop.isFront
+                lockedActiveDevice = device
+                _usesVirtualRear = wantsVirtual
+                if !stop.isFront { lockedFocalMM = postCommitMM }
+                zoomStarted = tap
+                pendingSnapRequest = nil
+                lastFocusTap = nil
+                captureEngineV9.resetForLensOrSessionChange()
+                meteringEngine.resetForLensChange()
+                return generation
+            }
+            committedGen = newCommittedGen
+
             if wantsVirtual, !proRAWActive {
                 // Fall back to physical device for this switch without permanently destroying virtualRear!
                 return use(Stop(id: stop.id, label: stop.label, focalMM: stop.focalMM, device: stop.device, crop: max(1.0, stop.focalMM / max(nativeFocalMM(for: stop.device), 1.0))),
                            formatChanged: true, request: request, tap: tap)
             }
-            if let c = video.connection(with: .video) {
-                if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = stop.isFront }
-                if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
-            }
         } else if wantsVirtual, (try? device.lockForConfiguration()) != nil {
-            let targetFactor = virtualZoomFactor(forFocalMM: stop.focalMM)
+            let targetFactor = clampedVideoZoomFactor(virtualZoomFactor(forFocalMM: stop.focalMM), for: device)
             if abs(device.videoZoomFactor - targetFactor) > 0.02 {
                 device.ramp(toVideoZoomFactor: targetFactor, withRate: 4.5)
             }
@@ -3290,136 +3746,137 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 && !device.isGeometricDistortionCorrectionEnabled {
                 device.isGeometricDistortionCorrectionEnabled = true
             }
+            let targetZoom = clampedVideoZoomFactor(1.0, for: device)
             if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
-            if abs(device.videoZoomFactor - 1.0) > 0.001 {
-                device.videoZoomFactor = 1.0
+            if abs(device.videoZoomFactor - targetZoom) > 0.001 {
+                device.videoZoomFactor = targetZoom
             }
             device.unlockForConfiguration()
         }
 
-        let nativeMM = stop.isFront ? 24.0 : nativeFocalMM(for: stop.device)
-        let (lockedMM, curMode, supports48) = lock.withLock { (lockedFocalMM, _mode, lockSupports48mmNativeBayer) }
-        let currentMM: Double
-        if !stop.isFront, request == nil, !formatChanged, switchingDevice {
-            currentMM = DefinitiveEngine.isActive
-                ? guardrailedFocalMM(lockedMM, mode: curMode, supportsNativeBayer: supports48)
-                : lockedMM
-        } else {
-            currentMM = stop.focalMM
-        }
-        let resolvedCrop: Double = {
-            if wantsVirtual { return 1.0 }
-            let raw = max(1.0, currentMM / max(nativeMM, 1.0))
-            guard DefinitiveEngine.isActive && !stop.isFront else { return raw }
-            if stop.device == ultraWideDevice {
-                return NativeZoomMapper.ultraWideCrop(forFocalMM: currentMM)
-            }
-            if stop.device == teleDevice { return 1.0 }
-            return min(mainMaxCrop(for: curMode, supportsNativeBayer: supports48), raw)
-        }()
+        // Always read the LIVE targetFocalMM (never clobbering user drags made during commitConfiguration!).
+        let liveTargetMM = zoomBridgeLock.withLock { $0.targetFocalMM }
+        let currentMM: Double = stop.isFront
+            ? 24.0
+            : clampedFocalMM(isInitialSetup ? stop.focalMM : liveTargetMM)
+        let resolvedCrop: Double = (wantsVirtual || stop.isFront)
+            ? 1.0
+            : FocalBuckets.intraLensCrop(for: currentMM, on: switchedLens, teleMM: teleActualFocalMM)
         let resolvedStop = stop.isFront ? stop : Stop(
             id: stop.id, label: "\(Int(currentMM.rounded()))", focalMM: currentMM, device: stop.device, crop: resolvedCrop
         )
 
         active = resolvedStop
         usesVirtualRear = wantsVirtual
-        var shouldUnfreezePlanner = false
         let newGen: Int = lock.withLock {
             _crop = resolvedCrop
             _activeLensNativeMM = nativeMM
+            lockedHardwareLens = switchedLens
             lockedFrontActive = stop.isFront
             lockedActiveDevice = device
             _usesVirtualRear = wantsVirtual
             if !stop.isFront { lockedFocalMM = currentMM }
-            zoomStarted = tap
-            if switchingDevice || formatChanged {
-                generation += 1
-                pendingSnapRequest = nil
-                lastFocusTap = nil
-                // Single-arm rule: lensSwitchGate was ALREADY armed ONCE before session.commitConfiguration()
-                // when hadOutgoingDevice == true. Only reset when not switching from an outgoing device.
-                if !hadOutgoingDevice && lensSwitchGate.isActive {
-                    lensSwitchGate.reset()
-                    needsLensSwitchCrossfade = false
-                    shouldUnfreezePlanner = true
-                }
-                captureEngineV9.resetForLensOrSessionChange()
-                if hadOutgoingDevice {
-                    meteringEngine.resetForLensChange(
-                        carryingOverBiasEV: outgoingBiasEV,
-                        sceneEV100: outgoingSceneEV100
-                    )
-                } else {
-                    meteringEngine.resetForLensChange()
-                }
-                let activeLook = DefinitiveLookID.resolve(_filter) ?? .defaultLook
-                DefinitiveGradingEngine.notifyLensOrGenerationChange(newGeneration: generation, look: activeLook)
+            if committedGen == nil {
+                zoomStarted = tap
             }
-            return generation
+            return committedGen ?? generation
         }
-        setSpringTargetCrop(resolvedCrop, snap: switchingDevice || formatChanged)
-        if shouldUnfreezePlanner {
-            DefinitiveGradingEngine.setLensSwitchFrozen(false)
-            clearLensSwitchBridge()
-        }
-        if switchingDevice || formatChanged {
-            latestPreviewLock.withLock { $0 = nil }
-            // Defer prepareSettings(resolvedStop) off the critical switch path so the first incoming
-            // frame starts flowing immediately with zero pre-allocation stall.
-            queue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                guard let self, self.session.isRunning else { return }
-                let canPrepare = self.lock.withLock { self.generation == newGen && !self.isCapturingMultiBatchBurst }
-                guard canPrepare else { return }
-                self.prepareSettings(resolvedStop)
+
+        // Update ZoomRenderState hardware ownership & active generation WITHOUT ever clobbering targetFocalMM!
+        zoomBridgeLock.withLock { st in
+            let lensChanged = (st.activeHardwareLens != switchedLens)
+            st.isFrontActive = stop.isFront
+            st.usesVirtualRear = wantsVirtual
+            st.activeHardwareLens = switchedLens
+            st.activeGeneration = newGen
+            if lensChanged {
+                st.lastRenderedCrop = resolvedCrop
+            }
+            if isInitialSetup && !stop.isFront {
+                st.targetFocalMM = currentMM
+                st.renderedFocalMM = currentMM
+                st.desiredLens = switchedLens
+                st.initialized = true
             }
         }
-        let tag = DefinitiveCaptureEngine.constituentTag(for: device)
-        let decision = meteringEngine.evaluateExposure(
-            for: device,
-            constituent: tag,
-            focalMM: resolvedStop.focalMM,
-            seedWhiteBalance: !(switchingDevice || formatChanged)
-        )
-        if !lock.withLock({ isCapturingMultiBatchBurst }) {
-            meteringEngine.applyLiveMeteringPreview(
-                on: device,
-                decision: decision,
-                constituent: tag,
-                focalMM: resolvedStop.focalMM,
-                ignoreZoomFreeze: switchingDevice
-            )
+
+        // Clean center AF re-acquisition on Ultra-Wide re-entry so UW never stays parked at a stale macro lensPosition!
+        if switchingDevice && !stop.isFront && device.deviceType == .builtInUltraWideCamera,
+           device.isFocusPointOfInterestSupported,
+           device.isFocusModeSupported(.autoFocus),
+           device.isFocusModeSupported(.continuousAutoFocus) {
+            if (try? device.lockForConfiguration()) != nil {
+                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                device.focusMode = .autoFocus
+                device.unlockForConfiguration()
+            }
+            queue.asyncAfter(deadline: .now() + 0.050) { [weak self, weak device] in
+                guard let self, let device, self.session.isRunning else { return }
+                let stillActive = self.lock.withLock {
+                    self.generation == newGen && !self.isCapturingMultiBatchBurst && self.lockedActiveDevice === device
+                }
+                guard stillActive else { return }
+                if device.focusMode != .continuousAutoFocus, (try? device.lockForConfiguration()) != nil {
+                    device.focusMode = .continuousAutoFocus
+                    device.unlockForConfiguration()
+                }
+            }
         }
-        lock.withLock {
-            _bias = Float(decision.highlightBiasEV)
-            lastSystemABurstFrames = decision.burstFrameCount
-        }
-        let telemetry = meteringEngine.makeHUDTelemetry(
-            focalMM: resolvedStop.focalMM,
-            lensTag: tag.rawValue,
-            cropFactor: resolvedCrop,
-            decision: decision,
-            isProRAWFallback: proRAWActive
-        )
-        publishSystemATelemetry(telemetry, force: true)
-        publishFormat(resolvedStop)
-        let flash = output.supportedFlashModes.contains(.on)
+
         let matchedPreset = stops.first { abs($0.focalMM - resolvedStop.focalMM) < 0.6 }
-        let shouldSyncFocal = request != nil || formatChanged || switchingDevice
-        let resolvedLensTag = stop.isFront ? "FRONT" : Self.lensTag(forFocalMM: resolvedStop.focalMM, teleMM: self.teleFocalMM)
-        let resolvedLandmark = stop.isFront ? 24.0 : nearestDiscreteLandmarkMM(for: resolvedStop.focalMM)
         DispatchQueue.main.async {
             self.current = stop.isFront ? stop : matchedPreset
             self.isFrontActive = stop.isFront
-            if !stop.isFront, shouldSyncFocal { self.focalMM = resolvedStop.focalMM }
-            self.activeLensTag = resolvedLensTag
-            self.flashAvailable = flash
         }
+        // Only update front/rear flag (and initial launch focal); NEVER asynchronously overwrite rear `zoomUIStore.focalMM`!
         syncZoomUIStore(
-            focalMM: (!stop.isFront && shouldSyncFocal) ? resolvedStop.focalMM : nil,
-            lensTag: resolvedLensTag,
-            activeLandmarkMM: resolvedLandmark
+            focalMM: (isInitialSetup && !stop.isFront) ? resolvedStop.focalMM : nil,
+            isFrontActive: stop.isFront
         )
-        syncHUDStore(lensTag: resolvedLensTag, force: true)
+
+        // Defer prepareSettings, publishFormat, telemetry, and flash probe asynchronously AFTER commitConfiguration() settles!
+        let settleWork: () -> Void = { [weak self, weak device] in
+            guard let self, let device else { return }
+            guard self.lock.withLock({ self.generation == newGen }) else { return }
+            let tag = DefinitiveCaptureEngine.constituentTag(for: device)
+            let nightStack = self.lock.withLock { self.lockedNightStackEnabled }
+            let telemetry = self.meteringEngine.makeLiveHUDTelemetry(
+                for: device,
+                constituent: tag,
+                focalMM: resolvedStop.focalMM,
+                lensTag: tag.rawValue,
+                cropFactor: resolvedCrop,
+                isNightStackEnabled: nightStack,
+                isProRAWFallback: self.proRAWActive
+            )
+            self.lock.withLock {
+                self._bias = 0.0
+                self.lastSystemABurstFrames = telemetry.burstFrames
+            }
+            self.publishSystemATelemetry(telemetry, force: true)
+            self.publishFormat(resolvedStop)
+            let flash = self.output.supportedFlashModes.contains(.on)
+            DispatchQueue.main.async {
+                self.flashAvailable = flash
+            }
+        }
+        if isInitialSetup {
+            queue.async(execute: settleWork)
+        } else {
+            queue.asyncAfter(deadline: .now() + 0.05, execute: settleWork)
+        }
+
+        if switchingDevice || formatChanged {
+            latestPreviewLock.withLock { $0 = nil }
+            let prepareDelay: TimeInterval = isInitialSetup ? 0.15 : 0.25
+            queue.asyncAfter(deadline: .now() + prepareDelay) { [weak self] in
+                guard let self, self.session.isRunning else { return }
+                let isDragging = self.zoomBridgeLock.withLock { $0.isDragging }
+                let canPrepare = self.lock.withLock { self.generation == newGen && !self.isCapturingMultiBatchBurst }
+                guard canPrepare && !isDragging else { return }
+                self.prepareSettings(resolvedStop)
+            }
+        }
     }
 
     /// Safely opts into `AVCameraCalibrationData` delivery ONLY when supported by `output` AND
@@ -3432,8 +3889,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     private func prepareSettings(_ stop: Stop) {
-        // Per iOS SDK AVCapturePhotoOutput.h, setPreparedPhotoSettingsArray explicitly supports
-        // AVCapturePhotoBracketSettings + RAW captures to pre-allocate Bayer RAW + OIS buffers ahead of time.
+        // Per iOS 26.5 SDK AVCapturePhotoOutput.h:131-150, pre-warm BOTH isLensStabilizationEnabled = false and true
+        // on OIS-capable sensors so crossing the shutter OIS threshold never incurs a prepared-settings miss or JIT stall!
         if DefinitiveEngine.isActive, !stop.isFront, mode == .pureRAW, !usesVirtualRear,
            let bayerFmt = output.availableRawPhotoPixelFormatTypes.first(where: {
                !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) && AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
@@ -3443,50 +3900,53 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 && !output.isZeroShutterLagEnabled
                 && !output.isResponsiveCaptureEnabled
                 && !output.isDepthDataDeliveryEnabled
+            let dev = input?.device ?? stop.device
             let singleSettings = AVCapturePhotoSettings(rawPixelFormatType: bayerFmt)
             singleSettings.photoQualityPrioritization = .speed
-            if let d12 = dims12 { singleSettings.maxPhotoDimensions = d12 }
+            applySafeMaxPhotoDimensions(dims12, to: singleSettings, device: dev)
             singleSettings.isDepthDataDeliveryEnabled = false
             applyOptionalCalibrationDelivery(to: singleSettings)
 
             var preparedList: [AVCapturePhotoSettings] = [singleSettings]
             if bracketAllowed {
                 let batchCount = min(4, maxPerBatch)
-                let dev = input?.device ?? stop.device
                 let minD = dev.activeFormat.minExposureDuration
                 let maxD = dev.activeFormat.maxExposureDuration
-                var safeDur = CMTime(seconds: 1.0 / 250.0, preferredTimescale: 1_000_000)
-                if minD.isValid && maxD.isValid && CMTimeCompare(minD, maxD) <= 0 {
-                    safeDur = CMTimeMinimum(CMTimeMaximum(safeDur, minD), maxD)
+                if minD.isNumeric && maxD.isNumeric && CMTimeCompare(minD, maxD) <= 0
+                    && dev.activeFormat.minISO <= dev.activeFormat.maxISO {
+                    let rawDur = CMTime(seconds: 1.0 / 250.0, preferredTimescale: 1_000_000)
+                    let safeDur = CMTimeMinimum(CMTimeMaximum(rawDur, minD), maxD)
+                    let rawISO = (dev.iso.isFinite && dev.iso > 0) ? dev.iso : 100.0
+                    let safeISO = max(dev.activeFormat.minISO, min(dev.activeFormat.maxISO, rawISO))
+
+                    func makePreparedBracket(enableOIS: Bool) -> AVCapturePhotoBracketSettings {
+                        let bracketSettings: [AVCaptureBracketedStillImageSettings] = (0..<batchCount).map { _ in
+                            AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+                                exposureDuration: safeDur,
+                                iso: safeISO
+                            )
+                        }
+                        let s = AVCapturePhotoBracketSettings(
+                            rawPixelFormatType: bayerFmt,
+                            processedFormat: nil,
+                            bracketedSettings: bracketSettings
+                        )
+                        s.photoQualityPrioritization = .speed
+                        if output.isLensStabilizationDuringBracketedCaptureSupported {
+                            s.isLensStabilizationEnabled = enableOIS
+                        }
+                        applySafeMaxPhotoDimensions(dims12, to: s, device: dev)
+                        s.isDepthDataDeliveryEnabled = false
+                        applyOptionalCalibrationDelivery(to: s)
+                        return s
+                    }
+
+                    // Always pre-warm OIS-OFF fast bracket; also pre-warm OIS-ON bracket on OIS-capable sensors (Main/Tele).
+                    preparedList.append(makePreparedBracket(enableOIS: false))
+                    if output.isLensStabilizationDuringBracketedCaptureSupported {
+                        preparedList.append(makePreparedBracket(enableOIS: true))
+                    }
                 }
-                let rawISO = (dev.iso.isFinite && dev.iso > 0) ? dev.iso : 100.0
-                let safeISO = max(dev.activeFormat.minISO, min(dev.activeFormat.maxISO, rawISO))
-                let bracketSettings: [AVCaptureBracketedStillImageSettings] = (0..<batchCount).map { _ in
-                    AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
-                        exposureDuration: safeDur,
-                        iso: safeISO
-                    )
-                }
-                let s = AVCapturePhotoBracketSettings(
-                    rawPixelFormatType: bayerFmt,
-                    processedFormat: nil,
-                    bracketedSettings: bracketSettings
-                )
-                s.photoQualityPrioritization = .speed
-                if output.isLensStabilizationDuringBracketedCaptureSupported {
-                    // Pre-warm bracket OIS matching the active physical lens & current live shutter regime.
-                    let liveShutter = (dev.exposureDuration.seconds.isFinite && dev.exposureDuration.seconds > 0)
-                        ? dev.exposureDuration.seconds
-                        : safeDur.seconds
-                    s.isLensStabilizationEnabled = SystemAMeteringEngine.shouldEnableBracketOIS(
-                        shutterSec: liveShutter,
-                        constituent: DefinitiveCaptureEngine.constituentTag(for: dev)
-                    )
-                }
-                if let d12 = dims12 { s.maxPhotoDimensions = d12 }
-                s.isDepthDataDeliveryEnabled = false
-                applyOptionalCalibrationDelivery(to: s)
-                preparedList.append(s)
             }
             output.setPreparedPhotoSettingsArray(preparedList) { ok, err in
                 if ok {
@@ -3547,6 +4007,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if DefinitiveEngine.isActive && !virtual && mode == .pureRAW && d.position != .front {
             if output.isAppleProRAWEnabled { output.isAppleProRAWEnabled = false }
             proRAWActive = false
+            lock.withLock { lockedProRAWActive = false }
             let nonProRAWBayer = output.availableRawPhotoPixelFormatTypes.filter {
                 !AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) && AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
             }
@@ -3554,20 +4015,21 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if let d12 = dims12, (output.maxPhotoDimensions.width != d12.width || output.maxPhotoDimensions.height != d12.height) {
                 output.maxPhotoDimensions = d12
             }
-            if output.maxPhotoQualityPrioritization != .speed {
-                output.maxPhotoQualityPrioritization = .speed
+            // Disable ZSL/Responsive/FastCapture in reverse dependency order before setting maxPhotoQualityPrioritization = .speed.
+            if output.isFastCapturePrioritizationEnabled {
+                output.isFastCapturePrioritizationEnabled = false
             }
-            if output.isZeroShutterLagSupported && output.isZeroShutterLagEnabled {
-                output.isZeroShutterLagEnabled = false
-            }
-            if output.isResponsiveCaptureSupported && output.isResponsiveCaptureEnabled {
+            if output.isResponsiveCaptureEnabled {
                 output.isResponsiveCaptureEnabled = false
             }
-            if output.isFastCapturePrioritizationSupported && output.isFastCapturePrioritizationEnabled {
-                output.isFastCapturePrioritizationEnabled = false
+            if output.isZeroShutterLagEnabled {
+                output.isZeroShutterLagEnabled = false
             }
             if output.isDepthDataDeliveryEnabled {
                 output.isDepthDataDeliveryEnabled = false
+            }
+            if output.maxPhotoQualityPrioritization != .speed {
+                output.maxPhotoQualityPrioritization = .speed
             }
             Self.log.info("configureRaw[SystemA-Bayer] dev=\(d.deviceType.rawValue, privacy: .public) bayer=\(!nonProRAWBayer.isEmpty) fmts=\(nonProRAWBayer.map(Self.fourCC).joined(separator: ","), privacy: .public) maxBracket=\(self.output.maxBracketedCapturePhotoCount) dims12=\(self.dims12.map { "\($0.width)x\($0.height)" } ?? "nil", privacy: .public)")
             return
@@ -3584,6 +4046,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         proRAWActive = output.isAppleProRAWEnabled
             && rawTypes.contains(where: AVCapturePhotoOutput.isAppleProRAWPixelFormat)
+        lock.withLock { lockedProRAWActive = proRAWActive }
         let isExplicitBayerBurst = !proRAWActive && hasBayer && mode.bayerBurst
         let isDefinitiveBayerCapable = DefinitiveEngine.isActive && !virtual && hasBayer
             && output.maxBracketedCapturePhotoCount >= 2 && mode == .pureRAW
@@ -3593,13 +4056,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if let maximum = dims48 ?? dims12, (output.maxPhotoDimensions.width != maximum.width || output.maxPhotoDimensions.height != maximum.height) {
             output.maxPhotoDimensions = maximum
         }
-        let priority: AVCapturePhotoOutput.QualityPrioritization = (isExplicitBayerBurst && !proRAWActive) ? .speed : .quality
-        if output.maxPhotoQualityPrioritization != priority { output.maxPhotoQualityPrioritization = priority }
-        // CRITICAL iOS rule: AVCapturePhotoBracketSettings requires ZSL & Responsive Capture disabled!
-        if output.isZeroShutterLagSupported { output.isZeroShutterLagEnabled = !bayerBurstConfigured }
-        if output.isResponsiveCaptureSupported { output.isResponsiveCaptureEnabled = !bayerBurstConfigured }
         // Never allow Fast Capture Prioritization to degrade Deep Fusion / Photonic Engine optical texture!
-        if output.isFastCapturePrioritizationSupported, output.isFastCapturePrioritizationEnabled {
+        if output.isFastCapturePrioritizationEnabled {
             output.isFastCapturePrioritizationEnabled = false
         }
         // CRITICAL iOS rule: isDepthDataDeliveryEnabled MUST stay disabled for Bayer RAW bursts and 48MP formats!
@@ -3610,8 +4068,24 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             is48MPConfigured: is48MPConfigured
         )
         if output.isDepthDataDeliveryEnabled != wantsDepth {
-            output.isDepthDataDeliveryEnabled = wantsDepth
+            if !wantsDepth || output.isDepthDataDeliverySupported {
+                output.isDepthDataDeliveryEnabled = wantsDepth
+            }
         }
+        // CRITICAL iOS rule: AVCapturePhotoBracketSettings requires ZSL & Responsive Capture disabled!
+        if bayerBurstConfigured {
+            if output.isResponsiveCaptureEnabled { output.isResponsiveCaptureEnabled = false }
+            if output.isZeroShutterLagEnabled { output.isZeroShutterLagEnabled = false }
+        } else {
+            if output.isZeroShutterLagSupported && !output.isZeroShutterLagEnabled {
+                output.isZeroShutterLagEnabled = true
+            }
+            if output.isResponsiveCaptureSupported && !output.isResponsiveCaptureEnabled {
+                output.isResponsiveCaptureEnabled = true
+            }
+        }
+        let priority: AVCapturePhotoOutput.QualityPrioritization = (isExplicitBayerBurst && !proRAWActive) ? .speed : .quality
+        if output.maxPhotoQualityPrioritization != priority { output.maxPhotoQualityPrioritization = priority }
         Self.log.info("configureRaw dev=\(d.deviceType.rawValue, privacy: .public) virtual=\(virtual) bayer=\(hasBayer) proRAW=\(self.proRAWActive) maxBracket=\(self.output.maxBracketedCapturePhotoCount) bayerBurstCfg=\(bayerBurstConfigured) depthSupported=\(self.output.isDepthDataDeliverySupported) depthEnabled=\(self.output.isDepthDataDeliveryEnabled)")
         if mode.proRAW, !proRAWActive {
             Self.log.error("fallback: no ProRAW on \(d.localizedName, privacy: .public), shooting \(hasBayer ? "Bayer RAW" : "HEIC", privacy: .public)")
@@ -3628,18 +4102,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let err = n.userInfo?[AVCaptureSessionErrorKey] as? AVError
             Self.log.error("session runtime error \(err?.localizedDescription ?? "?", privacy: .public)")
             self?.latestPreviewLock.withLock { $0 = nil }
-            let shouldUnfreeze: Bool = self?.lock.withLock {
-                if self?.lensSwitchGate.isActive == true {
-                    self?.lensSwitchGate.reset()
-                    self?.needsLensSwitchCrossfade = false
-                    return true
-                }
-                return false
-            } ?? false
-            if shouldUnfreeze {
-                DefinitiveGradingEngine.setLensSwitchFrozen(false)
-            }
-            self?.clearLensSwitchBridge()
+            self?.resetZoomTransitionPhase()
             self?.queue.async {
                 if let self, let inFlight = self.lock.withLock({ self.activeMultiBatchBurst }) {
                     self.abortActiveMultiBatchBurst(inFlight, reason: "session_runtime_error")
@@ -3649,6 +4112,58 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         })
         observers.append(nc.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: nil) { [weak self] _ in
             self?.resume()
+        })
+        // Re-center AF/AE to (0.5, 0.5) ONLY when the user pans after an explicit focus tap (never during/right after
+        // capture — 2.0s cooldown absorbs manual-bracket AE settling & post-tap recoil on 100mm telephoto!).
+        observers.append(nc.addObserver(forName: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil, queue: nil) { [weak self] note in
+            guard let self else { return }
+            let notifiedDevice = note.object as? AVCaptureDevice
+            self.queue.async { [weak self] in
+                guard let self, self.session.isRunning else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let shouldReset: Bool = self.lock.withLock {
+                    guard !self.isCapturingMultiBatchBurst else { return false }
+                    guard (now - self.lastCaptureEndUptime) >= 2.0 else { return false }
+                    guard self.lastFocusTap != nil else { return false }
+                    return true
+                }
+                guard shouldReset else { return }
+                guard let dev = self.input?.device else { return }
+                if let notifiedDevice, notifiedDevice !== dev { return }
+                guard (try? dev.lockForConfiguration()) != nil else { return }
+                let center = CGPoint(x: 0.5, y: 0.5)
+                if dev.isFocusPointOfInterestSupported {
+                    let poi = dev.focusPointOfInterest
+                    let needsFocusReset = abs(poi.x - 0.5) > 0.01 || abs(poi.y - 0.5) > 0.01
+                        || (dev.isFocusModeSupported(.continuousAutoFocus) && dev.focusMode != .continuousAutoFocus)
+                    if needsFocusReset {
+                        dev.focusPointOfInterest = center
+                        if dev.isFocusModeSupported(.continuousAutoFocus) {
+                            dev.focusMode = .continuousAutoFocus
+                        }
+                    }
+                } else if dev.isFocusModeSupported(.continuousAutoFocus) && dev.focusMode != .continuousAutoFocus {
+                    dev.focusMode = .continuousAutoFocus
+                }
+                if dev.isExposurePointOfInterestSupported {
+                    let poi = dev.exposurePointOfInterest
+                    let needsExpReset = abs(poi.x - 0.5) > 0.01 || abs(poi.y - 0.5) > 0.01
+                        || (dev.isExposureModeSupported(.continuousAutoExposure) && dev.exposureMode != .continuousAutoExposure)
+                    if needsExpReset {
+                        dev.exposurePointOfInterest = center
+                        if dev.isExposureModeSupported(.continuousAutoExposure) {
+                            dev.exposureMode = .continuousAutoExposure
+                        }
+                    }
+                } else if dev.isExposureModeSupported(.continuousAutoExposure) && dev.exposureMode != .continuousAutoExposure {
+                    dev.exposureMode = .continuousAutoExposure
+                }
+                if dev.isSubjectAreaChangeMonitoringEnabled {
+                    dev.isSubjectAreaChangeMonitoringEnabled = false
+                }
+                dev.unlockForConfiguration()
+                self.lock.withLock { self.lastFocusTap = nil }
+            }
         })
     }
 
@@ -3668,18 +4183,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
 
     private func fail(_ message: String) {
-        let shouldUnfreeze: Bool = lock.withLock {
-            if lensSwitchGate.isActive {
-                lensSwitchGate.reset()
-                needsLensSwitchCrossfade = false
-                return true
-            }
-            return false
-        }
-        if shouldUnfreeze {
-            DefinitiveGradingEngine.setLensSwitchFrozen(false)
-        }
-        clearLensSwitchBridge()
+        resetZoomTransitionPhase()
         DispatchQueue.main.async { self.error = message }
     }
 
@@ -3690,12 +4194,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         return halfTan(wide) / halfTan(d)
     }
 
-    // MARK: - System A Multi-Batch Manual-Exposure Bayer Burst (4f Single-Batch / up to 24f Night Burst)
+    // MARK: - System A Multi-Batch Manual-Exposure Bayer Burst (4f Instant Default / Opt-In Night Stack)
 
-    private func setBurstCaptureProgress(_ value: Double?) {
+    private func setBurstCaptureState(active: Bool, progress: Double) {
+        let clampedProgress = active ? max(0.0, min(1.0, progress)) : 0.0
         DispatchQueue.main.async {
-            if self.burstCaptureProgress != value {
-                self.burstCaptureProgress = value
+            if self.isNightStackBurstActive != active {
+                self.isNightStackBurstActive = active
+            }
+            if self.burstCaptureProgress != clampedProgress {
+                self.burstCaptureProgress = clampedProgress
             }
         }
     }
@@ -3716,26 +4224,38 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         shutterPrePulsed: Bool = false,
         telemetry: CaptureLatencyTelemetry
     ) {
-        let claimed: Bool = lock.withLock {
-            guard !isCapturingMultiBatchBurst, activeMultiBatchBurst == nil else { return false }
+        let (claimed, nightStack): (Bool, Bool) = lock.withLock {
+            guard !isCapturingMultiBatchBurst, activeMultiBatchBurst == nil else {
+                captureReservationActive = false
+                return (false, lockedNightStackEnabled)
+            }
+            captureReservationActive = false
             isCapturingMultiBatchBurst = true
-            return true
+            return (true, lockedNightStackEnabled)
         }
         guard claimed else {
             cancelProvisional(forKey: earlySnapID)
+            updateBusy()
             return
         }
         updateBusy()
 
         // Ensure physical sensor stays at videoZoomFactor == 1.0 (required by Apple AVFoundation for Bayer RAW).
-        if abs(device.videoZoomFactor - 1.0) > 0.001, (try? device.lockForConfiguration()) != nil {
+        let safeZoom = clampedVideoZoomFactor(1.0, for: device)
+        if abs(device.videoZoomFactor - safeZoom) > 0.001, (try? device.lockForConfiguration()) != nil {
             if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
-            device.videoZoomFactor = 1.0
+            device.videoZoomFactor = safeZoom
             device.unlockForConfiguration()
         }
 
         let constituent = DefinitiveCaptureEngine.constituentTag(for: device)
-        let decision = meteringEngine.evaluateExposure(for: device, constituent: constituent, focalMM: stop.focalMM)
+        let decision = meteringEngine.evaluateExposure(
+            for: device,
+            constituent: constituent,
+            focalMM: stop.focalMM,
+            isNightStackEnabled: nightStack,
+            isShutterCapture: true
+        )
 
         let cal = DefinitiveCaptureEngine.readCalibration(
             device: device,
@@ -3788,8 +4308,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             && !output.isResponsiveCaptureEnabled
             && !output.isDepthDataDeliveryEnabled
 
-        // Single-batch 4f captures stay instant (nil progress); 8f (2x4) dark-night bursts show smooth progress ring.
-        setBurstCaptureProgress(targetFrames > maxPerBatch ? 0.08 : nil)
+        // Default 4f captures stay instant (isNightStackBurstActive = false, progress = 0.0);
+        // opt-in >4f Night Stack bursts drive the smooth amber progress ring.
+        if targetFrames > 4 {
+            setBurstCaptureState(active: true, progress: 0.08)
+        } else {
+            setBurstCaptureState(active: false, progress: 0.0)
+        }
 
         let hudTelemetry = meteringEngine.makeHUDTelemetry(
             focalMM: stop.focalMM,
@@ -3804,80 +4329,106 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
         Self.log.info("SystemA BayerBurst start lens=\(constituent.rawValue, privacy: .public) focal=\(Int(stop.focalMM.rounded()))mm crop=\(String(format: "%.2f", cropFactor))x target=\(targetFrames)f maxBatch=\(maxPerBatch) shutter=1/\(Int((1.0 / max(decision.shutterSec, 1e-5)).rounded()))s ISO=\(Int(decision.iso.rounded())) hiBias=\(String(format: "%+.2f", decision.highlightBiasEV))EV BV=\(String(format: "%.2f", decision.bv)) regime=\(decision.regimeName, privacy: .public)")
 
+        // ATOMIC ZERO-FLASH CAPTURE (iOS 26.5 SDK verified):
+        //   - Default single-batch 4f (`targetFrames <= maxPerBatch`): NEVER call `meteringEngine.lockForBurst`,
+        //     `device.setExposureModeCustom`, `device.exposureMode = .locked`, or `setWhiteBalanceModeLocked`!
+        //     Snapshot clamped `(duration, ISO)` and fire the single atomic 4f manual bracket directly on `queue` (0ms lock!).
+        //   - Opt-in `NIGHT STACK` (`targetFrames > maxPerBatch`, 12–16f): NEVER touch `exposureMode` or `whiteBalanceMode`!
+        //     Lock ONLY `device.focusMode = .locked` before Batch 1 and restore ONLY `focusMode = .continuousAutoFocus` on finish.
         telemetry.recordLockStart()
-        meteringEngine.lockForBurst(
-            device: device,
-            constituent: constituent,
-            decision: decision,
-            queue: queue,
-            useBracketManualSettings: willUseManualBracket
-        ) { [weak self] lockedDuration, lockedISO in
-            telemetry.recordLockEnd()
-            guard let self else { return }
-            guard self.session.isRunning, self.input?.device === device else {
-                self.meteringEngine.restoreAfterBurst(device: device)
-                self.lock.withLock {
-                    self.isCapturingMultiBatchBurst = false
-                    self.activeMultiBatchBurst = nil
-                }
-                self.cancelProvisional(forKey: earlySnapID)
-                self.setBurstCaptureProgress(nil)
-                self.updateBusy()
-                return
-            }
-
-            let burstID: Int64 = self.lock.withLock {
-                let id = self.nextMultiBatchBurstID
-                self.nextMultiBatchBurstID += 1
-                return id
-            }
-            let burst = MultiBatchBayerBurst(
-                burstID: burstID,
-                totalTargetFrames: targetFrames,
-                maxPerBatch: maxPerBatch,
-                bayerFormat: bayerFormat,
-                lockedDuration: lockedDuration,
-                lockedISO: lockedISO,
-                decision: decision,
-                constituent: constituent,
-                cropFactor: cropFactor,
-                focalMM: stop.focalMM,
-                lensTag: constituent.rawValue,
-                aperture: aperture,
-                lensPosition: lensPos,
-                afWaitMs: afWaitMs,
-                afSettled: afSettled,
-                world: world,
-                filter: filter,
-                exposure: exposure,
-                padTone: padTone,
-                padColor: padColor,
-                orientation: orientation,
-                focusPoint: focusPt,
-                pressed: pressed,
-                generation: curGen,
-                previewTier: previewTier,
-                device: device,
-                earlySnapID: earlySnapID,
-                shutterPulsed: shutterPrePulsed,
-                telemetry: telemetry
-            )
-            self.lock.withLock {
-                self.activeMultiBatchBurst = burst
-                if let earlyID = earlySnapID {
-                    if let readyPreview = self.shutterPreviews.removeValue(forKey: earlyID) {
-                        burst.preview = readyPreview
-                    }
-                    if let readyDiag = self.diagnosticFrames.removeValue(forKey: earlyID) {
-                        burst.diagnosticFrame = readyDiag
-                    }
-                    if burst.preview == nil || (Diagnostics.enabled && burst.diagnosticFrame == nil) {
-                        self.multiBatchIDMap[earlyID] = burst
-                    }
-                }
-            }
-            self.fireNextBayerBatch(burst)
+        let fmtMinDur = device.activeFormat.minExposureDuration
+        let fmtMaxDur = device.activeFormat.maxExposureDuration
+        var clampedDur = CMTimeMakeWithSeconds(max(1e-5, decision.shutterSec), preferredTimescale: 1_000_000)
+        if fmtMinDur.isNumeric && fmtMaxDur.isNumeric && CMTimeCompare(fmtMinDur, fmtMaxDur) <= 0 {
+            clampedDur = CMTimeMinimum(CMTimeMaximum(clampedDur, fmtMinDur), fmtMaxDur)
         }
+        let clampedISO = max(device.activeFormat.minISO, min(device.activeFormat.maxISO, decision.iso))
+        // Always lock current lens position on Telephoto (even 4f brackets!) and multi-batch Night Stack bursts
+        // so OIS/AE transients during capture never trigger post-capture Telephoto defocus!
+        let lockFocusOnly = (constituent == .tele) || (willUseManualBracket && (targetFrames > maxPerBatch))
+
+        if lockFocusOnly,
+           device.isFocusModeSupported(.locked),
+           (try? device.lockForConfiguration()) != nil {
+            if device.isLockingFocusWithCustomLensPositionSupported {
+                device.setFocusModeLocked(lensPosition: AVCaptureDevice.currentLensPosition, completionHandler: nil)
+            } else if device.focusMode != .locked {
+                device.focusMode = .locked
+            }
+            device.unlockForConfiguration()
+        }
+        telemetry.recordLockEnd()
+
+        guard self.session.isRunning, self.input?.device === device else {
+            if lockFocusOnly, self.input?.device === device,
+               device.isFocusModeSupported(.continuousAutoFocus),
+               device.focusMode != .continuousAutoFocus,
+               (try? device.lockForConfiguration()) != nil {
+                device.focusMode = .continuousAutoFocus
+                device.unlockForConfiguration()
+            }
+            self.lock.withLock {
+                self.isCapturingMultiBatchBurst = false
+                self.activeMultiBatchBurst = nil
+            }
+            self.cancelProvisional(forKey: earlySnapID)
+            self.setBurstCaptureState(active: false, progress: 0.0)
+            self.updateBusy()
+            return
+        }
+
+        let burstID: Int64 = self.lock.withLock {
+            let id = self.nextMultiBatchBurstID
+            self.nextMultiBatchBurstID += 1
+            return id
+        }
+        let burst = MultiBatchBayerBurst(
+            burstID: burstID,
+            totalTargetFrames: targetFrames,
+            maxPerBatch: maxPerBatch,
+            bayerFormat: bayerFormat,
+            lockedDuration: clampedDur,
+            lockedISO: clampedISO,
+            decision: decision,
+            constituent: constituent,
+            cropFactor: cropFactor,
+            focalMM: stop.focalMM,
+            lensTag: constituent.rawValue,
+            aperture: aperture,
+            lensPosition: lensPos,
+            afWaitMs: afWaitMs,
+            afSettled: afSettled,
+            world: world,
+            filter: filter,
+            exposure: exposure,
+            padTone: padTone,
+            padColor: padColor,
+            orientation: orientation,
+            focusPoint: focusPt,
+            pressed: pressed,
+            generation: curGen,
+            previewTier: previewTier,
+            device: device,
+            earlySnapID: earlySnapID,
+            shutterPulsed: shutterPrePulsed,
+            telemetry: telemetry,
+            lockFocusOnly: lockFocusOnly
+        )
+        self.lock.withLock {
+            self.activeMultiBatchBurst = burst
+            if let earlyID = earlySnapID {
+                if let readyPreview = self.shutterPreviews.removeValue(forKey: earlyID) {
+                    burst.preview = readyPreview
+                }
+                if let readyDiag = self.diagnosticFrames.removeValue(forKey: earlyID) {
+                    burst.diagnosticFrame = readyDiag
+                }
+                if burst.preview == nil || (Diagnostics.enabled && burst.diagnosticFrame == nil) {
+                    self.multiBatchIDMap[earlyID] = burst
+                }
+            }
+        }
+        self.fireNextBayerBatch(burst)
     }
 
     private func fireNextBayerBatch(_ burst: MultiBatchBayerBurst) {
@@ -3890,11 +4441,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             return
         }
 
-        // Guarantee hardware focus remains locked across Frame 0 and every chained multi-batch bracket
-        // until restoreAfterBurst runs after the final sensor readout.
-        if burst.device.isFocusModeSupported(.locked), burst.device.focusMode != .locked,
+        // For chained >4f Night Stack bursts ONLY, keep focus locked across chained brackets without touching AE/AWB.
+        if burst.lockFocusOnly,
+           burst.device.isFocusModeSupported(.locked),
+           burst.device.focusMode != .locked,
            (try? burst.device.lockForConfiguration()) != nil {
-            burst.device.focusMode = .locked
+            if burst.device.isLockingFocusWithCustomLensPositionSupported {
+                burst.device.setFocusModeLocked(lensPosition: AVCaptureDevice.currentLensPosition, completionHandler: nil)
+            } else {
+                burst.device.focusMode = .locked
+            }
             burst.device.unlockForConfiguration()
         }
 
@@ -3927,12 +4483,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             )
             s.photoQualityPrioritization = .speed
             if output.isLensStabilizationDuringBracketedCaptureSupported {
-                s.isLensStabilizationEnabled = SystemAMeteringEngine.shouldEnableBracketOIS(
+                s.isLensStabilizationEnabled = Self.shouldEnableBracketOISForCapture(
                     shutterSec: burst.lockedDuration.seconds,
                     constituent: burst.constituent
                 )
             }
-            if let d12 = dims12 { s.maxPhotoDimensions = d12 }
+            applySafeMaxPhotoDimensions(dims12, to: s, device: burst.device)
             s.isDepthDataDeliveryEnabled = false
             applyOptionalCalibrationDelivery(to: s)
             settings = s
@@ -3940,7 +4496,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             actualBatchCount = 1
             let s = AVCapturePhotoSettings(rawPixelFormatType: burst.bayerFormat)
             s.photoQualityPrioritization = .speed
-            if let d12 = dims12 { s.maxPhotoDimensions = d12 }
+            applySafeMaxPhotoDimensions(dims12, to: s, device: burst.device)
             s.isDepthDataDeliveryEnabled = false
             applyOptionalCalibrationDelivery(to: s)
             settings = s
@@ -4007,7 +4563,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let frameGyro = meteringEngine.integratedGyroRate(from: tStart, to: tEnd)
         let photoCalibration = photo.cameraCalibrationData
 
-        let (progressUpdate, fallbackRestoreDevice): (Double?, AVCaptureDevice?)
+        let progressUpdate: Double?
         if error == nil, let pb = photo.pixelBuffer {
             // Defer ~20MB photo.fileDataRepresentation() OFF AVFoundation's photo delegate queue so frame 0
             // NEVER stalls frames 1, 2, 3! Retain the immutable AVCapturePhoto and flatten on systemAFinalizeQueue.
@@ -4021,7 +4577,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 iso: burst.lockedISO,
                 timestamp: tEnd
             )
-            (progressUpdate, fallbackRestoreDevice) = lock.withLock {
+            progressUpdate = lock.withLock {
                 burst.batchReceivedCounts[id, default: 0] += 1
                 if burst.referencePhoto == nil {
                     burst.referencePhoto = photo
@@ -4034,53 +4590,34 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 if burst.firstFrameDims == nil, let dims { burst.firstFrameDims = dims }
                 if burst.firstFrameExif == nil, let exif { burst.firstFrameExif = exif }
 
-                let receivedInBatch = burst.batchReceivedCounts[id] ?? 0
-                let expectedInBatch = burst.batchExpectedCounts[id] ?? 1
-                var restoreDev: AVCaptureDevice? = nil
-                if burst.remainingFramesToFire == 0 && receivedInBatch >= expectedInBatch && !burst.exposureRestored {
-                    burst.exposureRestored = true
-                    isCapturingMultiBatchBurst = false
-                    restoreDev = burst.device
+                // Keep `isCapturingMultiBatchBurst` armed until `didFinishCaptureFor` of the final batch!
+                if burst.totalTargetFrames > 4 && !burst.finalized && !burst.abortedEarly {
+                    return max(0.08, min(1.0, Double(burst.collectedFrames.count) / Double(max(1, burst.totalTargetFrames))))
                 }
-                let prog: Double?
-                if restoreDev != nil {
-                    prog = nil
-                } else if burst.totalTargetFrames > burst.maxPerBatch && !burst.exposureRestored && !burst.finalized {
-                    prog = max(0.08, min(1.0, Double(burst.collectedFrames.count) / Double(max(1, burst.totalTargetFrames))))
-                } else {
-                    prog = nil
-                }
-                return (prog, restoreDev)
+                return nil
             }
         } else {
             Self.log.error("SystemA BayerBurst frame error uid=\(id) idx=\(frameIdxInBatch): \(error?.localizedDescription ?? "nil pixelBuffer", privacy: .public)")
-            (progressUpdate, fallbackRestoreDevice) = lock.withLock {
+            lock.withLock {
                 burst.batchReceivedCounts[id, default: 0] += 1
-                let receivedInBatch = burst.batchReceivedCounts[id] ?? 0
-                let expectedInBatch = burst.batchExpectedCounts[id] ?? 1
-                if burst.remainingFramesToFire == 0 && receivedInBatch >= expectedInBatch && !burst.exposureRestored {
-                    burst.exposureRestored = true
-                    isCapturingMultiBatchBurst = false
-                    return (nil, burst.device)
-                }
-                return (nil, nil)
             }
+            progressUpdate = nil
         }
-        if let dev = fallbackRestoreDevice {
-            queue.async { [weak self] in
-                guard let self else { return }
-                guard !self.lock.withLock({ self.isCapturingMultiBatchBurst }) else { return }
-                self.meteringEngine.restoreAfterBurst(device: dev)
-            }
-            setBurstCaptureProgress(nil)
-            updateBusy()
-        } else if let progressUpdate {
-            setBurstCaptureProgress(progressUpdate)
+        if let progressUpdate {
+            setBurstCaptureState(active: true, progress: progressUpdate)
         }
     }
 
     private func abortActiveMultiBatchBurst(_ burst: MultiBatchBayerBurst, reason: String) {
         let shouldFinish = lock.withLock { () -> Bool in
+            // Record all in-flight batch uniqueIDs so late AVFoundation `didFinishCaptureFor(..., error:)`
+            // callbacks after abort NEVER fall through and pop a spurious "couldn't be captured" alert.
+            for uid in burst.allBatchUniqueIDs {
+                abortedMultiBatchIDs.insert(uid)
+            }
+            for uid in burst.activeBatchUniqueIDs {
+                abortedMultiBatchIDs.insert(uid)
+            }
             guard !burst.finalized else { return false }
             burst.abortedEarly = true
             burst.remainingFramesToFire = 0
@@ -4102,13 +4639,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             logicalID: Int64,
             firstDims: CMVideoDimensions?,
             firstExif: [String: Any]?,
-            shouldRestoreExposure: Bool
+            shouldRestoreExposure: Bool,
+            wasAbortedEarly: Bool
         )? = lock.withLock {
             guard !burst.finalized else { return nil }
             burst.finalized = true
             let needRestore = !burst.exposureRestored
             burst.exposureRestored = true
             isCapturingMultiBatchBurst = false
+            lastCaptureEndUptime = ProcessInfo.processInfo.systemUptime
             if activeMultiBatchBurst === burst { activeMultiBatchBurst = nil }
             for uid in burst.allBatchUniqueIDs {
                 multiBatchIDMap.removeValue(forKey: uid)
@@ -4126,30 +4665,51 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let refPhoto = burst.referencePhoto
             let refIdx = burst.referenceFrameIndex ?? 0
             let refCal = burst.referenceCalibrationData ?? refPhoto?.cameraCalibrationData
+            let collected = burst.collectedFrames
+            let wasAborted = burst.abortedEarly
+            burst.collectedFrames.removeAll(keepingCapacity: false)
             burst.referencePhoto = nil
             burst.referenceCalibrationData = nil
-            return (burst.collectedFrames, refPhoto, refIdx, refCal, prev, diag, logicalID, burst.firstFrameDims, burst.firstFrameExif, needRestore)
+            return (collected, refPhoto, refIdx, refCal, prev, diag, logicalID, burst.firstFrameDims, burst.firstFrameExif, needRestore, wasAborted)
         }
         guard let snapshot else { return }
 
-        // Idempotently restore live viewfinder AE/AWB/AF on camera queue if not already restored on final sensor readout.
-        if snapshot.shouldRestoreExposure {
-            meteringEngine.restoreAfterBurst(device: burst.device)
+        // Hold focus .locked for 220ms after Telephoto / multi-batch burst finishes so live AE & OIS transients
+        // settle cleanly before restoring .continuousAutoFocus (eliminates 100mm post-capture defocus!).
+        if burst.lockFocusOnly && snapshot.shouldRestoreExposure {
+            let targetDevice = burst.device
+            let burstGen = burst.generation
+            queue.asyncAfter(deadline: .now() + 0.22) { [weak self, weak targetDevice] in
+                guard let self, let targetDevice, self.session.isRunning, self.input?.device === targetDevice else { return }
+                let canRestore = self.lock.withLock {
+                    self.generation == burstGen && !self.isCapturingMultiBatchBurst
+                }
+                guard canRestore else { return }
+                if targetDevice.isFocusModeSupported(.continuousAutoFocus),
+                   targetDevice.focusMode != .continuousAutoFocus,
+                   (try? targetDevice.lockForConfiguration()) != nil {
+                    targetDevice.focusMode = .continuousAutoFocus
+                    targetDevice.unlockForConfiguration()
+                }
+            }
         }
-        setBurstCaptureProgress(nil)
-        updateBusy()
+        setBurstCaptureState(active: false, progress: 0.0)
 
         guard !snapshot.frames.isEmpty, snapshot.referencePhoto != nil else {
             cancelProvisional(forKey: burst.earlySnapID, fallbackKey: burst.primaryUniqueID)
-            fail("The photo couldn't be captured. Try again.")
+            if !snapshot.wasAbortedEarly {
+                fail("The photo couldn't be captured. Try again.")
+            }
+            updateBusy()
             return
         }
         guard onCapture != nil || onFinalizeProvisionalCapture != nil else {
             cancelProvisional(forKey: burst.earlySnapID, fallbackKey: burst.primaryUniqueID)
+            updateBusy()
             return
         }
 
-        let frames = snapshot.frames
+        var mergeFramesStorage: [BayerBurstEngine.RawFrame]? = snapshot.frames
         var refPhotoBox: AVCapturePhoto? = snapshot.referencePhoto
         let refIdx = snapshot.referenceFrameIndex
         let logicalID = snapshot.logicalID
@@ -4172,7 +4732,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             calibrationReferenceDimensions: calRefDims
         )
 
-        lock.withLock { _ = writing.insert(logicalID) }
+        // Increment bounded background merge counter and IMMEDIATELY re-arm shutter (when inFlightMergeCount < maxInFlightMerges)!
+        lock.withLock {
+            inFlightMergeCount += 1
+            _ = writing.insert(logicalID)
+        }
         updateBusy()
 
         // Run deferred DNG serialization + patch/mergeV2 + finalization on dedicated serial `.utility` queue
@@ -4180,50 +4744,54 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         systemAFinalizeQueue.async { [weak self] in
             guard let self else { return }
             defer {
-                self.lock.withLock { _ = self.writing.remove(logicalID) }
+                self.lock.withLock {
+                    self.inFlightMergeCount = max(0, self.inFlightMergeCount - 1)
+                    _ = self.writing.remove(logicalID)
+                }
                 self.updateBusy()
             }
 
-            let refDNG: Data? = autoreleasepool {
-                let data = refPhotoBox?.fileDataRepresentation()
-                refPhotoBox = nil
-                return data
-            }
-            guard let refDNG, refIdx >= 0, refIdx < frames.count else {
-                self.cancelProvisional(forKey: burst.earlySnapID, fallbackKey: burst.primaryUniqueID)
-                self.fail("The photo couldn't be captured. Try again.")
-                return
-            }
-
             let mergeStart = ProcessInfo.processInfo.systemUptime
-            let mergeResult: BayerBurstEngine.MergeResult?
-            if frames.count == 1 {
-                mergeResult = autoreleasepool {
-                    BayerBurstEngine.patchDNGMetadataOnly(
+            let mergeOutcome: (result: BayerBurstEngine.MergeResult?, missingRef: Bool) = autoreleasepool {
+                let refDNG = refPhotoBox?.fileDataRepresentation()
+                refPhotoBox = nil
+                guard let refDNG, var frames = mergeFramesStorage, refIdx >= 0, refIdx < frames.count else {
+                    mergeFramesStorage = nil
+                    return (nil, true)
+                }
+                let res: BayerBurstEngine.MergeResult?
+                if frames.count == 1 {
+                    res = BayerBurstEngine.patchDNGMetadataOnly(
                         referenceDNG: refDNG,
                         metadata: mergeMeta,
                         referenceGyroRadPerSec: max(0.0, frames[0].gyroRadPerSec),
                         pixelBuffer: frames[0].pixelBuffer
                     )
+                } else {
+                    let f0 = frames[refIdx]
+                    frames[refIdx] = BayerBurstEngine.RawFrame(
+                        pixelBuffer: f0.pixelBuffer,
+                        dngData: refDNG,
+                        gyroRadPerSec: f0.gyroRadPerSec,
+                        exposureDurationSec: f0.exposureDurationSec,
+                        iso: f0.iso,
+                        timestamp: f0.timestamp
+                    )
+                    res = BayerBurstEngine.mergeV2(frames: frames, metadata: mergeMeta)
                 }
-            } else {
-                var mergeFrames = frames
-                let f0 = mergeFrames[refIdx]
-                mergeFrames[refIdx] = BayerBurstEngine.RawFrame(
-                    pixelBuffer: f0.pixelBuffer,
-                    dngData: refDNG,
-                    gyroRadPerSec: f0.gyroRadPerSec,
-                    exposureDurationSec: f0.exposureDurationSec,
-                    iso: f0.iso,
-                    timestamp: f0.timestamp
-                )
-                mergeResult = autoreleasepool {
-                    BayerBurstEngine.mergeV2(frames: mergeFrames, metadata: mergeMeta)
-                }
+                // Immediately release all RAW CVPixelBuffer / IOSurface handles right after mergeV2!
+                frames.removeAll(keepingCapacity: false)
+                mergeFramesStorage = nil
+                return (res, false)
             }
             let mergeMs = (ProcessInfo.processInfo.systemUptime - mergeStart) * 1000.0
 
-            guard let result = mergeResult else {
+            if mergeOutcome.missingRef {
+                self.cancelProvisional(forKey: burst.earlySnapID, fallbackKey: burst.primaryUniqueID)
+                self.fail("The photo couldn't be captured. Try again.")
+                return
+            }
+            guard let result = mergeOutcome.result else {
                 self.cancelProvisional(forKey: burst.earlySnapID, fallbackKey: burst.primaryUniqueID)
                 self.fail("The photo couldn't be merged. Try again.")
                 return
@@ -4422,34 +4990,20 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
         let now = ProcessInfo.processInfo.systemUptime
         let id = resolvedSettings.uniqueID
-        let (isMultiBatch, restoreDevice): (Bool, AVCaptureDevice?) = lock.withLock {
-            guard let burst = multiBatchIDMap[id] else { return (false, nil) }
+        let isMultiBatch: Bool = lock.withLock {
+            guard let burst = multiBatchIDMap[id] else {
+                return abortedMultiBatchIDs.contains(id)
+            }
             burst.exposureEndTimes[id] = now
             burst.batchFrameEndTimes[id, default: []].append(now)
-            // didCapturePhotoFor fires ONCE per AVCapturePhotoBracketSettings request when hardware sensor
-            // readout completes (capturingStillImage YES -> NO). As soon as the final batch finishes sensor
-            // readout (remainingFramesToFire == 0), immediately unfreeze the live 60fps viewfinder and restore
-            // continuous AE/AWB/AF BEFORE didFinishProcessingPhoto / DNG serialization / mergeV2!
             if burst.remainingFramesToFire == 0 {
                 burst.telemetry.recordBracketEnd(at: now, frameCount: burst.totalTargetFrames)
-                if !burst.exposureRestored {
-                    burst.exposureRestored = true
-                    isCapturingMultiBatchBurst = false
-                    return (true, burst.device)
-                }
             }
-            return (true, nil)
+            // Keep `isCapturingMultiBatchBurst = true` until `didFinishCaptureFor` of the final batch so
+            // back-to-back taps, focus(at:), prepareSettings, and live metering NEVER collide with AVFoundation.
+            return true
         }
         if isMultiBatch {
-            if let dev = restoreDevice {
-                queue.async { [weak self] in
-                    guard let self else { return }
-                    guard !self.lock.withLock({ self.isCapturingMultiBatchBurst }) else { return }
-                    self.meteringEngine.restoreAfterBurst(device: dev)
-                }
-                setBurstCaptureProgress(nil)
-                updateBusy()
-            }
             return
         }
         if let request = lock.withLock({ sensorTimes[id] = now; return pending[id] }) {
@@ -4500,6 +5054,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let callback = ProcessInfo.processInfo.systemUptime
         if let burst = lock.withLock({ multiBatchIDMap[id] }) {
             handleMultiBatchBayerFrame(id: id, burst: burst, photo: photo, error: error, callback: callback)
+            return
+        }
+        if lock.withLock({ abortedMultiBatchIDs.contains(id) }) {
             return
         }
         let (request, sensor) = lock.withLock { (pending[id], sensorTimes[id]) }
@@ -4888,41 +5445,22 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 guard let self else { return }
                 let liveGyro = self.meteringEngine.currentGyroRadPerSec()
                 let sessionRunning = self.session.isRunning
-                let (remaining, collectedCount, shouldAbort, alreadyFinalized, needImmediateRestore) = self.lock.withLock { () -> (Int, Int, Bool, Bool, Bool) in
-                    if burst.finalized { return (0, burst.collectedFrames.count, false, true, false) }
+                let (remaining, collectedCount, shouldAbort, alreadyFinalized) = self.lock.withLock { () -> (Int, Int, Bool, Bool) in
+                    if burst.finalized { return (0, burst.collectedFrames.count, false, true) }
                     if burst.remainingFramesToFire > 0 && liveGyro > 0.65 && burst.collectedFrames.count >= 2 {
                         burst.abortedEarly = true
                         burst.remainingFramesToFire = 0
-                        let restore = !burst.exposureRestored
-                        burst.exposureRestored = true
-                        self.isCapturingMultiBatchBurst = false
-                        return (0, burst.collectedFrames.count, true, false, restore)
+                        return (0, burst.collectedFrames.count, true, false)
                     }
                     if error != nil {
-                        // Cleanly finalize whatever frames were already captured (e.g. mid-burst transient error
-                        // during a 16-24f night burst) instead of hanging or dropping captured frames.
+                        // Cleanly finalize whatever frames were already captured instead of hanging or dropping frames.
                         burst.abortedEarly = true
                         burst.remainingFramesToFire = 0
-                        let restore = !burst.exposureRestored
-                        burst.exposureRestored = true
-                        self.isCapturingMultiBatchBurst = false
-                        return (0, burst.collectedFrames.count, true, false, restore)
+                        return (0, burst.collectedFrames.count, true, false)
                     }
-                    let rem = burst.remainingFramesToFire
-                    if rem == 0 || !sessionRunning {
-                        let restore = !burst.exposureRestored
-                        burst.exposureRestored = true
-                        self.isCapturingMultiBatchBurst = false
-                        return (rem, burst.collectedFrames.count, false, false, restore)
-                    }
-                    return (rem, burst.collectedFrames.count, false, false, false)
+                    return (burst.remainingFramesToFire, burst.collectedFrames.count, false, false)
                 }
                 guard !alreadyFinalized else { return }
-                // Guarantee live AE/AWB/AF & 60fps viewfinder restore immediately on camera queue BEFORE finishMultiBatchBayerBurst / mergeV2!
-                if needImmediateRestore {
-                    self.meteringEngine.restoreAfterBurst(device: burst.device)
-                    self.setBurstCaptureProgress(nil)
-                }
                 if shouldAbort {
                     burst.telemetry.recordBracketEnd(at: burst.exposureEndTimes[id] ?? ProcessInfo.processInfo.systemUptime, frameCount: collectedCount, onlyIfUnset: true)
                     Self.log.notice("SystemA BayerBurst early-abort (gyro=\(String(format: "%.2f", liveGyro)) rad/s, collected=\(collectedCount)/\(burst.totalTargetFrames))")
@@ -4936,7 +5474,19 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
             return
         }
+        // Consume any late AVFoundation completion callback from an already-aborted multi-batch burst
+        // (e.g., lens switch mid-capture) without falling through to the generic error alert!
+        if lock.withLock({
+            let removed = abortedMultiBatchIDs.remove(id) != nil
+            if removed { lastCaptureEndUptime = ProcessInfo.processInfo.systemUptime }
+            return removed
+        }) {
+            Self.log.debug("SystemA BayerBurst consumed late didFinishCaptureFor callback for aborted uid=\(id)")
+            updateBusy()
+            return
+        }
         let (pendingReq, sensor, unfinishedBurst, unfinishedPaired) = lock.withLock { () -> (Pending?, TimeInterval?, BayerBurstGroup?, PairedCaptureBuffer?) in
+            lastCaptureEndUptime = ProcessInfo.processInfo.systemUptime
             let req = pending[id]
             let sens = sensorTimes[id]
             pending[id] = nil
@@ -4990,109 +5540,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
     // MARK: - Zero-Copy Live Filtered Viewfinder (Metal GPU)
 
-    /// Samples a lightweight 16x12 strided grid (~192 pixels, < 0.05 ms CPU) from plane 0 of
-    /// 8-bit/10-bit bi-planar YUV or 32BGRA buffers and converts median signal luma to normalized
-    /// linear `[0, 1]` luminance (accounting for video/full range and HLG/Rec.709/sRGB transfer)
-    /// so `LensSwitchConvergenceGate` compares incoming vs. outgoing lens brightness in EV stops.
-    private static func estimateBufferMedianLuma(_ pb: CVPixelBuffer) -> Double? {
-        let enc = VideoColorEncodingV9(pixelBuffer: pb)
-        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
-        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-
-        let planar = (enc.isBiPlanarYUV == 1) && CVPixelBufferGetPlaneCount(pb) >= 1
-        let w = planar ? CVPixelBufferGetWidthOfPlane(pb, 0) : CVPixelBufferGetWidth(pb)
-        let h = planar ? CVPixelBufferGetHeightOfPlane(pb, 0) : CVPixelBufferGetHeight(pb)
-        guard w >= 16, h >= 12,
-              let base = planar ? CVPixelBufferGetBaseAddressOfPlane(pb, 0) : CVPixelBufferGetBaseAddress(pb) else {
-            return nil
-        }
-        let bpr = planar ? CVPixelBufferGetBytesPerRowOfPlane(pb, 0) : CVPixelBufferGetBytesPerRow(pb)
-        let cols = 16
-        let rows = 12
-        var samples = [Double]()
-        samples.reserveCapacity(cols * rows)
-
-        if planar {
-            if enc.bitDepth == 10 {
-                guard bpr >= w * 2 else { return nil }
-                for r in 0..<rows {
-                    let sy = (h * (2 * r + 1)) / (2 * rows)
-                    let rowPtr = base.advanced(by: sy * bpr).assumingMemoryBound(to: UInt16.self)
-                    for c in 0..<cols {
-                        let sx = (w * (2 * c + 1)) / (2 * cols)
-                        var yv = Double(rowPtr[sx]) / 65535.0
-                        if enc.range == .video {
-                            yv = max(0.0, (yv - 64.0 / 1023.0) * (1023.0 / 876.0))
-                        }
-                        samples.append(min(1.0, max(0.0, yv)))
-                    }
-                }
-            } else {
-                guard bpr >= w else { return nil }
-                for r in 0..<rows {
-                    let sy = (h * (2 * r + 1)) / (2 * rows)
-                    let rowPtr = base.advanced(by: sy * bpr).assumingMemoryBound(to: UInt8.self)
-                    for c in 0..<cols {
-                        let sx = (w * (2 * c + 1)) / (2 * cols)
-                        var yv = Double(rowPtr[sx]) / 255.0
-                        if enc.range == .video {
-                            yv = max(0.0, (yv - 16.0 / 255.0) * (255.0 / 219.0))
-                        }
-                        samples.append(min(1.0, max(0.0, yv)))
-                    }
-                }
-            }
-        } else if enc.pixelFormat == kCVPixelFormatType_32BGRA {
-            guard bpr >= w * 4 else { return nil }
-            for r in 0..<rows {
-                let sy = (h * (2 * r + 1)) / (2 * rows)
-                let rowPtr = base.advanced(by: sy * bpr).assumingMemoryBound(to: UInt8.self)
-                for c in 0..<cols {
-                    let sx = (w * (2 * c + 1)) / (2 * cols)
-                    let idx = sx * 4
-                    let b = Double(rowPtr[idx]) / 255.0
-                    let g = Double(rowPtr[idx + 1]) / 255.0
-                    let red = Double(rowPtr[idx + 2]) / 255.0
-                    let yv = 0.2126 * red + 0.7152 * g + 0.0722 * b
-                    samples.append(min(1.0, max(0.0, yv)))
-                }
-            }
-        } else {
-            return nil
-        }
-
-        guard !samples.isEmpty else { return nil }
-        samples.sort()
-        let mid = samples.count / 2
-        let medSig = (samples.count % 2 == 0)
-            ? 0.5 * (samples[mid - 1] + samples[mid])
-            : samples[mid]
-
-        let x = max(0.0, min(1.0, medSig))
-        let linearLuma: Double
-        switch enc.transfer {
-        case .linear:
-            linearLuma = x
-        case .rec709:
-            linearLuma = x < 0.081 ? (x / 4.5) : pow((x + 0.099) / 1.099, 1.0 / 0.45)
-        case .hlg:
-            let a = 0.17883277, b = 0.28466892, c = 0.55991073
-            let s = x <= 0.5 ? (x * x) / 3.0 : (exp((x - c) / a) + b) / 12.0
-            linearLuma = s * 1.2
-        case .sRGB:
-            linearLuma = x <= 0.04045 ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4)
-        }
-        guard linearLuma.isFinite else { return nil }
-        return min(1.0, max(0.0, linearLuma))
-    }
-
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === audioOutput {
             if lock.withLock({ recordingActive }) { recorder.appendAudio(sb) }
             return
         }
         guard !paused, let onFrame, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+        let arrivalNow = CACurrentMediaTime()
         let now = ProcessInfo.processInfo.systemUptime
+        let framePTSRaw = CMSampleBufferGetPresentationTimeStamp(sb).seconds
         if now - previewReport >= 5 {
             Self.log.debug("preview drops \(self.previewDrops) in \(now - self.previewReport) s, footprint \(Look.footprintMB()) MB")
             previewReport = now
@@ -5109,46 +5565,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             return
         }
 
-        let (k, bias, ev, filter, padTone, padColor, generation, lastZoom, frontActive, liveFocalMM, activeDev, isVirtualRear, burstInFlight, isPaused, activeMode, gateActive) = lock.withLock {
-            (_crop, Double(_bias), _exposure, _filter, _padTone, _padColor, self.generation, _lastZoomActivity,
-             lockedFrontActive, lockedFrontActive ? 24.0 : lockedFocalMM, lockedActiveDevice, _usesVirtualRear, isCapturingMultiBatchBurst, _paused, _mode, self.lensSwitchGate.isActive)
+        let (isCommitting, commitEnd, k, ev, filter, padTone, padColor, sampleLens, generation, lastZoom, frontActive, liveFocalMM, activeDev, isVirtualRear, burstInFlight, isPaused, activeMode, nightStack, proRAWFlag) = lock.withLock {
+            (isCommittingSwitch, commitEndUptime, _crop, _exposure, _filter, _padTone, _padColor, lockedHardwareLens, self.generation, _lastZoomActivity,
+             lockedFrontActive, lockedFrontActive ? 24.0 : lockedFocalMM, lockedActiveDevice, _usesVirtualRear, isCapturingMultiBatchBurst, _paused, _mode, lockedNightStackEnabled, lockedProRAWActive)
         }
-        let shouldMeasureLuma = gateActive || (frameCount % 6 == 0)
-        let quickLuma: Double? = shouldMeasureLuma ? Self.estimateBufferMedianLuma(pb) : nil
-
-        if gateActive {
-            let adjustingExposure = activeDev?.isAdjustingExposure ?? false
-            let adjustingWB = activeDev?.isAdjustingWhiteBalance ?? false
-            let (gateOpened, gateWasActive): (Bool, Bool) = lock.withLock {
-                guard self.lensSwitchGate.isActive else { return (true, false) }
-                let opened = self.lensSwitchGate.evaluateIncomingFrame(
-                    at: now,
-                    isAdjustingExposure: adjustingExposure,
-                    isAdjustingWhiteBalance: adjustingWB,
-                    incomingMedianLuma: quickLuma
-                )
-                if opened, let quickLuma {
-                    self.lastCleanPreviewMedianLuma = quickLuma
-                }
-                return (opened, true)
-            }
-            guard gateOpened else {
-                // Hold the last clean outgoing frame on the Metal layer while the newly switched
-                // sensor converges: never cache cold dark frames in latestPreviewLock, never feed
-                // meteringEngine, and never push to onFrame / LiveGradingPlanner.
-                return
-            }
-            if gateWasActive {
-                DefinitiveGradingEngine.setLensSwitchFrozen(false, now: now)
-            }
-        } else if let quickLuma {
-            lock.withLock {
-                if !self.lensSwitchGate.isActive {
-                    self.lastCleanPreviewMedianLuma = quickLuma
-                }
-            }
+        // Drop frames arriving while beginConfiguration..commitConfiguration runs or exposed before commitEndUptime
+        // so trailing outgoing-sensor frames can NEVER be stamped with the incoming sensor's lens/generation!
+        if isCommitting || arrivalNow < commitEnd
+            || (framePTSRaw.isFinite && abs(framePTSRaw - arrivalNow) < 10.0 && framePTSRaw < commitEnd) {
+            return
         }
-        let framePTSRaw = CMSampleBufferGetPresentationTimeStamp(sb).seconds
         let framePTS = framePTSRaw.isFinite ? framePTSRaw : now
         let liveEV100: Float = activeDev.map { d in
             IlluminationEstimate.computeEV100(
@@ -5170,8 +5596,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             latestPreviewLock.withLock { $0 = latest }
         }
         frameCount += 1
-        // System A (Definitive): GPU luminance histogram (~20 Hz); skip dead V9 optical flow & dual Vision
-        // tracking in pure-RAW Bayer burst mode where SystemAMeteringEngine drives exposure 100%.
+        // System A (Definitive): GPU luminance histogram (~20 Hz) for capture-time burst metering;
+        // never mutates live preview AE/AWB hardware exposureTargetBias or exposure duration.
         let isPureBayerSystemA = (activeMode == .pureRAW && !isVirtualRear && !frontActive)
         if !isSportExposing {
             if !burstInFlight {
@@ -5179,7 +5605,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     pb,
                     cropFactor: k,
                     isPortraitOrientation: true,
-                    isUltraWide: !frontActive && liveFocalMM <= 20.5,
+                    isUltraWide: !frontActive && sampleLens == .uw,
                     now: now
                 )
             }
@@ -5192,87 +5618,38 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 )
             }
         }
-        // Poll actual AVFoundation activePrimaryConstituent using thread-safe activeDev reference
-        // so HUD honestly reports the real physical lens & flags destructive digital crop zones.
-        if frameCount % 6 == 0, !frontActive, let dev = activeDev {
-            let cal = DefinitiveCaptureEngine.readCalibration(
-                device: dev, ultraWideFocalMM: ultraWideFocalMM, wideNativeFocalMM: Self.wideNativeFocalMM,
-                teleNativeFocalMM: teleActualFocalMM,
-                virtualWideFactor: isVirtualRear ? virtualWideFactor : 1.0,
-                virtualTeleFactor: isVirtualRear ? virtualTeleFactor : nil
+        // Lightweight <= 6 Hz live HUD telemetry & read-only WB EMA update directly from live hardware
+        // AVCaptureDevice (zero queue.async contention, zero lockForConfiguration, zero activeLensTag overwrites!).
+        if (now - lastLiveHUDTelemetryTime) >= 0.18, !isSportExposing, !burstInFlight, let dev = activeDev {
+            lastLiveHUDTelemetryTime = now
+            meteringEngine.ingestWhiteBalance(from: dev)
+            let tag = DefinitiveCaptureEngine.constituentTag(for: dev)
+            let telemetry = meteringEngine.makeLiveHUDTelemetry(
+                for: dev,
+                constituent: tag,
+                focalMM: liveFocalMM,
+                lensTag: tag.rawValue,
+                cropFactor: k,
+                isNightStackEnabled: nightStack,
+                isProRAWFallback: proRAWFlag
             )
-            let constituent = DefinitiveCaptureEngine.constituentTag(for: dev)
-            let (_, cropEst) = NativeZoomMapper.assessFocalAndCrop(
-                requestedFocalMM: liveFocalMM, actualConstituent: constituent,
-                videoZoomFactor: Double(dev.videoZoomFactor), softwareCrop: k,
-                is48MPReadout: false, cal: cal
-            )
-            let actualTag = constituent.rawValue
-            let cropFlag = cropEst.isDestructiveCrop
-            DispatchQueue.main.async {
-                if !self.isFrontActive {
-                    if self.activeLensTag != actualTag { self.activeLensTag = actualTag }
-                    if self.isDigitalCropZone != cropFlag { self.isDigitalCropZone = cropFlag }
-                } else if self.isDigitalCropZone {
-                    self.isDigitalCropZone = false
-                }
+            let burstChanged: Bool = lock.withLock {
+                let diff = (lastSystemABurstFrames != telemetry.burstFrames)
+                lastSystemABurstFrames = telemetry.burstFrames
+                return diff
             }
-            syncZoomUIStore(
-                lensTag: frontActive ? "FRONT" : actualTag,
-                isDigitalCropZone: frontActive ? false : cropFlag
-            )
-            syncHUDStore(
-                lensTag: frontActive ? "FRONT" : actualTag,
-                isDigitalCropZone: frontActive ? false : cropFlag,
-                force: false
-            )
-        }
-        // System A live OIS-first metering + HUD telemetry update (~8-10 Hz on camera queue, never during burst!)
-        if frameCount % 6 == 0, !isSportExposing, !burstInFlight {
-            let fNow = liveFocalMM
-            let cNow = k
-            let isFrontNow = frontActive
-            let shouldDispatch = lock.withLock { () -> Bool in
-                guard !isCapturingMultiBatchBurst, !meteringUpdateInFlight else { return false }
-                meteringUpdateInFlight = true
-                return true
-            }
-            if shouldDispatch {
-                queue.async { [weak self] in
-                    guard let self else { return }
-                    defer { self.lock.withLock { self.meteringUpdateInFlight = false } }
-                    guard !self.lock.withLock({ self.isCapturingMultiBatchBurst }),
-                          let d = self.input?.device else { return }
-                    let tag = DefinitiveCaptureEngine.constituentTag(for: d)
-                    let decision = self.meteringEngine.evaluateExposure(for: d, constituent: tag, focalMM: fNow)
-                    self.meteringEngine.applyLiveMeteringPreview(on: d, decision: decision, constituent: tag, focalMM: fNow)
-                    self.lock.withLock {
-                        self._bias = Float(decision.highlightBiasEV)
-                        self.lastSystemABurstFrames = decision.burstFrameCount
-                    }
-                    let telemetry = self.meteringEngine.makeHUDTelemetry(
-                        focalMM: fNow,
-                        lensTag: tag.rawValue,
-                        cropFactor: cNow,
-                        decision: decision,
-                        isProRAWFallback: self.proRAWActive
-                    )
-                    let label = self.formatLabel(isFront: isFrontNow, burstFrames: telemetry.burstFrames)
-                    self.publishSystemATelemetry(telemetry, force: false)
-                    DispatchQueue.main.async {
-                        if self.format != label { self.format = label }
-                    }
-                    self.syncHUDStore(formatLabel: label, force: false)
-                }
+            publishSystemATelemetry(telemetry, force: false)
+            if burstChanged && isPureBayerSystemA {
+                syncHUDStore(formatLabel: "BAYER \(max(1, telemetry.burstFrames))×", force: false)
             }
         }
 
-        // FAST ZERO-COPY ASYNC DEFINITIVE (V9 PRO) TWO-TIER LIVE VIEWFINDER PATH (120Hz CADisplayLink Mailbox)
+        // FAST ZERO-COPY ASYNC DEFINITIVE (V9 PRO) LIVE VIEWFINDER PATH (120Hz CADisplayLink Mailbox)
         if !isRec, !isSportExposing {
-            let v9Look = DefinitiveLookID.resolve(filter) ?? .defaultLook
+            let v9Look = DefinitiveLookID.resolve(filter) ?? .captureDefaultLook
             let effPadColor: Float = v9Look.isMono ? 0.0 : padColor
             if let snap = lock.withLock({ () -> (id: Int64, orientation: OrientationMonitor.DeviceOrientation, crop: Double)? in
-                guard let req = pendingSnapRequest else { return nil }
+                guard self.generation == generation, let req = pendingSnapRequest else { return nil }
                 pendingSnapRequest = nil
                 return req
             }) {
@@ -5287,32 +5664,27 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     crop: snap.crop,
                     filter: filter,
                     exposureEV: ev,
-                    bias: bias,
+                    bias: 0.0,
                     padTone: padTone,
                     padColor: padColor
                 )
             }
-            // Pause pushing post-lock frames during active sensor burst readout so pre-shutter preview holds cleanly
-            // under the ~90ms Leica shutter blackout with zero mode-transition flash frame.
-            // Also hold the outgoing zoom-bridge across physical lens switches until LensSwitchConvergenceGate opens.
-            guard !burstInFlight else { return }
-            let displayDecision: (shouldDisplay: Bool, crossfade: Bool) = lock.withLock {
-                guard self.generation == generation, !self.isCapturingMultiBatchBurst else { return (false, false) }
-                if self.lensSwitchGate.isActive { return (false, false) }
+            // Keep live viewfinder frames flowing smoothly through Metal during 4f capture (never software-freeze preview!).
+            let shouldDisplay: Bool = lock.withLock {
+                guard self.generation == generation else { return false }
                 if let tap = zoomStarted {
                     Self.log.notice("zoom tap to first V9 frame \(Int((ProcessInfo.processInfo.systemUptime - tap) * 1000)) ms")
                     zoomStarted = nil
                 }
-                let doCrossfade = self.needsLensSwitchCrossfade
-                self.needsLensSwitchCrossfade = false
-                return (true, doCrossfade)
+                return true
             }
-            guard displayDecision.shouldDisplay else { return }
+            guard shouldDisplay else { return }
+
             onFrame(PreviewSample(
                 v9PixelBuffer: pb, pts: framePTS, look: v9Look,
-                crop: k, exposureEV: ev, captureBiasEV: -bias, physicalEV100: liveEV100,
-                padTone: padTone, padColor: effPadColor, generation: generation,
-                crossfade: displayDecision.crossfade, enqueuedUptime: now
+                crop: k, exposureEV: 0.0, captureBiasEV: 0.0, physicalEV100: liveEV100,
+                padTone: padTone, padColor: effPadColor, lens: sampleLens, generation: generation,
+                enqueuedUptime: now
             ))
             return
         }
@@ -5337,7 +5709,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             captureSportExposureFrame(img)
         }
         var recipe = Recipe(filter: filter)
-        recipe.exposure = ev - bias
+        recipe.exposure = 0.0
         recipe.padTone = padTone
         recipe.padColor = (recipe.v9Look?.isMono == true) ? 0.0 : padColor
         guard let out = Look.applyPreview(recipe, to: img, focalMM: liveFocalMM) else { return }
@@ -5350,7 +5722,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         // On-demand crisp 720px shutter snapshot — runs ONLY on the single frame after shutter tap,
         // NEVER pinning a CVPixelBuffer during normal 60fps preview!
         if let snap = lock.withLock({ () -> (id: Int64, orientation: OrientationMonitor.DeviceOrientation, crop: Double)? in
-            guard let req = pendingSnapRequest else { return nil }
+            guard self.generation == generation, let req = pendingSnapRequest else { return nil }
             pendingSnapRequest = nil
             return req
         }) {
@@ -5373,20 +5745,17 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
 
         guard canDisplayLegacy else { return }
-        let legacyDisplay: (shouldDisplay: Bool, crossfade: Bool) = lock.withLock {
-            guard self.generation == generation else { return (false, false) }
-            if self.lensSwitchGate.isActive { return (false, false) }
+        let legacyDisplay: Bool = lock.withLock {
+            guard self.generation == generation else { return false }
             if let tap = zoomStarted {
                 Self.log.notice("zoom tap to first filtered frame \(Int((ProcessInfo.processInfo.systemUptime - tap) * 1000)) ms")
                 zoomStarted = nil
             }
-            let doCrossfade = self.needsLensSwitchCrossfade
-            self.needsLensSwitchCrossfade = false
-            guard self.inFlightPreviewCount < Self.maxInFlightPreviews else { return (false, false) }
+            guard self.inFlightPreviewCount < Self.maxInFlightPreviews else { return false }
             self.inFlightPreviewCount += 1
-            return (true, doCrossfade)
+            return true
         }
-        guard legacyDisplay.shouldDisplay else { return }
+        guard legacyDisplay else { return }
 
         if Diagnostics.enabled, frameCount % 2 == 0,
            let ungraded = Look.previewContext.createCGImage(img, from: img.extent, format: .RGBA8, colorSpace: Look.outputSpace),
@@ -5395,12 +5764,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let frame = Diagnostics.Frame(ungraded: ungraded, graded: graded, buffer: pb, preLook: img,
                 pts: CMSampleBufferGetPresentationTimeStamp(sb).seconds, uptime: now, generation: generation,
                 info: ["exif": Diagnostics.plain(attachments?[kCGImagePropertyExifDictionary as String]), "filter": filter,
-                       "renderEV": ev - bias, "userEV": ev, "targetBias": bias, "crop": k, "size": "\(Int(img.extent.width))x\(Int(img.extent.height))",
+                       "renderEV": 0.0, "userEV": ev, "targetBias": Double(activeDev?.exposureTargetBias ?? 0), "crop": k, "size": "\(Int(img.extent.width))x\(Int(img.extent.height))",
                        "pixelFormat": Self.fourCC(CVPixelBufferGetPixelFormatType(pb)), "domain": "ISP video, display-referred",
                        "lookVersion": Look.version, "gradeRevision": 6])
             lock.withLock { diagnosticFrame = frame }
         }
-        onFrame(PreviewSample(image: out, generation: generation, crossfade: legacyDisplay.crossfade))
+        onFrame(PreviewSample(image: out, generation: generation))
     }
 
     private func captureSportExposureFrame(_ ungradedPortrait: CIImage) {
@@ -5478,10 +5847,10 @@ extension Camera.Shot {
     }
 }
 
-/// Zero-copy 120Hz game-engine Metal (`CAMetalLayer` + `CADisplayLink`) viewfinder.
+/// Zero-copy 120Hz stateless Metal (`CAMetalLayer` + `CADisplayLink`) viewfinder.
 /// Decouples display presentation from `AVCaptureVideoDataOutput` frame pushes via an `os_unfair_lock`
-/// latest-sample mailbox, stepping critically damped spring zoom and GPU lens-switch zoom-bridge/crossfade
-/// at up to 120Hz completely off the main thread (zero `CATransition`, zero `nextDrawable()` UI blocking).
+/// latest-sample mailbox, stepping critically damped spring zoom at up to 120Hz completely off the
+/// main thread (zero `CATransition`, zero `nextDrawable()` UI blocking, zero crossfade/ring state).
 struct PreviewView: UIViewRepresentable {
     let camera: Camera
     var onTap: (CGPoint) -> Void
@@ -5489,6 +5858,10 @@ struct PreviewView: UIViewRepresentable {
     func makeUIView(context: Context) -> LayerView {
         let v = LayerView()
         v.attachCamera(camera)
+        v.setPaused(camera.paused)
+        camera.onPauseChanged = { [weak v] paused in
+            v?.setPaused(paused)
+        }
         camera.onFrame = { [weak v, weak camera] sample in
             guard let v, let camera else { return }
             v.enqueue(sample, camera: camera)
@@ -5498,6 +5871,7 @@ struct PreviewView: UIViewRepresentable {
 
     func updateUIView(_ v: LayerView, context: Context) {
         v.attachCamera(camera)
+        v.setPaused(camera.paused)
         v.onTap = onTap
         v.isFront = camera.isFrontActive
     }
@@ -5515,8 +5889,24 @@ struct PreviewView: UIViewRepresentable {
             var sample: Camera.PreviewSample? = nil
             var sequence: UInt64 = 0
             var lastRenderedSequence: UInt64 = 0
-            var pendingCrossfade: Bool = false
             weak var camera: Camera? = nil
+        }
+
+        private struct PendingRenderJob: @unchecked Sendable {
+            let camera: Camera
+            let sample: Camera.PreviewSample
+            let pixelBuffer: CVPixelBuffer
+            let look: DefinitiveLookID
+            let layer: CAMetalLayer
+            let effectiveCrop: Float
+            let enqueuedAt: TimeInterval
+            let isNewCameraFrame: Bool
+            let tDispatch: TimeInterval
+        }
+
+        private struct RenderCoalesceState: @unchecked Sendable {
+            var isRunning: Bool = false
+            var pending: PendingRenderJob? = nil
         }
 
         override class var layerClass: AnyClass { CAMetalLayer.self }
@@ -5529,7 +5919,11 @@ struct PreviewView: UIViewRepresentable {
         private var cachedDrawableSize: CGSize = .zero
         private var lastImageSize: CGSize = .zero
         private let mailboxLock = OSAllocatedUnfairLock(initialState: SampleMailbox())
+        private let renderPendingLock = OSAllocatedUnfairLock(initialState: RenderCoalesceState())
         private var displayLink: CADisplayLink?
+        private var isPausedByCamera: Bool = false
+        private var lastTickUptime: TimeInterval = 0
+        private var lastNotifiedFocalMM: Double = -1
         var onTap: ((CGPoint) -> Void)?
         var isFront: Bool = false
 
@@ -5570,6 +5964,17 @@ struct PreviewView: UIViewRepresentable {
             }
         }
 
+        func setPaused(_ paused: Bool) {
+            isPausedByCamera = paused
+            if paused {
+                lastTickUptime = 0
+                renderPendingLock.withLock { $0.pending = nil }
+            }
+            if let link = displayLink, link.isPaused != paused {
+                link.isPaused = paused
+            }
+        }
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window != nil {
@@ -5581,9 +5986,11 @@ struct PreviewView: UIViewRepresentable {
 
         private func startDisplayLinkIfNeeded() {
             guard displayLink == nil else { return }
+            lastTickUptime = 0
             let proxy = DisplayLinkProxy(owner: self)
             let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.isPaused = isPausedByCamera || (mailboxLock.withLock { $0.camera?.paused ?? false })
             link.add(to: .main, forMode: .common)
             displayLink = link
         }
@@ -5591,6 +5998,8 @@ struct PreviewView: UIViewRepresentable {
         private func stopDisplayLink() {
             displayLink?.invalidate()
             displayLink = nil
+            lastTickUptime = 0
+            renderPendingLock.withLock { $0.pending = nil }
         }
 
         override func layoutSubviews() {
@@ -5611,9 +6020,6 @@ struct PreviewView: UIViewRepresentable {
                     box.camera = camera
                     box.sample = sample
                     box.sequence &+= 1
-                    if sample.crossfade {
-                        box.pendingCrossfade = true
-                    }
                 }
                 return
             }
@@ -5631,54 +6037,39 @@ struct PreviewView: UIViewRepresentable {
             }
         }
 
-        /// Dedicated 120Hz `CADisplayLink` tick: steps critically damped spring zoom & GPU lens-switch
-        /// bridge/crossfade, skips redundant GPU re-renders when completely idle, and dispatches
-        /// triple-buffered Metal draws onto `renderQueue` / `DefinitiveGradingEngine.MetalRuntime.previewQueue`.
+        /// Dedicated 120Hz `CADisplayLink` tick: steps stateless `ZoomRenderState` with real elapsed `dt`
+        /// (0ms drag tracking, critically damped `omega = 32` spring on taps), drives the Hasselblad barrel
+        /// ruler in 120Hz lockstep, and submits via single-slot coalesced `renderQueue` dispatch with zero backlog.
         private func displayLinkTick(_ link: CADisplayLink) {
-            let rawDt = link.targetTimestamp - link.timestamp
-            let dt = (rawDt.isFinite && rawDt > 0) ? min(1.0 / 30.0, max(1.0 / 240.0, rawDt)) : (1.0 / 120.0)
             let now = ProcessInfo.processInfo.systemUptime
+            let dt = lastTickUptime > 0
+                ? min(max(now - lastTickUptime, 1.0 / 240.0), 1.0 / 30.0)
+                : (1.0 / 120.0)
+            lastTickUptime = now
 
-            let snap: (camera: Camera?, sample: Camera.PreviewSample?, seq: UInt64, hasNewFrame: Bool, pendingCrossfade: Bool) = mailboxLock.withLock { box in
+            let snap: (camera: Camera?, sample: Camera.PreviewSample?, seq: UInt64, hasNewFrame: Bool) = mailboxLock.withLock { box in
                 let isNew = (box.sample != nil) && (box.sequence != box.lastRenderedSequence)
-                let crossfade = box.pendingCrossfade
-                if crossfade { box.pendingCrossfade = false }
-                return (box.camera, box.sample, box.sequence, isNew, crossfade)
+                return (box.camera, box.sample, box.sequence, isNew)
             }
             guard let camera = snap.camera, let layer = cachedMetalLayer else { return }
-            if camera.paused { return }
-
-            if snap.pendingCrossfade {
-                camera.beginIncomingLensCrossfade(at: now, targetCrop: snap.sample?.crop ?? 1.0)
-            }
-
-            let step = camera.stepZoomBridge(dt: dt, now: now)
-
-            if step.transitionJustFinished {
-                camera.finishLensSwitchTransitionUI()
-            } else if let displayMM = step.bridgeDisplayMM {
-                camera.updateLensBridgeHUDFocalMM(displayMM)
-            }
-
-            // During physical camera session swap, keep rendering the live-zooming outgoing texture at 120fps!
-            if step.isBridgeOnly && DefinitiveGradingEngine.hasOutgoingViewfinderBridgeFrame() {
-                let bScale = step.bridgeScale
-                renderQueue.async { [weak camera] in
-                    DefinitiveGradingEngine.renderViewfinderBridgeOnlyAsync(
-                        into: layer,
-                        bridgeScale: bScale,
-                        onComplete: { [weak camera] _, ms in
-                            if ms > 0 { camera?.recordViewfinderFrameTime(ms) }
-                        }
-                    )
-                }
+            if camera.paused {
+                lastTickUptime = 0
+                link.isPaused = true
                 return
+            }
+            guard let sample = snap.sample, let pb = sample.pixelBuffer, let v9Look = sample.v9Look else { return }
+
+            let step = camera.stepZoomBridge(dt: dt, now: now, sampleLens: sample.lens)
+
+            if !isFront && !camera.isFrontActive
+                && (step.isAnimating || abs(step.renderedFocalMM - lastNotifiedFocalMM) > 0.005) {
+                lastNotifiedFocalMM = step.renderedFocalMM
+                camera.onRenderedFocalTick?(step.renderedFocalMM)
             }
 
             // Battery-saving idle gate: skip redundant GPU re-render ONLY when NO new camera frame arrived
-            // AND neither spring zoom nor GPU lens-switch bridge/crossfade is animating.
-            guard snap.hasNewFrame || step.isAnimating || step.transitionJustFinished else { return }
-            guard let sample = snap.sample, let pb = sample.pixelBuffer, let v9Look = sample.v9Look else { return }
+            // AND zoom spring is settled.
+            guard snap.hasNewFrame || step.isAnimating else { return }
 
             mailboxLock.withLock { box in
                 if box.sequence == snap.seq {
@@ -5686,41 +6077,95 @@ struct PreviewView: UIViewRepresentable {
                 }
             }
 
-            let effectiveCrop = step.crop
-            let bridgeScale = step.bridgeScale
-            let crossfadeAlpha = step.crossfadeAlpha
-            let enqueuedAt = sample.enqueuedUptime
-            let isNewCameraFrame = snap.hasNewFrame
+            let job = PendingRenderJob(
+                camera: camera,
+                sample: sample,
+                pixelBuffer: pb,
+                look: v9Look,
+                layer: layer,
+                effectiveCrop: Float(max(1.0, step.crop)),
+                enqueuedAt: sample.enqueuedUptime,
+                isNewCameraFrame: snap.hasNewFrame,
+                tDispatch: now
+            )
+            submitCoalescedRender(job)
+        }
 
-            renderQueue.async { [weak self, weak camera] in
-                guard let self, let camera, camera.isCurrent(sample) else { return }
-                let srcW = CVPixelBufferGetWidth(pb), srcH = CVPixelBufferGetHeight(pb)
-                let upright = srcW > srcH ? CGSize(width: srcH, height: srcW) : CGSize(width: srcW, height: srcH)
-                self.sizeLock.withLock { self.lastImageSize = upright }
-                DefinitiveGradingEngine.renderViewfinderAsync(
-                    pixelBuffer: pb,
-                    pts: sample.v9PTS,
-                    into: layer,
-                    look: v9Look,
-                    cropFactor: effectiveCrop,
-                    exposureEV: sample.exposureEV,
-                    captureBiasEV: sample.v9CaptureBiasEV,
-                    physicalEV100: sample.v9EV100,
-                    generation: sample.generation,
-                    padTone: sample.padTone,
-                    padColor: sample.padColor,
-                    bridgeScale: bridgeScale,
-                    crossfadeAlpha: crossfadeAlpha,
-                    onFrameTimeMs: { [weak camera] ms in
-                        camera?.recordViewfinderFrameTime(ms)
-                    },
-                    onComplete: { [weak camera] presented in
-                        if isNewCameraFrame {
-                            camera?.recordViewfinderPresented(presented: presented, frameEnqueuedAt: enqueuedAt)
-                        }
+        private func submitCoalescedRender(_ job: PendingRenderJob) {
+            let shouldDispatch: Bool = renderPendingLock.withLock { st in
+                if st.isRunning {
+                    if let existing = st.pending, existing.isNewCameraFrame && !job.isNewCameraFrame {
+                        st.pending = PendingRenderJob(
+                            camera: job.camera,
+                            sample: job.sample,
+                            pixelBuffer: job.pixelBuffer,
+                            look: job.look,
+                            layer: job.layer,
+                            effectiveCrop: job.effectiveCrop,
+                            enqueuedAt: existing.enqueuedAt,
+                            isNewCameraFrame: true,
+                            tDispatch: job.tDispatch
+                        )
+                    } else {
+                        st.pending = job
                     }
-                )
+                    return false
+                }
+                st.isRunning = true
+                return true
             }
+            guard shouldDispatch else { return }
+            renderQueue.async { [weak self] in
+                self?.drainCoalescedRenderLoop(initialJob: job)
+            }
+        }
+
+        private func drainCoalescedRenderLoop(initialJob: PendingRenderJob) {
+            var current: PendingRenderJob? = initialJob
+            while let job = current {
+                executeRenderJob(job)
+                current = renderPendingLock.withLock { st in
+                    if let next = st.pending {
+                        st.pending = nil
+                        return next
+                    }
+                    st.isRunning = false
+                    return nil
+                }
+            }
+        }
+
+        private func executeRenderJob(_ job: PendingRenderJob) {
+            // Stateless 1-pass 120Hz render: NEVER drop valid mailbox frames or leave a stale drawable frozen!
+            let srcW = CVPixelBufferGetWidth(job.pixelBuffer), srcH = CVPixelBufferGetHeight(job.pixelBuffer)
+            let upright = srcW > srcH ? CGSize(width: srcH, height: srcW) : CGSize(width: srcW, height: srcH)
+            sizeLock.withLock { lastImageSize = upright }
+            let encoding = VideoColorEncodingV9(pixelBuffer: job.pixelBuffer)
+            let tDispatch = job.tDispatch
+            let isNewCameraFrame = job.isNewCameraFrame
+            let enqueuedAt = job.enqueuedAt
+            let weakCamera = job.camera
+            DefinitiveGradingEngine.renderViewfinderAsync(
+                pixelBuffer: job.pixelBuffer,
+                into: job.layer,
+                look: job.look,
+                encoding: encoding,
+                exposureEV: Float(job.sample.exposureEV),
+                captureBiasEV: Float(job.sample.v9CaptureBiasEV),
+                padTone: job.sample.padTone,
+                padColor: job.sample.padColor,
+                cropFactor: job.effectiveCrop,
+                displayAlpha: 1.0,
+                onComplete: { [weak weakCamera] in
+                    let ms = (ProcessInfo.processInfo.systemUptime - tDispatch) * 1000.0
+                    if ms > 0 {
+                        weakCamera?.recordViewfinderFrameTime(ms)
+                    }
+                    if isNewCameraFrame {
+                        weakCamera?.recordViewfinderPresented(presented: true, frameEnqueuedAt: enqueuedAt)
+                    }
+                }
+            )
         }
 
         private func renderOnMetalQueue(_ img: CIImage, onComplete: @escaping (Bool) -> Void) {

@@ -14,14 +14,19 @@ enum StudioTheme {
     static let hairline  = Color(red: 0.961, green: 0.953, blue: 0.933).opacity(0.14)
 }
 
+@MainActor
+private final class LibraryHolder: ObservableObject {
+    let library = Library()
+}
+
 struct CameraView: View {
     @StateObject private var camera = Camera()
-    @StateObject private var library = Library()
+    @StateObject private var libraryHolder = LibraryHolder()
     @StateObject private var orientation = OrientationMonitor()
+    private var library: Library { libraryHolder.library }
     @AppStorage("lastLens") private var lastLens = ""
     @AppStorage("cameraFilter") private var filterID = Filter.all[0].id
     @State private var showGallery = false
-    @State private var galleryDragX: CGFloat = 0
     @State private var flash = false
     @AppStorage("grid") private var grid = false
     @AppStorage("rawModeV4") private var rawMode = Camera.Mode.standard.rawValue
@@ -30,8 +35,6 @@ struct CameraView: View {
     @State private var showToneColorPad = false
     @State private var padTone: Float = 0
     @State private var padColor: Float = 0
-    @State private var blink = false
-    @State private var blinkTask: Task<Void, Never>?
     @State private var pinchStartFocal: Double?
     @State private var lastDetentMM: Int = 35
     @State private var focusPoint: CGPoint?
@@ -103,9 +106,7 @@ struct CameraView: View {
                                 }
                             }
                             .overlay {
-                                Color.black.opacity(blink ? 0.92 : 0)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                    .allowsHitTesting(false)
+                                ShutterBlinkOverlayView(shutterCount: camera.shutterCount)
                             }
                             .overlay {
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -125,7 +126,8 @@ struct CameraView: View {
                                     }
                                     .onEnded { g in
                                         evStart = ev
-                                        guard abs(g.translation.width) > abs(g.translation.height) else { return }
+                                        guard DefinitiveGradingEngine.isLiveColorGradingEnabled,
+                                              abs(g.translation.width) > abs(g.translation.height) else { return }
                                         let activeID = Filter.migrated(filterID)
                                         let all = Filter.all, i = all.firstIndex { $0.id == activeID } ?? 0
                                         let next = g.translation.width < 0 ? min(i + 1, all.count - 1) : max(i - 1, 0)
@@ -140,7 +142,7 @@ struct CameraView: View {
                                     .onChanged { scale in
                                         guard !camera.isFrontActive else { return }
                                         if pinchStartFocal == nil {
-                                            pinchStartFocal = camera.focalMM
+                                            pinchStartFocal = camera.zoomUIStore.focalMM
                                             camera.beginFocalDrag()
                                             selectHaptic.prepare()
                                         }
@@ -155,18 +157,33 @@ struct CameraView: View {
                             )
 
                             if DefinitiveEngine.isActive && !camera.isRecording {
-                                SystemATelemetryPillView(
-                                    store: camera.telemetryStore,
-                                    isManualProRAWMode: (Camera.Mode(rawValue: rawMode) ?? .standard).proRAW
-                                )
+                                let activeMode = Camera.Mode(rawValue: rawMode) ?? .standard
+                                HStack(spacing: 6) {
+                                    SystemATelemetryPillView(
+                                        store: camera.telemetryStore,
+                                        zoomStore: camera.zoomUIStore,
+                                        isFrontActive: camera.isFrontActive,
+                                        isManualProRAWMode: activeMode.proRAW
+                                    )
+                                    .allowsHitTesting(false)
+
+                                    NightStackToggleBadgeView(
+                                        store: camera.telemetryStore,
+                                        isEnabled: camera.isNightStackEnabled,
+                                        isEligible: !camera.sportMode && !camera.isFrontActive && activeMode.bayerBurst,
+                                        onToggle: {
+                                            lightHaptic.impactOccurred()
+                                            camera.setNightStackEnabled(!camera.isNightStackEnabled)
+                                        }
+                                    )
+                                }
                                 .padding(.top, 10)
                                 .padding(.horizontal, 12)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                                .allowsHitTesting(false)
                                 .zIndex(1)
                             }
 
-                            if DefinitiveEngine.isActive && showToneColorPad && !camera.isRecording {
+                            if DefinitiveEngine.isActive && DefinitiveGradingEngine.isLiveColorGradingEnabled && showToneColorPad && !camera.isRecording {
                                 ToneColorPadView(
                                     tone: $padTone,
                                     color: $padColor,
@@ -194,14 +211,18 @@ struct CameraView: View {
                     .padding(.horizontal, 8)
                     .padding(.top, 2)
 
-                    // 3. Evenly Spaced Studio Look Strip — FIRST element directly beneath the image!
-                    studioLookStrip()
-                        .padding(.top, 12)
+                    // 3. Optional Studio Look Strip (hidden in Clean Neutral shell while live color grading is off)
+                    if DefinitiveGradingEngine.isLiveColorGradingEnabled {
+                        studioLookStrip()
+                            .padding(.top, 12)
+                    } else {
+                        Spacer(minLength: 8)
+                    }
 
-                    // 4. Always-Ready Hasselblad Lens-Barrel Focal Ruler right above the shutter (isolated on zoomUIStore!)
+                    // 4. Always-Ready Hasselblad Lens-Barrel Focal Ruler right above the shutter (120Hz lockstep with viewfinder!)
                     if !camera.isFrontActive {
                         HasselbladBarrelRulerWrapper(
-                            zoomStore: camera.zoomUIStore,
+                            camera: camera,
                             minFocalMM: camera.minFocalMM,
                             maxFocalMM: camera.maxFocalMM,
                             landmarks: availableLandmarks,
@@ -213,7 +234,7 @@ struct CameraView: View {
                             onDialEnd: { camera.finishFocalDrag() }
                         )
                         .padding(.horizontal, 8)
-                        .padding(.top, 10)
+                        .padding(.top, DefinitiveGradingEngine.isLiveColorGradingEnabled ? 10 : 0)
                     } else {
                         Spacer().frame(height: 64)
                     }
@@ -222,36 +243,16 @@ struct CameraView: View {
 
                     // 5. Studio Shutter Row (pure white photo shutter; 1s hold materializes red ring -> small red center dot!)
                     HStack {
-                        Button {
-                            guard !camera.isRecording else { return }
-                            lightHaptic.impactOccurred()
-                            openGallery()
-                        } label: {
-                            ZStack(alignment: .bottomTrailing) {
-                                Thumb(url: library.shots.first.map { library.thumb($0.id) },
-                                      version: library.shots.first?.version,
-                                      animatedShotID: library.shots.first?.id,
-                                      directImage: library.shots.first.flatMap { library.cornerThumbImage(for: $0.id) })
-                                    .frame(width: 48, height: 48)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(StudioTheme.ivory.opacity(0.24), lineWidth: 0.7)
-                                    )
-                                if library.shots.first?.isVideo == true {
-                                    Image(systemName: "play.fill")
-                                        .font(.system(size: 8, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .padding(4)
-                                        .background(.black.opacity(0.65), in: Circle())
-                                        .padding(3)
-                                }
+                        CornerGalleryButton(
+                            library: library,
+                            uiAngle: uiAngle,
+                            isRecording: camera.isRecording,
+                            onOpen: {
+                                guard !camera.isRecording else { return }
+                                lightHaptic.impactOccurred()
+                                openGallery()
                             }
-                            .rotationEffect(uiAngle)
-                            .animation(.easeInOut(duration: 0.20), value: uiAngle)
-                            .opacity(camera.isRecording ? 0.35 : 1)
-                        }
-                        .disabled(camera.isRecording)
+                        )
 
                         Spacer()
 
@@ -260,7 +261,8 @@ struct CameraView: View {
                             allowVideo: !camera.sportMode,
                             sportMode: camera.sportMode,
                             sportCapturing: camera.sportCapturing,
-                            burstProgress: camera.burstCaptureProgress,
+                            isNightStackBurstActive: camera.isNightStackBurstActive,
+                            burstProgress: Self.normalizedBurstProgress(camera.burstCaptureProgress),
                             disabled: (camera.busy || camera.sportCapturing) && !camera.isRecording,
                             onTakePhoto: {
                                 lightHaptic.impactOccurred()
@@ -298,43 +300,32 @@ struct CameraView: View {
                     .padding(.horizontal, 26)
                     .padding(.bottom, 12)
                 }
-                .offset(x: showGallery ? -screenW * 0.22 * (1.0 - min(1.0, max(0.0, galleryDragX / max(screenW, 1)))) : 0)
-                .opacity(showGallery ? 0.45 + 0.55 * min(1.0, max(0.0, galleryDragX / max(screenW, 1))) : 1.0)
 
-                // MARK: - Spatial Gallery Overlay (pushes in from right like native iOS; swipe RIGHT to return to Camera!)
+                // MARK: - Spatial Gallery Overlay (isolated drag state: 120Hz swipe-back never invalidates CameraView or GalleryView!)
                 if showGallery {
-                    GalleryView(onReturnToCamera: { closeGallery() })
-                        .environmentObject(library)
-                        .offset(x: max(0, galleryDragX))
-                        .shadow(color: .black.opacity(0.55), radius: 18, x: -6)
-                        .transition(.move(edge: .trailing))
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 16)
-                                .onChanged { g in
-                                    // Swipe RIGHT (native iOS back-swipe) to slide Gallery off right & return to Camera!
-                                    guard g.translation.width > 0,
-                                          abs(g.translation.width) > abs(g.translation.height) * 1.3 else { return }
-                                    if camera.paused { camera.paused = false }
-                                    galleryDragX = g.translation.width
-                                }
-                                .onEnded { g in
-                                    guard galleryDragX > 0 else { return }
-                                    let predicted = g.predictedEndTranslation.width
-                                    if galleryDragX > screenW * 0.24 || predicted > screenW * 0.42 {
-                                        closeGallery()
-                                    } else {
-                                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                                            galleryDragX = 0
-                                        }
-                                        camera.paused = true
-                                    }
-                                }
-                        )
-                        .zIndex(10)
+                    GallerySlideOverlayView(
+                        screenWidth: screenW,
+                        onDragBegan: {
+                            if camera.paused { camera.paused = false }
+                        },
+                        onClose: { closeGallery() },
+                        onCancelDrag: {
+                            camera.paused = true
+                        }
+                    ) {
+                        GalleryView(onReturnToCamera: { closeGallery() })
+                            .environmentObject(library)
+                    }
+                    .transition(.move(edge: .trailing))
+                    .zIndex(10)
                 }
             }
         }
         .onChange(of: filterID, initial: true) { _, id in
+            if !DefinitiveGradingEngine.isLiveColorGradingEnabled {
+                camera.filter = DefinitiveLookID.neutral.rawValue
+                return
+            }
             let migrated = Filter.migrated(id)
             if migrated != id {
                 filterID = migrated
@@ -350,6 +341,9 @@ struct CameraView: View {
             camera.filter = id
         }
         .onAppear {
+            if !DefinitiveGradingEngine.isLiveColorGradingEnabled {
+                camera.filter = DefinitiveLookID.neutral.rawValue
+            }
             library.setViewfinderActive(!showGallery)
         }
         .task {
@@ -375,19 +369,6 @@ struct CameraView: View {
         .onChange(of: ev) { _, v in camera.exposure = v }
         .onChange(of: padTone) { _, v in camera.padTone = v }
         .onChange(of: padColor) { _, v in camera.padColor = v }
-        .onChange(of: camera.shutterCount) {
-            blinkTask?.cancel()
-            withAnimation(.easeIn(duration: 0.025)) {
-                blink = true
-            }
-            blinkTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(30))
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.035)) {
-                    blink = false
-                }
-            }
-        }
         .onChange(of: camera.isRecording) { _, rec in
             if rec {
                 if showToneColorPad { showToneColorPad = false }
@@ -414,16 +395,11 @@ struct CameraView: View {
         } message: {
             Text(camera.error ?? "")
         }
-        .alert("bettercam", isPresented: Binding { library.message != nil && !showGallery } set: { if !$0 { library.message = nil } }) {
-            Button("OK") {}
-        } message: {
-            Text(library.message ?? "")
-        }
+        .background(LibraryMessageAlertHost(library: library, suppressed: showGallery))
     }
 
     private func openGallery() {
         library.setViewfinderActive(false)
-        galleryDragX = 0
         withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
             showGallery = true
         }
@@ -435,7 +411,6 @@ struct CameraView: View {
         camera.paused = false
         withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
             showGallery = false
-            galleryDragX = 0
         }
     }
 
@@ -463,6 +438,7 @@ struct CameraView: View {
             } else {
                 StudioTopSpecBadgeView(
                     hudStore: camera.hudStore,
+                    zoomStore: camera.zoomUIStore,
                     rawMode: $rawMode,
                     isFrontActive: camera.isFrontActive,
                     sportMode: camera.sportMode
@@ -489,9 +465,9 @@ struct CameraView: View {
             }
 
             if !camera.isRecording {
-                let padActive = showToneColorPad || padTone != 0 || padColor != 0
                 HStack(spacing: 10) {
-                    if DefinitiveEngine.isActive {
+                    if DefinitiveEngine.isActive && DefinitiveGradingEngine.isLiveColorGradingEnabled {
+                        let padActive = showToneColorPad || padTone != 0 || padColor != 0
                         Button {
                             selectHaptic.selectionChanged()
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -614,6 +590,7 @@ struct CameraView: View {
 
     private struct StudioTopSpecBadgeView: View {
         @ObservedObject var hudStore: ViewfinderHUDStore
+        @ObservedObject var zoomStore: ViewfinderZoomUIStore
         @ObservedObject private var diagStatus = DiagnosticsStatus.shared
         @ObservedObject private var v9Status = DefinitiveEngineStatus.shared
         @Binding var rawMode: String
@@ -630,21 +607,20 @@ struct CameraView: View {
 
         private var specText: Text {
             let dot = Text(" · ").foregroundColor(StudioTheme.muted.opacity(0.7))
-            let rawTag = hudStore.activeLensTag.trimmingCharacters(in: .whitespaces)
+            let isCrop = !isFrontActive && zoomStore.isDigitalCropZone
             var result: Text
-            if let splitIdx = rawTag.firstIndex(of: " ") {
-                let lensPart = String(rawTag[..<splitIdx])
-                let focalPart = String(rawTag[rawTag.index(after: splitIdx)...])
-                let lensColor = (lensPart == "UW" || hudStore.isDigitalCropZone) ? StudioTheme.amber : StudioTheme.muted
+            if isFrontActive {
+                result = Text("FRONT").foregroundColor(StudioTheme.ivory)
+            } else {
+                let lensPart = zoomStore.activeLensTag
+                let focalPart = "\(Int(zoomStore.focalMM.rounded()))MM"
+                let lensColor = (lensPart == "UW" || isCrop) ? StudioTheme.amber : StudioTheme.muted
                 result = Text(lensPart).foregroundColor(lensColor)
                     + Text(" ")
                     + Text(focalPart).foregroundColor(StudioTheme.ivory)
-            } else {
-                let lensColor = (rawTag == "UW" || hudStore.isDigitalCropZone) ? StudioTheme.amber : StudioTheme.ivory
-                result = Text(rawTag.isEmpty ? "MAIN" : rawTag).foregroundColor(lensColor)
             }
 
-            if hudStore.isDigitalCropZone && !isFrontActive {
+            if isCrop {
                 result = result + Text(" CROP").foregroundColor(StudioTheme.amber)
             }
 
@@ -655,12 +631,16 @@ struct CameraView: View {
             }
 
             if DefinitiveEngine.isActive {
-                result = result
-                    + dot
-                    + Text(DefinitiveEngine.hudBadge).foregroundColor(StudioTheme.amber)
-                    + Text(" T\(v9Status.activePreviewTier)").foregroundColor(StudioTheme.muted)
-                if v9Status.lastError != nil {
-                    result = result + dot + Text("V9 ERR").foregroundColor(StudioTheme.recordRed)
+                if DefinitiveGradingEngine.isLiveColorGradingEnabled {
+                    result = result
+                        + dot
+                        + Text(DefinitiveEngine.hudBadge).foregroundColor(StudioTheme.amber)
+                        + Text(" T\(v9Status.activePreviewTier)").foregroundColor(StudioTheme.muted)
+                    if v9Status.lastError != nil {
+                        result = result + dot + Text("V9 ERR").foregroundColor(StudioTheme.recordRed)
+                    }
+                } else {
+                    result = result + dot + Text("NEUTRAL").foregroundColor(StudioTheme.muted)
                 }
             }
 
@@ -694,10 +674,14 @@ struct CameraView: View {
 
     private struct SystemATelemetryPillView: View {
         @ObservedObject var store: SystemATelemetryStore
+        @ObservedObject var zoomStore: ViewfinderZoomUIStore
+        let isFrontActive: Bool
         let isManualProRAWMode: Bool
 
         var body: some View {
             let telemetry = store.telemetry
+            let focalText = isFrontActive ? "24mm" : "\(Int(zoomStore.focalMM.rounded()))mm"
+            let pillText = "\(focalText) | \(telemetry.formattedMeteringPill)"
             let isManualProRAW = isManualProRAWMode || telemetry.isProRAWFallback
             let highlightProtected = telemetry.highlightBiasEV <= -0.1
             let borderColor: Color = isManualProRAW
@@ -713,7 +697,7 @@ struct CameraView: View {
                         .fill(StudioTheme.amber.opacity(isManualProRAW ? 0.95 : 0.78))
                         .frame(width: 5, height: 5)
                 }
-                Text(telemetry.formattedPill)
+                Text(pillText)
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .tracking(0.25)
@@ -730,13 +714,66 @@ struct CameraView: View {
                     .overlay(Capsule(style: .continuous).stroke(borderColor, lineWidth: 0.6))
             }
             .environment(\.colorScheme, .dark)
-            .accessibilityLabel(telemetry.formattedPill)
+            .accessibilityLabel(pillText)
+        }
+    }
+
+    /// Isolated opt-in Night Stack (`STACK`) badge observing `SystemATelemetryStore` directly so
+    /// low-light hysteresis transitions only invalidate this leaf view and never re-evaluate `CameraView.body`.
+    private struct NightStackToggleBadgeView: View {
+        @ObservedObject var store: SystemATelemetryStore
+        let isEnabled: Bool
+        let isEligible: Bool
+        let onToggle: () -> Void
+
+        var body: some View {
+            let visible = isEligible && (store.isLowLight || isEnabled)
+            Group {
+                if visible {
+                    Button(action: onToggle) {
+                        HStack(spacing: 4) {
+                            Image(systemName: isEnabled ? "moon.stars.fill" : "moon.stars")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("STACK")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .tracking(0.6)
+                        }
+                        .foregroundStyle(isEnabled ? StudioTheme.amber : StudioTheme.ivory.opacity(0.86))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background {
+                            Capsule(style: .continuous)
+                                .fill(.ultraThinMaterial)
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .fill(isEnabled ? StudioTheme.amber.opacity(0.16) : Color.black.opacity(0.48))
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .stroke(
+                                            isEnabled ? StudioTheme.amber.opacity(0.55) : Color.white.opacity(0.16),
+                                            lineWidth: isEnabled ? 0.8 : 0.6
+                                        )
+                                )
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .environment(\.colorScheme, .dark)
+                    .accessibilityLabel("Night Stack")
+                    .accessibilityValue(isEnabled ? "On" : "Off")
+                    .accessibilityAddTraits(isEnabled ? .isSelected : [])
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: visible)
+            .animation(.easeInOut(duration: 0.18), value: isEnabled)
         }
     }
 
     /// Fixed-geometry discrete lens stop pill bar (16 | 24 | 28 | 35 | 100) isolated strictly on `ViewfinderZoomUIStore`.
-    /// Uses constant 40×28 slot geometry, invariant font weight/metrics, a centered 28×28 rotation cell,
-    /// and a single transform-offset selection capsule (zero `.matchedGeometryEffect`, zero vertical stagger, zero edge clip).
+    /// Highlight index is locked strictly to deterministic `FocalBuckets.pillIndex(for: zoomStore.focalMM, stops: stops)`
+    /// so pill bar, barrel ruler needle + badge, top spec badge, and top telemetry pill ALWAYS agree 100%.
     private struct LensPillBarView: View {
         @ObservedObject var zoomStore: ViewfinderZoomUIStore
         let stops: [Double]
@@ -746,32 +783,14 @@ struct CameraView: View {
         private let slotWidth: CGFloat = 40
         private let slotHeight: CGFloat = 28
 
-        private var activeIndex: Int? {
-            guard !stops.isEmpty else { return nil }
-            if let exact = stops.firstIndex(where: { abs(zoomStore.focalMM - $0) < 0.85 }) {
-                return exact
-            }
-            if zoomStore.isTransitioningLens,
-               let target = stops.firstIndex(where: { abs(zoomStore.activeLandmarkMM - $0) < 0.85 }) {
-                return target
-            }
-            return nil
-        }
-
-        private var highlightSlotIndex: Int {
-            if let idx = activeIndex { return idx }
-            guard !stops.isEmpty else { return 0 }
-            let curLog = log2(max(zoomStore.focalMM, 1.0))
-            return stops.indices.min(by: {
-                abs(log2(max(stops[$0], 1.0)) - curLog) < abs(log2(max(stops[$1], 1.0)) - curLog)
-            }) ?? 0
+        private var selectedSlotIndex: Int {
+            FocalBuckets.pillIndex(for: zoomStore.focalMM, stops: stops)
         }
 
         var body: some View {
             if !stops.isEmpty {
                 let innerWidth = CGFloat(stops.count) * slotWidth
-                let resolvedActive = activeIndex
-                let slideIndex = highlightSlotIndex
+                let activeIdx = selectedSlotIndex
 
                 ZStack(alignment: .leading) {
                     // Single non-layout-mutating sliding selection capsule positioned strictly by offset(x:)
@@ -782,15 +801,13 @@ struct CameraView: View {
                                 .stroke(StudioTheme.amber.opacity(0.42), lineWidth: 0.6)
                         )
                         .frame(width: slotWidth, height: slotHeight)
-                        .offset(x: CGFloat(slideIndex) * slotWidth)
-                        .opacity(resolvedActive != nil ? 1.0 : 0.0)
-                        .animation(.interpolatingSpring(stiffness: 420, damping: 34), value: slideIndex)
-                        .animation(.easeOut(duration: 0.14), value: resolvedActive != nil)
+                        .offset(x: CGFloat(activeIdx) * slotWidth)
+                        .animation(.interpolatingSpring(mass: 1.0, stiffness: 1024, damping: 64), value: activeIdx)
                         .allowsHitTesting(false)
 
                     HStack(spacing: 0) {
                         ForEach(Array(stops.enumerated()), id: \.element) { idx, mm in
-                            let isActive = (resolvedActive == idx)
+                            let isActive = (activeIdx == idx)
                             Button {
                                 onSelect(mm)
                             } label: {
@@ -824,6 +841,168 @@ struct CameraView: View {
                 }
                 .compositingGroup()
                 .environment(\.colorScheme, .dark)
+            }
+        }
+    }
+
+    // MARK: - Isolated Leaf Views (Zero Root CameraView.body Invalidation)
+
+    /// Crisp ~40ms non-blocking Leica shutter blink isolated from `CameraView.body` so rapid back-to-back
+    /// shutter presses never trigger extra root view tree diffs on blink-in / blink-out.
+    private struct ShutterBlinkOverlayView: View {
+        let shutterCount: Int
+        @State private var blink = false
+        @State private var blinkTask: Task<Void, Never>?
+
+        var body: some View {
+            ZStack {
+                Color.black.opacity(blink ? 0.18 : 0)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(StudioTheme.ivory.opacity(blink ? 0.85 : 0), lineWidth: 1.5)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .allowsHitTesting(false)
+            .onChange(of: shutterCount) { _, _ in
+                blinkTask?.cancel()
+                blink = true
+                blinkTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(16))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.024)) {
+                        blink = false
+                    }
+                }
+            }
+            .onDisappear {
+                blinkTask?.cancel()
+                blinkTask = nil
+            }
+        }
+    }
+
+    /// Corner Gallery thumbnail button observing `Library` directly so capture finalization and
+    /// `shots` / `processingCaptures` updates never invalidate `CameraView.body`.
+    private struct CornerGalleryButton: View {
+        @ObservedObject var library: Library
+        let uiAngle: Angle
+        let isRecording: Bool
+        let onOpen: () -> Void
+
+        var body: some View {
+            let firstShot = library.shots.first
+            Button(action: onOpen) {
+                ZStack(alignment: .bottomTrailing) {
+                    Thumb(
+                        url: firstShot.map { library.thumb($0.id) },
+                        version: firstShot?.version,
+                        animatedShotID: firstShot?.id,
+                        directImage: firstShot.flatMap { library.cornerThumbImage(for: $0.id) }
+                    )
+                    .frame(width: 48, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(StudioTheme.ivory.opacity(0.24), lineWidth: 0.7)
+                    )
+                    if firstShot?.isVideo == true {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(4)
+                            .background(.black.opacity(0.65), in: Circle())
+                            .padding(3)
+                    }
+                }
+                .rotationEffect(uiAngle)
+                .animation(.easeInOut(duration: 0.20), value: uiAngle)
+                .opacity(isRecording ? 0.35 : 1)
+            }
+            .disabled(isRecording)
+        }
+    }
+
+    /// Isolated alert presenter observing `Library.message` without subscribing `CameraView.body` to `Library`.
+    private struct LibraryMessageAlertHost: View {
+        @ObservedObject var library: Library
+        let suppressed: Bool
+
+        var body: some View {
+            Color.clear
+                .allowsHitTesting(false)
+                .alert(
+                    "bettercam",
+                    isPresented: Binding(
+                        get: { library.message != nil && !suppressed },
+                        set: { if !$0 { library.message = nil } }
+                    )
+                ) {
+                    Button("OK") {}
+                } message: {
+                    Text(library.message ?? "")
+                }
+        }
+    }
+
+    /// Dedicated swipe-back container isolating 120Hz `dragX` updates so translating the Gallery
+    /// overlay never invalidates `CameraView.body` or re-diffs `GalleryView.body`.
+    private struct GallerySlideOverlayView<Content: View>: View {
+        let screenWidth: CGFloat
+        let onDragBegan: () -> Void
+        let onClose: () -> Void
+        let onCancelDrag: () -> Void
+        let content: Content
+
+        @State private var dragX: CGFloat = 0
+
+        init(
+            screenWidth: CGFloat,
+            onDragBegan: @escaping () -> Void,
+            onClose: @escaping () -> Void,
+            onCancelDrag: @escaping () -> Void,
+            @ViewBuilder content: () -> Content
+        ) {
+            self.screenWidth = screenWidth
+            self.onDragBegan = onDragBegan
+            self.onClose = onClose
+            self.onCancelDrag = onCancelDrag
+            self.content = content()
+        }
+
+        var body: some View {
+            let progress = min(1.0, max(0.0, dragX / max(screenWidth, 1)))
+            ZStack {
+                Color.black
+                    .opacity(dragX > 0 ? 0.50 * (1.0 - progress) : 0)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+
+                content
+                    .offset(x: max(0, dragX))
+                    .shadow(color: .black.opacity(0.55 * (1.0 - progress * 0.6)), radius: 18, x: -6)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 16)
+                            .onChanged { g in
+                                // Swipe RIGHT (native iOS back-swipe) to slide Gallery off right & return to Camera!
+                                guard g.translation.width > 0,
+                                      abs(g.translation.width) > abs(g.translation.height) * 1.3 else { return }
+                                if dragX == 0 {
+                                    onDragBegan()
+                                }
+                                dragX = g.translation.width
+                            }
+                            .onEnded { g in
+                                guard dragX > 0 else { return }
+                                let predicted = g.predictedEndTranslation.width
+                                if dragX > screenWidth * 0.24 || predicted > screenWidth * 0.42 {
+                                    onClose()
+                                } else {
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                        dragX = 0
+                                    }
+                                    onCancelDrag()
+                                }
+                            }
+                    )
             }
         }
     }
@@ -872,12 +1051,32 @@ struct CameraView: View {
         let s = Int(t)
         return String(format: "%02d:%02d", s / 60, s % 60)
     }
+
+    private static func normalizedBurstProgress(_ value: Double) -> Double { value }
+    private static func normalizedBurstProgress(_ value: Double?) -> Double { value ?? 0.0 }
 }
 
-// MARK: - Hasselblad Inertial Continuous Lens-Barrel Ruler (Isolated on ViewfinderZoomUIStore)
+// MARK: - Hasselblad Inertial Continuous Lens-Barrel Ruler (120Hz CADisplayLink Lockstep)
+
+@MainActor
+private final class BarrelReadoutStore: ObservableObject {
+    @Published private(set) var displayMM: Int
+
+    init(initialMM: Double) {
+        self.displayMM = Int(initialMM.rounded())
+    }
+
+    func update(_ focalMM: Double) {
+        guard focalMM.isFinite else { return }
+        let rounded = Int(focalMM.rounded())
+        if displayMM != rounded {
+            displayMM = rounded
+        }
+    }
+}
 
 private struct HasselbladBarrelRulerWrapper: View {
-    @ObservedObject var zoomStore: ViewfinderZoomUIStore
+    let camera: Camera
     let minFocalMM: Double
     let maxFocalMM: Double
     let landmarks: [Double]
@@ -888,9 +1087,37 @@ private struct HasselbladBarrelRulerWrapper: View {
     let onDialFocal: (Double) -> Void
     let onDialEnd: () -> Void
 
+    @StateObject private var readoutStore: BarrelReadoutStore
+
+    init(
+        camera: Camera,
+        minFocalMM: Double,
+        maxFocalMM: Double,
+        landmarks: [Double],
+        uiAngle: Angle,
+        isLandscape: Bool,
+        onSelectPreset: @escaping (Double) -> Void,
+        onDialBegin: @escaping () -> Void,
+        onDialFocal: @escaping (Double) -> Void,
+        onDialEnd: @escaping () -> Void
+    ) {
+        self.camera = camera
+        self.minFocalMM = minFocalMM
+        self.maxFocalMM = maxFocalMM
+        self.landmarks = landmarks
+        self.uiAngle = uiAngle
+        self.isLandscape = isLandscape
+        self.onSelectPreset = onSelectPreset
+        self.onDialBegin = onDialBegin
+        self.onDialFocal = onDialFocal
+        self.onDialEnd = onDialEnd
+        _readoutStore = StateObject(wrappedValue: BarrelReadoutStore(initialMM: camera.zoomUIStore.focalMM))
+    }
+
     var body: some View {
         HasselbladBarrelRuler(
-            focalMM: zoomStore.focalMM,
+            camera: camera,
+            readoutStore: readoutStore,
             minFocalMM: minFocalMM,
             maxFocalMM: maxFocalMM,
             landmarks: landmarks,
@@ -904,8 +1131,62 @@ private struct HasselbladBarrelRulerWrapper: View {
     }
 }
 
+private struct BarrelCenterReadoutOverlay: View {
+    @ObservedObject var readoutStore: BarrelReadoutStore
+    let uiAngle: Angle
+    let isLandscape: Bool
+
+    var body: some View {
+        let activeMM = readoutStore.displayMM
+        if isLandscape {
+            let landscapeSideOffset: CGFloat = (uiAngle == .degrees(90)) ? -16 : 16
+            ZStack(alignment: .top) {
+                Rectangle()
+                    .fill(StudioTheme.amber)
+                    .frame(width: 1.6, height: 22)
+                    .padding(.top, 6)
+
+                Text("\(activeMM)mm")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+                    .foregroundStyle(StudioTheme.amber)
+                    .frame(width: 42, height: 15)
+                    .background(StudioTheme.surface.opacity(0.92), in: Capsule())
+                    .rotationEffect(uiAngle)
+                    .animation(.easeInOut(duration: 0.20), value: uiAngle)
+                    .frame(width: 18, height: 46)
+                    .offset(x: landscapeSideOffset, y: 6)
+            }
+            .allowsHitTesting(false)
+        } else {
+            VStack(spacing: 0) {
+                Text("\(activeMM)mm")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+                    .foregroundStyle(StudioTheme.amber)
+                    .frame(width: 48, height: 16)
+                    .background(StudioTheme.surface.opacity(0.92), in: Capsule())
+                    .rotationEffect(uiAngle)
+                    .animation(.easeInOut(duration: 0.20), value: uiAngle)
+                    .padding(.top, 2)
+
+                Rectangle()
+                    .fill(StudioTheme.amber)
+                    .frame(width: 1.6, height: 13)
+                    .padding(.top, 1)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
 private struct HasselbladBarrelRuler: View {
-    let focalMM: Double
+    let camera: Camera
+    let readoutStore: BarrelReadoutStore
     let minFocalMM: Double
     let maxFocalMM: Double
     let landmarks: [Double]
@@ -917,7 +1198,6 @@ private struct HasselbladBarrelRuler: View {
     let onDialEnd: () -> Void
 
     var body: some View {
-        let activeMM = Int(focalMM.rounded())
         ZStack(alignment: .top) {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(StudioTheme.surface)
@@ -926,9 +1206,10 @@ private struct HasselbladBarrelRuler: View {
                         .stroke(StudioTheme.hairline, lineWidth: 0.7)
                 )
 
-            // Native 120Hz inertial UIScrollView lens barrel (zero snap, zero 6px drag deadzone, true momentum!)
+            // Native 120Hz inertial UIScrollView lens barrel synchronized directly to Metal viewfinder renderedFocalMM
             InertialBarrelScrollView(
-                focalMM: focalMM,
+                camera: camera,
+                readoutStore: readoutStore,
                 minFocalMM: minFocalMM,
                 maxFocalMM: maxFocalMM,
                 landmarks: landmarks,
@@ -940,59 +1221,22 @@ private struct HasselbladBarrelRuler: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            // Fixed machined amber center indicator + non-colliding fixed-size focal readout badge
-            if isLandscape {
-                let landscapeSideOffset: CGFloat = (uiAngle == .degrees(90)) ? -16 : 16
-                ZStack(alignment: .top) {
-                    Rectangle()
-                        .fill(StudioTheme.amber)
-                        .frame(width: 1.6, height: 22)
-                        .padding(.top, 6)
-
-                    Text("\(activeMM)mm")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .fixedSize()
-                        .foregroundStyle(StudioTheme.amber)
-                        .frame(width: 42, height: 15)
-                        .background(StudioTheme.surface.opacity(0.92), in: Capsule())
-                        .rotationEffect(uiAngle)
-                        .animation(.easeInOut(duration: 0.20), value: uiAngle)
-                        .frame(width: 18, height: 46)
-                        .offset(x: landscapeSideOffset, y: 6)
-                }
-                .allowsHitTesting(false)
-            } else {
-                VStack(spacing: 0) {
-                    Text("\(activeMM)mm")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .fixedSize()
-                        .foregroundStyle(StudioTheme.amber)
-                        .frame(width: 48, height: 16)
-                        .background(StudioTheme.surface.opacity(0.92), in: Capsule())
-                        .rotationEffect(uiAngle)
-                        .animation(.easeInOut(duration: 0.20), value: uiAngle)
-                        .padding(.top, 2)
-
-                    Rectangle()
-                        .fill(StudioTheme.amber)
-                        .frame(width: 1.6, height: 13)
-                        .padding(.top, 1)
-                }
-                .allowsHitTesting(false)
-            }
+            // Fixed machined amber center indicator + isolated integer-mm readout ticking in lockstep with needle
+            BarrelCenterReadoutOverlay(
+                readoutStore: readoutStore,
+                uiAngle: uiAngle,
+                isLandscape: isLandscape
+            )
         }
         .frame(height: 58)
     }
 }
 
 /// Native `UIScrollView` lens-barrel controller delivering buttery ProMotion momentum, zero-deadzone
-/// drag tracking, smooth animated tap-to-landmark scrolling, and edge-faded machined ruler ticks.
+/// drag tracking, 120Hz frame-locked spring tracking with Metal viewfinder, and edge-faded machined ruler ticks.
 private struct InertialBarrelScrollView: UIViewRepresentable {
-    let focalMM: Double
+    let camera: Camera
+    let readoutStore: BarrelReadoutStore
     let minFocalMM: Double
     let maxFocalMM: Double
     let landmarks: [Double]
@@ -1017,94 +1261,139 @@ private struct InertialBarrelScrollView: UIViewRepresentable {
         }
         host.configure(minMM: minFocalMM, maxMM: maxFocalMM, landmarks: landmarks, isLandscape: isLandscape)
         context.coordinator.host = host
-        context.coordinator.syncFromExternal(focalMM: focalMM, force: true)
+        context.coordinator.attachToCamera()
+        context.coordinator.syncFromExternal(focalMM: camera.zoomUIStore.focalMM, force: true)
         return host
     }
 
     func updateUIView(_ host: BarrelHostView, context: Context) {
         context.coordinator.parent = self
         host.configure(minMM: minFocalMM, maxMM: maxFocalMM, landmarks: landmarks, isLandscape: isLandscape)
-        context.coordinator.syncFromExternal(focalMM: focalMM, force: false)
+        context.coordinator.attachToCamera()
     }
 
+    static func dismantleUIView(_ uiView: BarrelHostView, coordinator: Coordinator) {
+        coordinator.detachFromCamera()
+    }
+
+    @MainActor
     final class Coordinator: NSObject, UIScrollViewDelegate {
         var parent: InertialBarrelScrollView
         weak var host: BarrelHostView?
-        private var isProgrammaticSync = false
-        private var isAnimatingLandmark = false
+        private var isProgrammaticScroll = false
         private var isUserInteracting = false
         private var lastReportedMM: Double = -1
         private var lastDetentMM: Int = -1
-        private var lastUserDragEndUptime: TimeInterval = 0
         private let detentHaptic = UISelectionFeedbackGenerator()
 
         init(_ parent: InertialBarrelScrollView) {
             self.parent = parent
         }
 
+        @MainActor
+        func attachToCamera() {
+            parent.camera.onRenderedFocalTick = { [weak self] renderedMM in
+                self?.syncRenderedFocal(renderedMM)
+            }
+            parent.camera.onCancelUserScroll = { [weak self] in
+                self?.cancelUserScroll()
+            }
+        }
+
+        @MainActor
+        func detachFromCamera() {
+            parent.camera.onRenderedFocalTick = nil
+            parent.camera.onCancelUserScroll = nil
+        }
+
+        /// Immediately kills any active UIKit scroll momentum/animation and clears `isUserInteracting`
+        /// without writing back into `Camera` (breaks the barrel ruler jam permanently!).
+        @MainActor
+        func cancelUserScroll() {
+            isUserInteracting = false
+            guard let host else {
+                isProgrammaticScroll = false
+                return
+            }
+            isProgrammaticScroll = true
+            host.scrollView.setContentOffset(host.scrollView.contentOffset, animated: false)
+            isProgrammaticScroll = false
+        }
+
+        @MainActor
+        func syncRenderedFocal(_ renderedMM: Double) {
+            guard let host else { return }
+            guard !isUserInteracting && !host.scrollView.isDragging && !host.scrollView.isDecelerating else { return }
+            parent.readoutStore.update(renderedMM)
+            if host.bounds.width <= 0 {
+                host.pendingInitialFocalMM = renderedMM
+                lastReportedMM = renderedMM
+                return
+            }
+            let targetX = host.offsetX(forFocalMM: renderedMM)
+            isProgrammaticScroll = true
+            host.scrollView.contentOffset = CGPoint(x: targetX, y: 0)
+            isProgrammaticScroll = false
+            lastReportedMM = renderedMM
+            if let mark = parent.landmarks.first(where: { abs(renderedMM - $0) < 0.35 }) {
+                lastDetentMM = Int(mark.rounded())
+            }
+        }
+
+        @MainActor
         func syncFromExternal(focalMM: Double, force: Bool) {
             guard let host else { return }
-            guard force || (!isUserInteracting && !isAnimatingLandmark && !host.scrollView.isDragging && !host.scrollView.isDecelerating) else { return }
+            guard force || (!isUserInteracting && !host.scrollView.isDragging && !host.scrollView.isDecelerating) else { return }
+            parent.readoutStore.update(focalMM)
             if host.bounds.width <= 0 {
                 host.pendingInitialFocalMM = focalMM
                 lastReportedMM = focalMM
                 return
             }
             let targetX = host.offsetX(forFocalMM: focalMM)
-            let deltaX = abs(host.scrollView.contentOffset.x - targetX)
-            if !force {
-                if deltaX < 0.75 { return }
-                // Prevent post-drag feedback nudges while Camera finishes settling the final focal value.
-                let sinceDragEnd = ProcessInfo.processInfo.systemUptime - lastUserDragEndUptime
-                if sinceDragEnd < 0.14 && abs(focalMM - lastReportedMM) < 0.35 { return }
-            }
-            isProgrammaticSync = true
-            host.scrollView.setContentOffset(CGPoint(x: targetX, y: 0), animated: false)
-            isProgrammaticSync = false
+            if !force && abs(host.scrollView.contentOffset.x - targetX) < 0.75 { return }
+            isProgrammaticScroll = true
+            host.scrollView.contentOffset = CGPoint(x: targetX, y: 0)
+            isProgrammaticScroll = false
             lastReportedMM = focalMM
             if let mark = parent.landmarks.first(where: { abs(focalMM - $0) < 0.35 }) {
                 lastDetentMM = Int(mark.rounded())
             }
         }
 
+        @MainActor
         func selectLandmark(_ mm: Double) {
-            guard let host else { return }
-            let targetX = min(max(host.offsetX(forFocalMM: mm), 0), host.maxScrollOffsetX)
-            let needsScroll = abs(host.scrollView.contentOffset.x - targetX) >= 0.5
-            isUserInteracting = false
-            lastReportedMM = mm
+            cancelUserScroll()
+            parent.onDialEnd()
             lastDetentMM = Int(mm.rounded())
-            if needsScroll {
-                isAnimatingLandmark = true
-                host.scrollView.setContentOffset(CGPoint(x: targetX, y: 0), animated: true)
-            } else {
-                isAnimatingLandmark = false
-            }
             parent.onSelectPreset(mm)
         }
 
+        @MainActor
         func scrollSmoothly(toOffsetX targetX: CGFloat) {
             guard let host else { return }
             let clampedX = min(max(targetX, 0), host.maxScrollOffsetX)
             guard abs(host.scrollView.contentOffset.x - clampedX) >= 0.5 else { return }
-            isAnimatingLandmark = false
-            isUserInteracting = true
+            let tappedMM = host.focalMM(forOffsetX: clampedX)
+            cancelUserScroll()
+            parent.onDialEnd()
+            detentHaptic.selectionChanged()
             detentHaptic.prepare()
-            parent.onDialBegin()
-            host.scrollView.setContentOffset(CGPoint(x: clampedX, y: 0), animated: true)
+            // Unidirectional: let ZoomRenderState's single 120Hz spring drive contentOffset via isProgrammaticScroll!
+            parent.camera.setFocal(tappedMM, immediate: false)
         }
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-            isAnimatingLandmark = false
             isUserInteracting = true
             detentHaptic.prepare()
             parent.onDialBegin()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard !isProgrammaticSync, !isAnimatingLandmark, let host, !host.isUpdatingLayout else { return }
+            guard !isProgrammaticScroll, let host, !host.isUpdatingLayout else { return }
             guard isUserInteracting || scrollView.isDragging || scrollView.isDecelerating else { return }
             let mm = host.focalMM(forOffsetX: scrollView.contentOffset.x)
+            parent.readoutStore.update(mm)
             if let mark = parent.landmarks.first(where: { abs(mm - $0) < 0.35 }) {
                 let rounded = Int(mark.rounded())
                 if rounded != lastDetentMM {
@@ -1124,25 +1413,17 @@ private struct InertialBarrelScrollView: UIViewRepresentable {
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
             if !decelerate {
                 isUserInteracting = false
-                lastUserDragEndUptime = ProcessInfo.processInfo.systemUptime
                 parent.onDialEnd()
             }
         }
 
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
             isUserInteracting = false
-            lastUserDragEndUptime = ProcessInfo.processInfo.systemUptime
             parent.onDialEnd()
         }
 
         func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-            let wasLandmark = isAnimatingLandmark
-            isAnimatingLandmark = false
             isUserInteracting = false
-            lastUserDragEndUptime = ProcessInfo.processInfo.systemUptime
-            if !wasLandmark {
-                parent.onDialEnd()
-            }
         }
     }
 }
@@ -1355,7 +1636,8 @@ private struct StudioShutterButton: View {
     let allowVideo: Bool
     let sportMode: Bool
     let sportCapturing: Bool
-    let burstProgress: Double?
+    let isNightStackBurstActive: Bool
+    let burstProgress: Double
     let disabled: Bool
     let onTakePhoto: () -> Void
     let onStartVideo: () -> Void
@@ -1369,12 +1651,12 @@ private struct StudioShutterButton: View {
     @State private var sportProgress: CGFloat = 0
 
     var body: some View {
-        let isNightBurstActive = (burstProgress != nil && !sportCapturing && !isRecording)
+        let showNightBurstProgress = isNightStackBurstActive && burstProgress > 0.01 && !sportCapturing && !isRecording
         ZStack {
-            // Outer machined titanium-ivory ring (amber accent when Sport Mode or multi-batch night burst is active)
+            // Outer machined titanium-ivory ring (amber accent when Sport Mode or opt-in Night Stack burst is active)
             Circle()
                 .stroke(
-                    (sportCapturing || isNightBurstActive)
+                    (sportCapturing || showNightBurstProgress)
                         ? StudioTheme.amber.opacity(0.28)
                         : (sportMode ? StudioTheme.amber.opacity(0.92) : StudioTheme.ivory.opacity(0.92)),
                     lineWidth: 2.8
@@ -1413,20 +1695,21 @@ private struct StudioShutterButton: View {
                     .transition(.scale(scale: 0.1).combined(with: .opacity))
             }
         }
-        .opacity(disabled ? 0.42 : 1.0)
+        .opacity(isNightStackBurstActive ? 0.70 : 1.0)
         .overlay {
-            if let progress = burstProgress, !sportCapturing, !isRecording {
+            if showNightBurstProgress {
                 Circle()
-                    .trim(from: 0, to: CGFloat(min(1.0, max(0.08, progress))))
+                    .trim(from: 0, to: CGFloat(min(1.0, max(0.08, burstProgress))))
                     .stroke(StudioTheme.amber, style: StrokeStyle(lineWidth: 3.0, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .frame(width: 72, height: 72)
-                    .animation(.easeOut(duration: 0.14), value: progress)
+                    .animation(.easeOut(duration: 0.14), value: burstProgress)
                     .transition(.opacity)
                     .allowsHitTesting(false)
             }
         }
-        .animation(.easeOut(duration: 0.12), value: burstProgress != nil)
+        .animation(.easeOut(duration: 0.12), value: showNightBurstProgress)
+        .animation(.easeOut(duration: 0.12), value: isNightStackBurstActive)
         .animation(.spring(response: 0.24, dampingFraction: 0.72), value: pressing)
         .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isRecording)
         .animation(.easeOut(duration: 0.18), value: sportMode)
@@ -1453,16 +1736,18 @@ private struct StudioShutterButton: View {
                 }
                 .onEnded { _ in
                     guard pressing else { return }
+                    let wasTriggeredVideo = triggeredVideoThisPress
                     pressing = false
+                    triggeredVideoThisPress = false
                     cancelHoldSequence()
+                    guard !disabled else { return }
                     if isRecording {
-                        if !triggeredVideoThisPress {
+                        if !wasTriggeredVideo {
                             onStopVideo()
                         }
-                    } else if !triggeredVideoThisPress {
+                    } else if !wasTriggeredVideo {
                         onTakePhoto()
                     }
-                    triggeredVideoThisPress = false
                 }
         )
     }
@@ -1474,19 +1759,19 @@ private struct StudioShutterButton: View {
         holdTask = Task { @MainActor in
             // 0.20s tap grace so crisp photo clicks never show any red ring
             try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled, pressing, !isRecording else { return }
+            guard !Task.isCancelled, pressing, !disabled, !isRecording else { return }
             // Smoothly materialize the red outer ring
             withAnimation(.easeOut(duration: 0.35)) {
                 ringMaterialized = true
             }
             // Wait until 0.88s total hold, then collapse the ring cleanly inward into the center dot at 1.0s!
             try? await Task.sleep(for: .milliseconds(680))
-            guard !Task.isCancelled, pressing, !isRecording else { return }
+            guard !Task.isCancelled, pressing, !disabled, !isRecording else { return }
             withAnimation(.spring(response: 0.22, dampingFraction: 0.78)) {
                 ringCollapsing = true
             }
             try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, pressing, !isRecording else { return }
+            guard !Task.isCancelled, pressing, !disabled, !isRecording else { return }
             triggeredVideoThisPress = true
             ringMaterialized = false
             ringCollapsing = false
@@ -1518,6 +1803,63 @@ struct ThirdsGrid: View {
             .stroke(StudioTheme.ivory.opacity(0.28), lineWidth: 0.5)
         }
         .allowsHitTesting(false)
+    }
+}
+
+/// Thread-safe, cancel-aware once-resuming gate for `Thumb.loadImage` operations.
+private final class ThumbDecodeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<UIImage?, Never>?
+    private var operation: BlockOperation?
+    private var finished = false
+
+    func attach(continuation: CheckedContinuation<UIImage?, Never>, operation: BlockOperation) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return false }
+        self.continuation = continuation
+        self.operation = operation
+        return true
+    }
+
+    func complete(with image: UIImage?) {
+        let cont: CheckedContinuation<UIImage?, Never>?
+        lock.lock()
+        if finished {
+            cont = nil
+        } else {
+            finished = true
+            cont = continuation
+            continuation = nil
+            operation = nil
+        }
+        lock.unlock()
+        cont?.resume(returning: image)
+    }
+
+    func cancel() {
+        let cont: CheckedContinuation<UIImage?, Never>?
+        let op: BlockOperation?
+        lock.lock()
+        if finished {
+            cont = nil
+            op = nil
+        } else {
+            finished = true
+            cont = continuation
+            op = operation
+            continuation = nil
+            operation = nil
+        }
+        lock.unlock()
+        op?.cancel()
+        cont?.resume(returning: nil)
+    }
+
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
     }
 }
 
@@ -1571,27 +1913,36 @@ struct Thumb: View {
         let k = key(for: url, version: version)
         if let hit = cache.object(forKey: k) { return hit }
         guard !Task.isCancelled else { return nil }
-        let image: UIImage? = await withCheckedContinuation { cont in
-            let op = BlockOperation()
-            op.addExecutionBlock {
-                guard !op.isCancelled else {
-                    cont.resume(returning: nil)
-                    return
+        let gate = ThumbDecodeGate()
+        let image: UIImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let op = BlockOperation()
+                op.addExecutionBlock { [weak op] in
+                    guard let op, !op.isCancelled, !gate.isFinished else {
+                        gate.complete(with: nil)
+                        return
+                    }
+                    let opts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 640,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceShouldCacheImmediately: true,
+                    ]
+                    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                          let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+                        gate.complete(with: nil)
+                        return
+                    }
+                    gate.complete(with: UIImage(cgImage: cg))
                 }
-                let opts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 640,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                ]
-                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+                if gate.attach(continuation: cont, operation: op) {
+                    decodeQueue.addOperation(op)
+                } else {
                     cont.resume(returning: nil)
-                    return
                 }
-                cont.resume(returning: UIImage(cgImage: cg))
             }
-            decodeQueue.addOperation(op)
+        } onCancel: {
+            gate.cancel()
         }
         if let image { cacheImage(image, for: url, version: version) }
         return image

@@ -36,7 +36,12 @@ final class Library: ObservableObject {
 
     @Published private(set) var processingCaptures = 0
     @Published private(set) var shots: [Shot] = []
-    @Published private(set) var videoCount = 0
+    /// Bumped whenever an off-main provisional corner thumbnail refinement completes so `CornerGalleryButton`
+    /// refreshes immediately if it previously rendered an earlier placeholder.
+    @Published private(set) var provisionalThumbTick: Int = 0
+    /// Maintained synchronously right before `shots` mutations so `shots` + `videoCount` never trigger
+    /// double `@Published` invalidations on `@MainActor`.
+    private(set) var videoCount = 0
     @Published var message: String?
     private let dir = URL.documentsDirectory.appending(path: "Shots")
     nonisolated private static let log = Logger(subsystem: "bettercam", category: "library")
@@ -375,18 +380,37 @@ final class Library: ObservableObject {
     nonisolated private static let viewfinderActiveLock = NSLock()
     nonisolated(unsafe) private static var viewfinderActiveStatic: Bool = true
     private var viewfinderActive: Bool = true
+    private var backfillResumeWorkItem: DispatchWorkItem?
+    private var backfillReadyUptime: TimeInterval = .infinity
+    private static let backfillResumeDelaySeconds: TimeInterval = 0.50
 
     nonisolated static var isViewfinderActive: Bool {
         viewfinderActiveLock.withLock { viewfinderActiveStatic }
     }
 
-    /// Pauses background gallery thumbnail upgrade backfill while the live camera viewfinder is active.
+    /// Pauses background gallery thumbnail upgrade backfill while the live camera viewfinder is active,
+    /// and defers resuming `backfillQueue` by 500ms (>= 450ms) on Gallery open so the spring transition stays 120fps.
     func setViewfinderActive(_ active: Bool) {
         viewfinderActive = active
         Self.viewfinderActiveLock.withLock {
             Self.viewfinderActiveStatic = active
         }
-        Self.backfillQueue.isSuspended = active
+        backfillResumeWorkItem?.cancel()
+        backfillResumeWorkItem = nil
+        if active {
+            backfillReadyUptime = .infinity
+            Self.backfillQueue.isSuspended = true
+        } else {
+            let delay = Self.backfillResumeDelaySeconds
+            backfillReadyUptime = ProcessInfo.processInfo.systemUptime + delay
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.viewfinderActive else { return }
+                Self.backfillQueue.isSuspended = false
+                self.backfillResumeWorkItem = nil
+            }
+            backfillResumeWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
     nonisolated private static let idGenLock = NSLock()
     nonisolated(unsafe) private static var lastGeneratedIDBase: String = ""
@@ -676,7 +700,9 @@ final class Library: ObservableObject {
     }
 
     /// Preheats a shot's crisp 2400px Display P3 image into RAM for zero-lag swiping (ZERO 12MP/48MP background floods!).
-    func preheatDisplay(_ id: String) {
+    /// When `allowRawBackfill == false`, only decodes already-fresh cached display JPEGs and NEVER spawns competing
+    /// `ensureThumbnail` RAW decodes.
+    func preheatDisplay(_ id: String, allowRawBackfill: Bool = true) {
         guard !viewfinderActive else { return }
         guard !isVideo(id), !savingIDs.contains(id) else { return }
         let keyStr = displayCacheKeyString(for: id)
@@ -684,7 +710,7 @@ final class Library: ObservableObject {
         guard displayInFlight.insert(id).inserted else { return }
         guard let displayURL = freshDisplayURL(for: id) else {
             displayInFlight.remove(id)
-            if needsVersionUpgrade(id) {
+            if allowRawBackfill, needsVersionUpgrade(id) {
                 Task { await self.ensureThumbnail(id) }
             }
             return
@@ -694,7 +720,10 @@ final class Library: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.displayInFlight.remove(id)
-                if let decoded, self.displayCacheKeyString(for: id) == keyStr {
+                if let decoded,
+                   !self.deletedInFlightIDs.contains(id),
+                   self.rawURLCache[id] != nil,
+                   self.displayCacheKeyString(for: id) == keyStr {
                     let cost = Int(decoded.size.width * decoded.size.height * 4)
                     Self.displayCache.setObject(decoded, forKey: keyStr as NSString, cost: cost)
                 }
@@ -713,7 +742,10 @@ final class Library: ObservableObject {
                 cont.resume(returning: autoreleasepool { Self.decodeDisplayJPEG(at: displayURL, maxPixelSize: Int(Look.guideSide)) })
             }
         }
-        if let decoded, displayCacheKey(for: id) == key {
+        if let decoded,
+           !deletedInFlightIDs.contains(id),
+           rawURLCache[id] != nil,
+           displayCacheKey(for: id) == key {
             let cost = Int(decoded.size.width * decoded.size.height * 4)
             Self.displayCache.setObject(decoded, forKey: key, cost: cost)
         }
@@ -836,6 +868,26 @@ final class Library: ObservableObject {
         Task { _ = await developed(url, recipe: r, priority: .low) }
     }
 
+    /// Generates the 320px square corner thumbnail off `@MainActor` so rapid back-to-back captures
+    /// and immediate Gallery opens never incur synchronous CPU `CGContext` resampling on the main thread.
+    private func refineProvisionalCornerThumbOffMain(from preview: CGImage, id: String, thumbURL: URL) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let refined: UIImage? = autoreleasepool {
+                Self.makeCornerThumbCGImage(from: preview, side: 320).map { UIImage(cgImage: $0) }
+            }
+            guard let refined else { return }
+            DispatchQueue.main.async {
+                guard let self,
+                      self.provisionalIDs.contains(id),
+                      !self.deletedInFlightIDs.contains(id),
+                      self.inMemoryProvisionalThumbs[id] != nil else { return }
+                self.inMemoryProvisionalThumbs[id] = refined
+                Thumb.cacheImage(refined, for: thumbURL, version: .distantPast)
+                self.provisionalThumbTick &+= 1
+            }
+        }
+    }
+
     /// Instant `< 50ms` provisional shot insertion immediately on shutter press:
     /// stores strong in-memory `<= 320px` corner thumbnail and `<= 1024px` viewer preview (immune to `NSCache`
     /// eviction under bracket RAW memory pressure), also seeds `Thumb` & `displayCache`, sets up a finalization
@@ -862,11 +914,13 @@ final class Library: ObservableObject {
         let tURL = currentThumb(id)
         thumbMap[id] = tURL
         let previewUI = UIImage(cgImage: preview)
-        let cornerCG = cornerThumb ?? Self.makeCornerThumbCGImage(from: preview, side: 320) ?? preview
-        let cornerUI = UIImage(cgImage: cornerCG)
+        let cornerUI = cornerThumb.map { UIImage(cgImage: $0) } ?? previewUI
         storeProvisionalImages(id: id, cornerThumb: cornerUI, preview: previewUI)
         Thumb.cacheImage(cornerUI, for: tURL, version: .distantPast)
         cacheDisplayImage(previewUI, for: id)
+        if cornerThumb == nil {
+            refineProvisionalCornerThumbOffMain(from: preview, id: id, thumbURL: tURL)
+        }
 
         if pendingRecipes[id] == nil {
             pendingRecipes[id] = Task<Recipe, Never> { @MainActor [weak self] in
@@ -930,8 +984,11 @@ final class Library: ObservableObject {
         currentThumbMtimes.removeValue(forKey: id)
         exportMtimes.removeValue(forKey: id)
         thumbMap.removeValue(forKey: id)
-        shots.removeAll { $0.id == id }
-        videoCount = shots.reduce(0) { $0 + ($1.isVideo ? 1 : 0) }
+        let filtered = shots.filter { $0.id != id }
+        if filtered.count != shots.count {
+            videoCount = filtered.reduce(0) { $0 + ($1.isVideo ? 1 : 0) }
+            shots = filtered
+        }
         resumeProvisionalWaiters(for: id)
         let tURL = currentThumb(id)
         let rURL = recipeURL(id)
@@ -1008,12 +1065,11 @@ final class Library: ObservableObject {
             thumbMap[id] = thumbDst
             if let preview = shot.preview {
                 let previewUI = UIImage(cgImage: preview)
-                let cornerCG = Self.makeCornerThumbCGImage(from: preview, side: 320) ?? preview
-                let cornerUI = UIImage(cgImage: cornerCG)
-                storeProvisionalImages(id: id, cornerThumb: cornerUI, preview: previewUI)
-                Thumb.cacheImage(cornerUI, for: thumbDst, version: version)
+                storeProvisionalImages(id: id, cornerThumb: previewUI, preview: previewUI)
+                Thumb.cacheImage(previewUI, for: thumbDst, version: version)
                 cacheDisplayImage(previewUI, for: id)
                 updateShot(Shot(id: id, version: version, isFinalizing: true))
+                refineProvisionalCornerThumbOffMain(from: preview, id: id, thumbURL: thumbDst)
             }
             // If shot.preview == nil, defer inserting into `shots` until `commitThumbnail`
             // has `result.gridThumb` decoded and cached on MainActor so `shots.first` never
@@ -1097,16 +1153,21 @@ final class Library: ObservableObject {
                 self.removeProvisionalImages(for: id)
                 self.clearHeaderMeta(for: id)
                 self.rawURLCache.removeValue(forKey: id)
-                self.shots.removeAll { $0.id == id }
-                self.videoCount = self.shots.reduce(0) { $0 + ($1.isVideo ? 1 : 0) }
+                let filtered = self.shots.filter { $0.id != id }
+                if filtered.count != self.shots.count {
+                    self.videoCount = filtered.reduce(0) { $0 + ($1.isVideo ? 1 : 0) }
+                    self.shots = filtered
+                }
+                Self.displayCache.removeObject(forKey: self.displayCacheKey(for: id))
                 self.thumbMap.removeValue(forKey: id)
                 self.recipeCache.removeValue(forKey: id)
                 self.recipeUpdatedAt.removeValue(forKey: id)
                 self.recipeDiskMtimes.removeValue(forKey: id)
                 self.recipeTokens.removeValue(forKey: id)
+                self.thumbTokens.removeValue(forKey: id)
+                self.exportTokens.removeValue(forKey: id)
                 self.currentThumbMtimes.removeValue(forKey: id)
                 self.exportMtimes.removeValue(forKey: id)
-                Self.displayCache.removeObject(forKey: self.displayCacheKey(for: id))
                 self.message = "The photo couldn't be saved: \(writeErr.localizedDescription)"
                 return provisional
             }
@@ -1460,13 +1521,30 @@ final class Library: ObservableObject {
         }
     }
 
-    static func developBackfill<T>(_ work: @escaping () -> T) async -> T {
-        await withCheckedContinuation { continuation in
-            let operation = BlockOperation {
-                continuation.resume(returning: autoreleasepool { work() })
+    static func developBackfill<T>(_ work: @escaping () -> T?) async -> T? {
+        guard !Task.isCancelled, !Self.isViewfinderActive else { return nil }
+        let gate = BackfillOperationGate<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let operation = BlockOperation()
+                operation.qualityOfService = .utility
+                operation.queuePriority = .low
+                operation.addExecutionBlock { [weak operation] in
+                    guard let operation, !operation.isCancelled, !gate.isFinished, !Self.isViewfinderActive else {
+                        gate.complete(with: nil)
+                        return
+                    }
+                    let value = autoreleasepool { work() }
+                    gate.complete(with: value)
+                }
+                if gate.attach(continuation: continuation, operation: operation) {
+                    backfillQueue.addOperation(operation)
+                } else {
+                    continuation.resume(returning: nil)
+                }
             }
-            operation.queuePriority = .low
-            backfillQueue.addOperation(operation)
+        } onCancel: {
+            gate.cancel()
         }
     }
 
@@ -1481,11 +1559,13 @@ final class Library: ObservableObject {
 
     @discardableResult
     private func writeRecipe(_ r: Recipe, _ id: String) -> Bool {
+        let previousDisplayKey = displayCacheKey(for: id)
         recipeCache[id] = r
         let now = Date.now
         recipeUpdatedAt[id] = now
         recipeDiskMtimes[id] = now
         recipeTokens[id, default: 0] += 1
+        Self.displayCache.removeObject(forKey: previousDisplayKey)
         let url = recipeURL(id)
         Self.ioQueue.async {
             if let encoded = try? JSONEncoder().encode(r) {
@@ -1530,9 +1610,15 @@ final class Library: ObservableObject {
     }
 
     /// Lazily generates a missing thumbnail for a visible gallery cell (never re-decodes shots that already have one!).
+    /// Waits cleanly until the Gallery open spring animation finishes (`>= 0.50s`) before performing any I/O or backfill.
     func ensureThumbnail(_ id: String) async {
-        guard !viewfinderActive else { return }
-        guard !Task.isCancelled, !isVideo(id), !savingIDs.contains(id) else { return }
+        guard !viewfinderActive, !Task.isCancelled, !isVideo(id), !savingIDs.contains(id) else { return }
+        let remaining = backfillReadyUptime - ProcessInfo.processInfo.systemUptime
+        if remaining > 0.005 {
+            guard remaining.isFinite else { return }
+            try? await Task.sleep(for: .seconds(remaining))
+            guard !Task.isCancelled, !viewfinderActive, !savingIDs.contains(id) else { return }
+        }
         guard thumbnailsInFlight.insert(id).inserted else { return }
         defer { thumbnailsInFlight.remove(id) }
         guard hasRawOnDisk(id) else { return }
@@ -1630,8 +1716,11 @@ final class Library: ObservableObject {
             ))
         }
 
-        shots.removeAll { ids.contains($0.id) }
-        videoCount = shots.reduce(0) { $0 + ($1.isVideo ? 1 : 0) }
+        let filtered = shots.filter { !ids.contains($0.id) }
+        if filtered.count != shots.count {
+            videoCount = filtered.reduce(0) { $0 + ($1.isVideo ? 1 : 0) }
+            shots = filtered
+        }
 
         let directory = self.dir
         let currentVersion = Look.version
@@ -1853,27 +1942,38 @@ final class Library: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 let published = Dictionary(uniqueKeysWithValues: self.shots.map { ($0.id, $0) })
-                for (id, url) in builtRawURLs where !self.deletedInFlightIDs.contains(id) && !self.savingIDs.contains(id) {
+                let isActiveMutation: (String) -> Bool = { id in
+                    self.deletedInFlightIDs.contains(id) || self.savingIDs.contains(id) || self.provisionalIDs.contains(id)
+                }
+                for (id, url) in builtRawURLs where !isActiveMutation(id) {
                     self.rawURLCache[id] = url
                 }
-                for (id, r) in builtRecipes where !self.deletedInFlightIDs.contains(id) && !self.savingIDs.contains(id) && (self.recipeTokens[id] ?? 0) == 0 {
+                for (id, r) in builtRecipes where !isActiveMutation(id) && (self.recipeTokens[id] ?? 0) == 0 {
                     self.recipeCache[id] = r
                 }
-                for (id, d) in builtCurrentThumbMtimes where !self.deletedInFlightIDs.contains(id) && !self.savingIDs.contains(id) {
+                for (id, d) in builtCurrentThumbMtimes where !isActiveMutation(id) && (self.currentThumbMtimes[id] ?? .distantPast) <= d {
                     self.currentThumbMtimes[id] = d
                 }
-                for (id, d) in builtExportMtimes where !self.deletedInFlightIDs.contains(id) && !self.savingIDs.contains(id) {
+                for (id, d) in builtExportMtimes where !isActiveMutation(id) && (self.exportMtimes[id] ?? .distantPast) <= d {
                     self.exportMtimes[id] = d
                 }
-                for (id, d) in builtRecipeDiskMtimes where !self.deletedInFlightIDs.contains(id) && !self.savingIDs.contains(id) {
+                for (id, d) in builtRecipeDiskMtimes where !isActiveMutation(id) && (self.recipeDiskMtimes[id] ?? .distantPast) <= d {
                     self.recipeDiskMtimes[id] = d
                 }
-                self.thumbMap.merge(builtThumbs) { _, new in new }
+                for (id, url) in builtThumbs where !isActiveMutation(id) {
+                    if let existing = self.thumbMap[id], existing == self.currentThumb(id), url != existing {
+                        continue
+                    }
+                    self.thumbMap[id] = url
+                }
                 self.videoIDs.formUnion(builtVideos)
                 self.videoMetaCache.merge(builtVideoMeta) { _, new in new }
                 var mergedShots = builtShots.compactMap { shot -> Shot? in
                     if self.deletedInFlightIDs.contains(shot.id) { return nil }
-                    if self.savingIDs.contains(shot.id) { return published[shot.id] }
+                    if self.savingIDs.contains(shot.id) || self.provisionalIDs.contains(shot.id) { return published[shot.id] }
+                    if let existing = published[shot.id], !existing.isFinalizing, existing.version > shot.version {
+                        return existing
+                    }
                     return shot
                 }
                 // Guard: NEVER drop in-memory provisional/finalizing shots whose <id>.dng has not hit disk yet!
@@ -1881,8 +1981,10 @@ final class Library: ObservableObject {
                 for live in self.shots where (live.isFinalizing || self.provisionalIDs.contains(live.id)) && !builtIDs.contains(live.id) && !self.deletedInFlightIDs.contains(live.id) {
                     mergedShots.insert(live, at: mergedShots.firstIndex { $0.id < live.id } ?? mergedShots.endIndex)
                 }
-                self.shots = mergedShots
-                self.videoCount = self.shots.reduce(0) { $0 + ($1.isVideo ? 1 : 0) }
+                if self.shots != mergedShots {
+                    self.videoCount = mergedShots.reduce(0) { $0 + ($1.isVideo ? 1 : 0) }
+                    self.shots = mergedShots
+                }
             }
         }
     }
@@ -1952,6 +2054,15 @@ final class Library: ObservableObject {
     }
 
     private func commitThumbnail(at dst: URL, date: Date, for id: String, prepared: UIImage? = nil, displayImage: UIImage? = nil) {
+        let existingVersion = shots.first(where: { $0.id == id })?.version
+        let committedVersion: Date
+        if let existingVersion, existingVersion != .distantPast, date <= existingVersion {
+            committedVersion = existingVersion.addingTimeInterval(0.001)
+        } else if date == .distantPast {
+            committedVersion = .now
+        } else {
+            committedVersion = date
+        }
         thumbMap[id] = dst
         if dst == currentThumb(id) {
             currentThumbMtimes[id] = date
@@ -1959,24 +2070,31 @@ final class Library: ObservableObject {
         }
         let cornerThumb = prepared ?? inMemoryProvisionalThumbs[id] ?? displayImage
         if let cornerThumb {
-            Thumb.cacheImage(cornerThumb, for: dst, version: date)
+            Thumb.cacheImage(cornerThumb, for: dst, version: committedVersion)
             if shots.first == nil || id >= shots.first!.id {
                 lastCommittedCornerThumb = (id: id, image: cornerThumb)
             }
         }
-        if let displayImage { cacheDisplayImage(displayImage, for: id) }
+        if let displayImage {
+            cacheDisplayImage(displayImage, for: id)
+        } else {
+            Self.displayCache.removeObject(forKey: displayCacheKey(for: id))
+        }
         // Evict in-memory provisional images ONLY AFTER the finalized thumbnail & display image are cached
         // and committed on disk, guaranteeing zero blank/flash frame during the provisional -> final swap.
         removeProvisionalImages(for: id)
-        updateShot(Shot(id: id, version: date, isFinalizing: false))
+        updateShot(Shot(id: id, version: committedVersion, isFinalizing: false))
     }
 
     private func updateShot(_ shot: Shot) {
         if let i = shots.firstIndex(where: { $0.id == shot.id }) {
+            guard shots[i] != shot else { return }
+            let delta = (shot.isVideo ? 1 : 0) - (shots[i].isVideo ? 1 : 0)
+            if delta != 0 { videoCount += delta }
             shots[i] = shot
         } else {
-            shots.insert(shot, at: shots.firstIndex { $0.id < shot.id } ?? shots.endIndex)
             if shot.isVideo { videoCount += 1 }
+            shots.insert(shot, at: shots.firstIndex { $0.id < shot.id } ?? shots.endIndex)
         }
     }
 
@@ -1984,4 +2102,61 @@ final class Library: ObservableObject {
 
     nonisolated static let exportDir = FileManager.default.temporaryDirectory.appending(path: "Exports")
     nonisolated static func clearExports() { try? FileManager.default.removeItem(at: exportDir) }
+}
+
+/// Non-isolated, cancel-aware once-resuming gate for serial `.utility` gallery thumbnail backfill operations.
+private final class BackfillOperationGate<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T?, Never>?
+    private var operation: BlockOperation?
+    private var finished = false
+
+    func attach(continuation: CheckedContinuation<T?, Never>, operation: BlockOperation) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return false }
+        self.continuation = continuation
+        self.operation = operation
+        return true
+    }
+
+    func complete(with value: T?) {
+        let cont: CheckedContinuation<T?, Never>?
+        lock.lock()
+        if finished {
+            cont = nil
+        } else {
+            finished = true
+            cont = continuation
+            continuation = nil
+            operation = nil
+        }
+        lock.unlock()
+        cont?.resume(returning: value)
+    }
+
+    func cancel() {
+        let cont: CheckedContinuation<T?, Never>?
+        let op: BlockOperation?
+        lock.lock()
+        if finished {
+            cont = nil
+            op = nil
+        } else {
+            finished = true
+            cont = continuation
+            op = operation
+            continuation = nil
+            operation = nil
+        }
+        lock.unlock()
+        op?.cancel()
+        cont?.resume(returning: nil)
+    }
+
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
 }

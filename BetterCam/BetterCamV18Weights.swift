@@ -37,6 +37,50 @@ public struct V18StockProfile: Sendable, Equatable {
     public let printEngine: V18PrintEngineWeights
     public let bwKnots: [Float]         // 17 knots when isMono == true
     public let bwRGBMix: SIMD3<Float>
+
+    /// Clean identity Display P3 stock profile (zero curves, identity tetrahedron, zero grain/clarity/darkK).
+    public static let neutral: V18StockProfile = {
+        let identityKnots: [Float] = (0...16).map { Float($0) / 16.0 }
+        let identityTetra: [SIMD3<Float>] = [
+            SIMD3<Float>(1, 0, 0),
+            SIMD3<Float>(0, 1, 0),
+            SIMD3<Float>(0, 0, 1),
+            SIMD3<Float>(0, 1, 1),
+            SIMD3<Float>(1, 0, 1),
+            SIMD3<Float>(1, 1, 0),
+        ]
+        return V18StockProfile(
+            id: "v18.neutral",
+            displayName: "Neutral",
+            isMono: false,
+            evBias: 0.0,
+            colorSliceDL: [0, 0, 0, 0, 0, 0],
+            colorSliceCMult: [1, 1, 1, 1, 1, 1],
+            colorSliceDHRad: [0, 0, 0, 0, 0, 0],
+            darkKMax: 0.0,
+            hiPopStrength: 0.0,
+            splitToneScale: 0.0,
+            subtractiveDensity: 0.0,
+            satKnee: 0.14,
+            satSpan: 0.045,
+            blueSkyDensity: 0.0,
+            blueSkyHueRad: 0.0,
+            midClarity: 0.0,
+            fineAcutance: 0.0,
+            grainStrength: 0.0,
+            printEngine: V18PrintEngineWeights(
+                knotsR: identityKnots,
+                knotsG: identityKnots,
+                knotsB: identityKnots,
+                tetraVertices: identityTetra,
+                satBoostFactor: 1.0,
+                subDensityCoeff: 0.0,
+                hiDesatCoeff: 0.0
+            ),
+            bwKnots: [],
+            bwRGBMix: SIMD3<Float>(0, 0, 0)
+        )
+    }()
 }
 
 public enum BetterCamV18Weights {
@@ -784,6 +828,7 @@ public enum BetterCamV18Weights {
     ]
 
     public static let stocks: [V18StockProfile] = [
+        V18StockProfile.neutral,
         V18StockProfile(
             id: "v18.drama", displayName: "Drama", isMono: false,
             evBias: -0.005583599,

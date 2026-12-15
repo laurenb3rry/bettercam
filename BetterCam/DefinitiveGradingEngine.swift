@@ -56,12 +56,25 @@ enum DefinitiveGradingEngine {
     private static var _lastTelemetry: RenderTelemetry?
     static var lastRenderTelemetry: RenderTelemetry? { telemetryLock.withLock { _lastTelemetry } }
 
-    /// Shared unified 12 Hz async v18 grading planner driving the live viewfinder.
+    enum LivePreviewMode: Sendable {
+        case neutralPassthrough
+        case liveColorist
+    }
+    static var livePreviewMode: LivePreviewMode = .neutralPassthrough
+    static var isLiveColorGradingEnabled: Bool = false
+
+    private static var isNeutralPassthroughActive: Bool {
+        !isLiveColorGradingEnabled || livePreviewMode == .neutralPassthrough
+    }
+
+    /// Shared unified async v18 grading planner (inactive in neutral passthrough mode).
     static let sharedPlanner = LiveGradingPlanner()
 
     static func warm() {
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = sharedPlanner
+            if !isNeutralPassthroughActive {
+                _ = sharedPlanner
+            }
             guard MetalRuntime.shared != nil else { return }
             Task { @MainActor in
                 DefinitiveEngineStatus.shared.updateLUTSource("V18 METAL")
@@ -70,46 +83,28 @@ enum DefinitiveGradingEngine {
         }
     }
 
+    static func decodeMode(for look: DefinitiveLookID) -> RawDecodeMode {
+        look.isNeutral ? .neutralDisplay : .linearV18
+    }
+
     static func purgeMemory() {
         stillMaskLock.withLock { stillMaskLRU.removeAll() }
         MetalRuntime.shared?.purgeTilePool()
     }
 
-    static func notifyLensOrGenerationChange(newGeneration: Int, look: DefinitiveLookID) {
-        sharedPlanner.onLensOrGenerationChange(newGeneration: newGeneration, look: look)
-        MetalRuntime.shared?.invalidateGradedRing()
-    }
-
     static func notifyLookChange(to look: DefinitiveLookID) {
+        guard !isNeutralPassthroughActive else { return }
         sharedPlanner.resetForLookChange(to: look)
     }
 
     static func setZoomActive(_ active: Bool, now: CFTimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard !isNeutralPassthroughActive else { return }
         sharedPlanner.setZoomActive(active, now: now)
     }
 
     static func noteZoomScrub(now: CFTimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard !isNeutralPassthroughActive else { return }
         sharedPlanner.noteZoomScrub(now: now)
-    }
-
-    static func setLensSwitchFrozen(_ frozen: Bool, now: CFTimeInterval = ProcessInfo.processInfo.systemUptime) {
-        sharedPlanner.setLensSwitchFrozen(frozen, now: now)
-    }
-
-    /// Zero-copy pin of the latest completed graded viewfinder ring texture as the outgoing
-    /// lens-switch zoom-bridge source (zero extra GPU copy; stays alive across generation change).
-    @discardableResult
-    static func captureOutgoingViewfinderBridgeFrame() -> Bool {
-        MetalRuntime.shared?.captureOutgoingBridgeFrame() ?? false
-    }
-
-    /// Releases the pinned outgoing lens-switch zoom-bridge texture back to the graded ring pool.
-    static func clearOutgoingViewfinderBridgeFrame() {
-        MetalRuntime.shared?.clearOutgoingBridgeFrame()
-    }
-
-    static func hasOutgoingViewfinderBridgeFrame() -> Bool {
-        MetalRuntime.shared?.hasOutgoingBridgeFrame() ?? false
     }
 
     // MARK: - Color-Space Conversion Helpers (CPU <-> GPU Parity)
@@ -322,6 +317,51 @@ enum DefinitiveGradingEngine {
         return tex
     }
 
+    private static func makeNeutralGradingState(
+        padTone: Float,
+        padColor: Float,
+        userEV: Double,
+        userWarmth: Double,
+        userContrast: Double,
+        userShadows: Double,
+        userSky: Double,
+        hasDepthMap: Bool
+    ) -> V18GradingState {
+        let tone = clamp(padTone.isFinite ? padTone : 0.0, -1.0, 1.0)
+        let color = clamp(padColor.isFinite ? padColor : 0.0, -1.0, 1.0)
+        let evDelta = userEV.isFinite ? Float(userEV) : 0.0
+        let warmthDelta = userWarmth.isFinite ? Float(userWarmth) : 0.0
+        let contrastDelta = userContrast.isFinite ? Float(userContrast) : 0.0
+        let shadowDelta = userShadows.isFinite ? Float(userShadows) : 0.0
+        let skyDelta = userSky.isFinite ? Float(userSky) : 0.0
+
+        var k = V18ControllerKnobs.neutral
+        k.ev = clamp(evDelta + tone * 0.34, -3.5, 3.5)
+        k.wbTemp = clamp(warmthDelta * 0.14, -0.35, 0.35)
+        k.contrast = clamp(1.0 + contrastDelta * 0.28 - tone * 0.14, 0.65, 1.65)
+        k.shLift = clamp(shadowDelta * 0.55 + tone * 0.25, -0.55, 1.35)
+        k.skyND = clamp(skyDelta * 0.45, -1.60, 0.60)
+        return V18GradingState(
+            lookID: .neutral,
+            rawKnobs: .neutral,
+            resolvedKnobs: k,
+            nightCleanMud: 0.0,
+            halBoost: 0.0,
+            twiArchEV: 0.0,
+            fgKeyEV: 0.0,
+            darkK: 0.0,
+            p20L: 0.18,
+            p55L: 0.50,
+            padTone: tone,
+            padColor: color,
+            skyFrac: 0.0,
+            perFrac: 0.0,
+            diagnosticTag: "neutral-p3",
+            schemaVersion: BetterCamV18Weights.schemaVersion,
+            hasDepthMap: hasDepthMap
+        )
+    }
+
     private static func makeFrameUniforms(
         state: V18GradingState,
         fullW: Int,
@@ -356,15 +396,17 @@ enum DefinitiveGradingEngine {
         if isViewfinder { flags |= V18FrameUniforms.flagIsViewfinder }
         if videoEncoding?.tier == .tier1HighLatitudeHLG { flags |= V18FrameUniforms.flagIsHLG10 }
         if enableClarityAcutance { flags |= V18FrameUniforms.flagEnableClarityAcutance }
+        if state.lookID.isNeutral { flags |= V18FrameUniforms.flagIsNeutral }
 
         let enc = videoEncoding
+        let safeCrop: Float = cropFactor.isFinite ? max(1.0, cropFactor) : 1.0
         return V18FrameUniforms(
             resolved0: SIMD4<Float>(k.ev, k.contrast, k.pivot, k.shLift),
             resolved1: SIMD4<Float>(k.wbTemp, k.skyND, k.depthNF, k.subjWin),
             resolved2: SIMD4<Float>(k.midVib, k.subDens, state.nightCleanMud, state.halBoost),
             resolved3: SIMD4<Float>(state.twiArchEV, state.fgKeyEV, state.darkK, state.padColor),
             userAdjust: SIMD4<Float>(Float(userSaturation), Float(userHighlights), state.padTone, viewfinderContrastScale),
-            vfTransform: SIMD4<Float>(cropFactor, srcW, srcH, 0.0),
+            vfTransform: SIMD4<Float>(safeCrop, srcW, srcH, 0.0),
             tileGeom: SIMD4<UInt32>(UInt32(max(1, fullW)), UInt32(max(1, fullH)), UInt32(max(0, tileOriginX)), UInt32(max(0, tileOriginY))),
             tileCrop: SIMD4<UInt32>(UInt32(max(0, tileCropX0)), UInt32(max(0, tileCropY0)), UInt32(max(1, outW)), UInt32(max(1, outH))),
             flagsAndSeed: SIMD4<UInt32>(
@@ -567,544 +609,83 @@ enum DefinitiveGradingEngine {
         }
     }
 
-    // MARK: - Live Viewfinder Frame Bridge (12 Hz Async via Shared LiveGradingPlanner)
+    // MARK: - Live 120Hz Neutral Passthrough Metal Viewfinder (Zero waitUntilCompleted!)
 
     private struct PreviewFrameHold: @unchecked Sendable {
         let buffer: CVPixelBuffer
         var lumaTex: CVMetalTexture?
         var chromaTex: CVMetalTexture?
-        var extraTextures: [MTLTexture]
-    }
-
-    private final class ViewfinderFrameBridge {
-        private let lock = NSLock()
-        private let queue = DispatchQueue(label: "bettercam.v18.vf.planner", qos: .utility)
-        private let planner: LiveGradingPlanner
-        private var busy = false
-        private var lastDispatch: TimeInterval = 0
-        private var hasSampled = false
-        private var lastLookID: String = ""
-        private var lastObservedUnfreezeEpoch: UInt64 = 0
-
-        init(planner: LiveGradingPlanner) {
-            self.planner = planner
-            self.lastObservedUnfreezeEpoch = planner.currentLensSwitchUnfreezeEpoch()
-        }
-
-        func snapshotState(for look: DefinitiveLookID) -> (state: V18GradingState, solvedUserEV: Float, masks: V18ProxyMasks, maskEpoch: UInt64) {
-            planner.snapshotState(for: look)
-        }
-
-        func needsSyncIngest(for look: DefinitiveLookID) -> Bool {
-            lock.withLock { !hasSampled || lastLookID != look.rawValue }
-        }
-
-        func ingestSynchronously(
-            pixelBuffer: CVPixelBuffer,
-            crop: Double,
-            look: DefinitiveLookID,
-            padTone: Float,
-            padColor: Float,
-            userEV: Double = 0.0,
-            captureBiasEV: Double = 0.0
-        ) {
-            processFrame(
-                pixelBuffer: pixelBuffer,
-                crop: crop,
-                look: look,
-                padTone: padTone,
-                padColor: padColor,
-                userEV: userEV,
-                captureBiasEV: captureBiasEV,
-                forceImmediate: true
-            )
-        }
-
-        func ingestIfDue(
-            pixelBuffer: CVPixelBuffer,
-            crop: Double,
-            look: DefinitiveLookID,
-            padTone: Float,
-            padColor: Float,
-            userEV: Double = 0.0,
-            captureBiasEV: Double = 0.0
-        ) {
-            let now = ProcessInfo.processInfo.systemUptime
-            let interval = 1.0 / LiveGradingPlanner.defaultTargetHz
-            let lensSwitchFrozen = planner.isLensSwitchFreezeActive()
-            if lensSwitchFrozen { return }
-            let unfreezeEpoch = planner.currentLensSwitchUnfreezeEpoch()
-            let zoomFrozen = planner.isZoomFrozen(now: now)
-            let (run, lookChanged): (Bool, Bool) = lock.withLock {
-                let changed = !hasSampled || lastLookID != look.rawValue
-                let justUnfroze = (unfreezeEpoch != lastObservedUnfreezeEpoch)
-                if !changed && !justUnfroze && zoomFrozen { return (false, false) }
-                guard !busy, changed || justUnfroze || (now - lastDispatch >= interval) else { return (false, false) }
-                busy = true
-                lastDispatch = now
-                lastObservedUnfreezeEpoch = unfreezeEpoch
-                return (true, changed)
-            }
-            guard run else { return }
-            let hold = PreviewFrameHold(buffer: pixelBuffer, lumaTex: nil, chromaTex: nil, extraTextures: [])
-            queue.async { [weak self] in
-                guard let self else { return }
-                defer { self.lock.withLock { self.busy = false } }
-                self.processFrame(
-                    pixelBuffer: hold.buffer,
-                    crop: crop,
-                    look: look,
-                    padTone: padTone,
-                    padColor: padColor,
-                    userEV: userEV,
-                    captureBiasEV: captureBiasEV,
-                    forceImmediate: lookChanged
-                )
-            }
-        }
-
-        private static func decodePixelToLinearSRGB(
-            sigR: Float, sigG: Float, sigB: Float, enc: VideoColorEncodingV9
-        ) -> (r: Float, g: Float, b: Float) {
-            let lr = DefinitiveGradingEngine.transferToLinearScalar(max(0, sigR), transfer: enc.transfer)
-            let lg = DefinitiveGradingEngine.transferToLinearScalar(max(0, sigG), transfer: enc.transfer)
-            let lb = DefinitiveGradingEngine.transferToLinearScalar(max(0, sigB), transfer: enc.transfer)
-            var sr: Float, sg: Float, sb: Float
-            switch enc.primaries {
-            case .rec2020:
-                sr =  1.66049100 * lr - 0.58764114 * lg - 0.07284986 * lb
-                sg = -0.12455047 * lr + 1.13289990 * lg - 0.00834942 * lb
-                sb = -0.01815076 * lr - 0.10057890 * lg + 1.11872966 * lb
-            case .displayP3:
-                sr =  1.22494018 * lr - 0.22494018 * lg
-                sg = -0.04205695 * lr + 1.04205695 * lg
-                sb = -0.01963755 * lr - 0.07863604 * lg + 1.09827359 * lb
-            case .rec709:
-                sr = lr; sg = lg; sb = lb
-            }
-            let y = max(0.2126 * sr + 0.7152 * sg + 0.0722 * sb, 0.0)
-            let mn = min(sr, min(sg, sb))
-            if mn < 0.0 {
-                if y > 1e-7 {
-                    let t = y / (y - mn)
-                    sr = max(0.0, y + t * (sr - y))
-                    sg = max(0.0, y + t * (sg - y))
-                    sb = max(0.0, y + t * (sb - y))
-                } else {
-                    sr = 0.0; sg = 0.0; sb = 0.0
-                }
-            }
-            return (sr, sg, sb)
-        }
-
-        private func processFrame(
-            pixelBuffer pb: CVPixelBuffer,
-            crop: Double,
-            look: DefinitiveLookID,
-            padTone: Float,
-            padColor: Float,
-            userEV: Double,
-            captureBiasEV: Double,
-            forceImmediate: Bool
-        ) {
-            guard !planner.isLensSwitchFreezeActive() else { return }
-            let t0 = ProcessInfo.processInfo.systemUptime
-            let enc = VideoColorEncodingV9(pixelBuffer: pb)
-            guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return }
-            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-
-            let planar = enc.isBiPlanarYUV == 1 && CVPixelBufferGetPlaneCount(pb) >= 2
-            let w = planar ? CVPixelBufferGetWidthOfPlane(pb, 0) : CVPixelBufferGetWidth(pb)
-            let h = planar ? CVPixelBufferGetHeightOfPlane(pb, 0) : CVPixelBufferGetHeight(pb)
-            guard w >= 32, h >= 24,
-                  let base0 = planar ? CVPixelBufferGetBaseAddressOfPlane(pb, 0) : CVPixelBufferGetBaseAddress(pb) else { return }
-            let bpr0 = planar ? CVPixelBufferGetBytesPerRowOfPlane(pb, 0) : CVPixelBufferGetBytesPerRow(pb)
-            let base1 = planar ? CVPixelBufferGetBaseAddressOfPlane(pb, 1) : nil
-            let bpr1 = planar ? CVPixelBufferGetBytesPerRowOfPlane(pb, 1) : 0
-            let w1 = planar ? CVPixelBufferGetWidthOfPlane(pb, 1) : 0
-            let h1 = planar ? CVPixelBufferGetHeightOfPlane(pb, 1) : 0
-
-            let rotateRight = w > h
-            let pw = 96
-            let ph = 128
-            let invCrop = 1.0 / max(1.0, crop)
-            let kr: Float = (enc.matrix == .bt601) ? 0.299 : ((enc.matrix == .bt2020) ? 0.2627 : 0.2126)
-            let kb: Float = (enc.matrix == .bt601) ? 0.114 : ((enc.matrix == .bt2020) ? 0.0593 : 0.0722)
-            let kg: Float = max(1e-4, 1.0 - kr - kb)
-
-            let biasGain: Float = (captureBiasEV.isFinite && abs(captureBiasEV) > 1e-5) ? exp2f(Float(captureBiasEV)) : 1.0
-            let safeUserEV: Float = userEV.isFinite ? Float(userEV) : 0.0
-
-            var proxyLinearSRGB = [Float](repeating: 0, count: pw * ph * 4)
-            for py in 0..<ph {
-                let v = (Double(py) + 0.5) / Double(ph)
-                for px in 0..<pw {
-                    let u = (Double(px) + 0.5) / Double(pw)
-                    let cu = (u - 0.5) * invCrop + 0.5
-                    let cv = (v - 0.5) * invCrop + 0.5
-                    let su = rotateRight ? cv : cu
-                    let sv = rotateRight ? (1.0 - cu) : cv
-                    let sx = max(0, min(w - 1, Int(su * Double(w))))
-                    let sy = max(0, min(h - 1, Int(sv * Double(h))))
-
-                    let sigR: Float, sigG: Float, sigB: Float
-                    if planar, let base1, w1 > 0, h1 > 0 {
-                        let cx = max(0, min(w1 - 1, sx / 2))
-                        let cy = max(0, min(h1 - 1, sy / 2))
-                        var yv: Float, cb: Float, cr: Float
-                        if enc.bitDepth == 10 {
-                            let yRow = base0.advanced(by: sy * bpr0).assumingMemoryBound(to: UInt16.self)
-                            let cRow = base1.advanced(by: cy * bpr1).assumingMemoryBound(to: UInt16.self)
-                            yv = Float(yRow[sx]) / 65535.0
-                            cb = Float(cRow[cx * 2]) / 65535.0 - 0.5
-                            cr = Float(cRow[cx * 2 + 1]) / 65535.0 - 0.5
-                            if enc.range == .video {
-                                yv = max(0, (yv - 64.0 / 1023.0) * (1023.0 / 876.0))
-                                cb *= (1023.0 / 896.0)
-                                cr *= (1023.0 / 896.0)
-                            }
-                        } else {
-                            let yRow = base0.advanced(by: sy * bpr0).assumingMemoryBound(to: UInt8.self)
-                            let cRow = base1.advanced(by: cy * bpr1).assumingMemoryBound(to: UInt8.self)
-                            yv = Float(yRow[sx]) / 255.0
-                            cb = Float(cRow[cx * 2]) / 255.0 - 0.5
-                            cr = Float(cRow[cx * 2 + 1]) / 255.0 - 0.5
-                            if enc.range == .video {
-                                yv = max(0, (yv - 16.0 / 255.0) * (255.0 / 219.0))
-                                cb *= (255.0 / 224.0)
-                                cr *= (255.0 / 224.0)
-                            }
-                        }
-                        sigR = yv + 2.0 * (1.0 - kr) * cr
-                        sigB = yv + 2.0 * (1.0 - kb) * cb
-                        sigG = (yv - kr * sigR - kb * sigB) / kg
-                    } else {
-                        let row = base0.advanced(by: sy * bpr0).assumingMemoryBound(to: UInt8.self)
-                        let i = sx * 4
-                        sigB = Float(row[i]) / 255.0
-                        sigG = Float(row[i + 1]) / 255.0
-                        sigR = Float(row[i + 2]) / 255.0
-                    }
-
-                    let lin = Self.decodePixelToLinearSRGB(sigR: sigR, sigG: sigG, sigB: sigB, enc: enc)
-                    let outIdx = (py * pw + px) * 4
-                    proxyLinearSRGB[outIdx]     = lin.r * biasGain
-                    proxyLinearSRGB[outIdx + 1] = lin.g * biasGain
-                    proxyLinearSRGB[outIdx + 2] = lin.b * biasGain
-                    proxyLinearSRGB[outIdx + 3] = 1.0
-                }
-            }
-
-            _ = planner.ingestViewfinderFrameIfDue(
-                linearSRGBProxy: proxyLinearSRGB,
-                width: pw,
-                height: ph,
-                pixelBuffer: pb,
-                look: look,
-                padTone: padTone,
-                padColor: padColor,
-                userEV: safeUserEV,
-                timestamp: t0,
-                forceImmediate: forceImmediate
-            )
-
-            lock.withLock {
-                self.hasSampled = true
-                self.lastLookID = look.rawValue
-            }
-            let ms = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
-            BCPERFLogger.emit(stage: .vfPlanUpdate, ms: ms, width: w, height: h, sampleEvery: 12)
-        }
-    }
-
-    // MARK: - Live 60fps Async Viewfinder Rendering (Zero waitUntilCompleted!)
-
-    enum SnapshotOrientation: Int32 {
-        case portrait = 0       // identity
-        case rotate90CW = 1     // landscapeRight (90° CW)
-        case rotate180 = 2      // portraitUpsideDown (180°)
-        case rotate90CCW = 3    // landscapeLeft (90° CCW)
     }
 
     #if canImport(QuartzCore)
     static func renderViewfinderAsync(
         pixelBuffer: CVPixelBuffer,
-        pts: Double,
         into layer: CAMetalLayer,
         look: DefinitiveLookID,
-        cropFactor: Double,
-        exposureEV: Double,
-        captureBiasEV: Double = 0.0,
-        physicalEV100: Float,
-        generation: Int = 0,
-        padTone: Float = 0.0,
-        padColor: Float = 0.0,
-        bridgeScale: Float = 1.0,
-        crossfadeAlpha: Float = 1.0,
-        onFrameTimeMs: ((Double) -> Void)? = nil,
-        onComplete: @escaping (Bool) -> Void = { _ in }
+        encoding: VideoColorEncodingV9,
+        exposureEV: Float,
+        captureBiasEV: Float,
+        padTone: Float,
+        padColor: Float,
+        cropFactor: Float,
+        displayAlpha: Float = 1.0,
+        onComplete: @escaping @Sendable () -> Void
     ) {
-        _ = pts
-        _ = physicalEV100
         let t0 = ProcessInfo.processInfo.systemUptime
         guard let rt = MetalRuntime.shared, rt.vfInFlight.wait(timeout: .now()) == .success else {
-            onComplete(false)
+            onComplete()
             return
         }
-        rt.vfBridge.ingestIfDue(
+
+        let safeCrop: Float = cropFactor.isFinite ? max(1.0, cropFactor) : 1.0
+        _ = (look, exposureEV, captureBiasEV, padTone, padColor, displayAlpha)
+        renderNeutralViewfinderAsync(
             pixelBuffer: pixelBuffer,
-            crop: cropFactor,
-            look: look,
-            padTone: padTone,
-            padColor: padColor,
-            userEV: exposureEV,
-            captureBiasEV: captureBiasEV
+            into: layer,
+            encoding: encoding,
+            cropFactor: safeCrop,
+            runtime: rt,
+            startTime: t0,
+            onComplete: onComplete
         )
-        let snap = rt.vfBridge.snapshotState(for: look)
-        let outgoingBridgeTex: MTLTexture? = (crossfadeAlpha < 0.999) ? rt.currentOutgoingBridgeTexture() : nil
+    }
+
+    private static func renderNeutralViewfinderAsync(
+        pixelBuffer: CVPixelBuffer,
+        into layer: CAMetalLayer,
+        encoding: VideoColorEncodingV9,
+        cropFactor: Float,
+        runtime rt: MetalRuntime,
+        startTime t0: TimeInterval,
+        onComplete: @escaping @Sendable () -> Void
+    ) {
+        let safeCrop: Float = cropFactor.isFinite ? max(1.0, cropFactor) : 1.0
         guard let drawable = layer.nextDrawable(),
-              let cb = makeViewfinderCommandBuffer(
+              let cb = makeNeutralViewfinderCommandBuffer(
                 pixelBuffer: pixelBuffer,
                 outTexture: drawable.texture,
-                look: look,
-                crop: cropFactor,
-                exposureEV: exposureEV,
-                captureBiasEV: captureBiasEV,
-                padTone: padTone,
-                padColor: padColor,
-                state: snap.state,
-                solvedUserEV: snap.solvedUserEV,
-                masks: snap.masks,
-                maskEpoch: snap.maskEpoch,
+                encoding: encoding,
+                cropFactor: safeCrop,
                 runtime: rt,
-                forSnapshot: false,
-                outgoingBridgeTex: outgoingBridgeTex,
-                bridgeScale: bridgeScale,
-                crossfadeAlpha: crossfadeAlpha
+                forSnapshot: false
               ) else {
             rt.vfInFlight.signal()
-            onComplete(false)
+            onComplete()
             return
         }
         let outW = drawable.texture.width, outH = drawable.texture.height
-        // Zero-cost (< 0.2 ms) GPU blit copy of the already-graded drawable into the 3-slot .private ring buffer
-        // BEFORE cb.present(drawable) so shutter press can extract a <=1024px oriented P3 snapshot in < 2 ms
-        // and lens switches can zero-copy pin the outgoing graded frame for 120Hz zoom-bridge crossfading!
-        var ringWrite: (slot: Int, texture: MTLTexture, epoch: UInt64)? = rt.beginGradedRingWrite(matching: drawable.texture)
-        if let rw = ringWrite {
-            if let blit = cb.makeBlitCommandEncoder() {
-                blit.copy(
-                    from: drawable.texture,
-                    sourceSlice: 0,
-                    sourceLevel: 0,
-                    sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: outW, height: outH, depth: 1),
-                    to: rw.texture,
-                    destinationSlice: 0,
-                    destinationLevel: 0,
-                    destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-                )
-                blit.endEncoding()
-            } else {
-                rt.finishGradedRingWrite(slot: rw.slot, epoch: rw.epoch, generation: generation, succeeded: false)
-                ringWrite = nil
-            }
-        }
-        let committedRingWrite = ringWrite
         cb.present(drawable)
-        cb.addCompletedHandler { completedCB in
-            let presented = (completedCB.status == .completed)
-            if presented {
-                SkySegmentationEngine.shared.markFirstViewfinderFrameRendered()
-            }
-            if let rw = committedRingWrite {
-                rt.finishGradedRingWrite(
-                    slot: rw.slot,
-                    epoch: rw.epoch,
-                    generation: generation,
-                    succeeded: presented
-                )
-            }
+        cb.addCompletedHandler { _ in
             rt.vfInFlight.signal()
             let ms = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
-            onFrameTimeMs?(ms)
             BCPERFLogger.emit(stage: .vfFrame, ms: ms, width: outW, height: outH, sampleEvery: 30)
-            onComplete(presented)
-        }
-        cb.commit()
-    }
-
-    /// Ultra-lightweight (< 0.25 ms) 120Hz GPU zoom-bridge render of the pinned outgoing graded frame
-    /// while a physical camera switch reconfigures `AVCaptureSession` on the background camera queue.
-    static func renderViewfinderBridgeOnlyAsync(
-        into layer: CAMetalLayer,
-        bridgeScale: Float,
-        onComplete: @escaping (Bool, Double) -> Void = { _, _ in }
-    ) {
-        let t0 = ProcessInfo.processInfo.systemUptime
-        guard let rt = MetalRuntime.shared,
-              let bridgeTex = rt.currentOutgoingBridgeTexture(),
-              rt.vfInFlight.wait(timeout: .now()) == .success else {
-            onComplete(false, 0.0)
-            return
-        }
-        guard let drawable = layer.nextDrawable(),
-              let cb = rt.previewQueue.makeCommandBuffer(),
-              let comp = cb.makeComputeCommandEncoder() else {
-            rt.vfInFlight.signal()
-            onComplete(false, 0.0)
-            return
-        }
-        let outW = drawable.texture.width
-        let outH = drawable.texture.height
-        var bp = ViewfinderBridgeParams(
-            bridgeScale: max(0.35, bridgeScale),
-            crossfadeAlpha: 0.0,
-            hasBridge: 1
-        )
-        comp.setComputePipelineState(rt.pViewfinderBridgeZoom)
-        comp.setTexture(bridgeTex, index: 0)
-        comp.setTexture(drawable.texture, index: 1)
-        comp.setBytes(&bp, length: MemoryLayout<ViewfinderBridgeParams>.stride, index: 0)
-        comp.dispatchThreads(
-            MTLSize(width: outW, height: outH, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-        )
-        comp.endEncoding()
-        cb.present(drawable)
-        cb.addCompletedHandler { completedCB in
-            withExtendedLifetime(bridgeTex) {}
-            rt.vfInFlight.signal()
-            let ms = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
-            onComplete(completedCB.status == .completed, ms)
+            onComplete()
         }
         cb.commit()
     }
     #endif
 
-    /// Non-blocking `< 2 ms` graded viewfinder snapshot directly from the 2-slot `.bgr10a2Unorm` `.private`
-    /// ring buffer via a single-pass bilinear downsample + UV-space rotation compute kernel with
-    /// `cb.addCompletedHandler` (ZERO `waitUntilCompleted()`, ZERO `CIContext`, ZERO `sessionQueue` contention).
-    static func captureInstantGradedViewfinderSnapshotAsync(
-        maxSide: Int = 1024,
-        orientation: SnapshotOrientation = .portrait,
-        expectedGeneration: Int? = nil,
-        maxAgeSeconds: TimeInterval = 1.5,
-        completion: @escaping (CGImage?) -> Void
-    ) {
-        guard maxSide > 0, let rt = MetalRuntime.shared else {
-            completion(nil)
-            return
-        }
-        guard let ring = rt.acquireGradedRingRead(expectedGeneration: expectedGeneration, maxAgeSeconds: maxAgeSeconds) else {
-            completion(nil)
-            return
-        }
-
-        let inW = ring.texture.width
-        let inH = ring.texture.height
-        let longEdge = max(inW, inH)
-        guard longEdge > 0 else {
-            rt.releaseGradedRingRead(slot: ring.slot)
-            completion(nil)
-            return
-        }
-
-        let scale = min(1.0, Double(maxSide) / Double(longEdge))
-        let swapsAxes = (orientation == .rotate90CW || orientation == .rotate90CCW)
-        let outW = max(1, Int((Double(swapsAxes ? inH : inW) * scale).rounded()))
-        let outH = max(1, Int((Double(swapsAxes ? inW : inH) * scale).rounded()))
-
-        let outDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: outW, height: outH, mipmapped: false
-        )
-        outDesc.usage = [.shaderWrite]
-        outDesc.storageMode = .shared
-        guard let outTex = rt.device.makeTexture(descriptor: outDesc),
-              let cb = rt.snapshotQueue.makeCommandBuffer(),
-              let enc = cb.makeComputeCommandEncoder() else {
-            rt.releaseGradedRingRead(slot: ring.slot)
-            completion(nil)
-            return
-        }
-
-        var params = DownsampleSnapshotParams(
-            outW: UInt32(outW),
-            outH: UInt32(outH),
-            orientationMode: orientation.rawValue
-        )
-        enc.setComputePipelineState(rt.pDownsampleSnapshot)
-        enc.setTexture(ring.texture, index: 0)
-        enc.setTexture(outTex, index: 1)
-        enc.setBytes(&params, length: MemoryLayout<DownsampleSnapshotParams>.stride, index: 0)
-        enc.dispatchThreads(
-            MTLSize(width: outW, height: outH, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-        )
-        enc.endEncoding()
-
-        cb.addCompletedHandler { completedCB in
-            rt.releaseGradedRingRead(slot: ring.slot)
-            guard completedCB.status == .completed else {
-                completion(nil)
-                return
-            }
-            completion(cgImageRGBA8(from: outTex, width: outW, height: outH))
-        }
-        cb.commit()
-    }
-
-    /// Instant `< 2 ms` graded viewfinder snapshot directly from the 2-slot `.bgr10a2Unorm` `.private`
-    /// ring buffer via a single-pass bilinear downsample + UV-space rotation compute kernel.
-    /// Zero 8-pass re-grade, zero `CIContext` for any device orientation, zero `sessionQueue` contention!
-    static func captureInstantGradedViewfinderSnapshot(
-        maxSide: Int = 1024,
-        orientation: SnapshotOrientation = .portrait,
-        expectedGeneration: Int? = nil,
-        maxAgeSeconds: TimeInterval = 1.5
-    ) -> CGImage? {
-        guard maxSide > 0, let rt = MetalRuntime.shared else { return nil }
-        guard let ring = rt.acquireGradedRingRead(expectedGeneration: expectedGeneration, maxAgeSeconds: maxAgeSeconds) else {
-            return nil
-        }
-        defer { rt.releaseGradedRingRead(slot: ring.slot) }
-
-        let inW = ring.texture.width
-        let inH = ring.texture.height
-        let longEdge = max(inW, inH)
-        guard longEdge > 0 else { return nil }
-
-        let scale = min(1.0, Double(maxSide) / Double(longEdge))
-        let swapsAxes = (orientation == .rotate90CW || orientation == .rotate90CCW)
-        let outW = max(1, Int((Double(swapsAxes ? inH : inW) * scale).rounded()))
-        let outH = max(1, Int((Double(swapsAxes ? inW : inH) * scale).rounded()))
-
-        return rt.snapshotOutLock.withLock {
-            guard let outTex = rt.acquireSnapshotOutRGBA8Locked(width: outW, height: outH),
-                  let cb = rt.snapshotQueue.makeCommandBuffer(),
-                  let enc = cb.makeComputeCommandEncoder() else { return nil }
-            var params = DownsampleSnapshotParams(
-                outW: UInt32(outW),
-                outH: UInt32(outH),
-                orientationMode: orientation.rawValue
-            )
-            enc.setComputePipelineState(rt.pDownsampleSnapshot)
-            enc.setTexture(ring.texture, index: 0)
-            enc.setTexture(outTex, index: 1)
-            enc.setBytes(&params, length: MemoryLayout<DownsampleSnapshotParams>.stride, index: 0)
-            enc.dispatchThreads(
-                MTLSize(width: outW, height: outH, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-            )
-            enc.endEncoding()
-            cb.commit()
-            cb.waitUntilCompleted()
-            guard cb.status == .completed else { return nil }
-            return cgImageRGBA8(from: outTex, width: outW, height: outH)
-        }
-    }
-
-    /// Crisp 720px shutter snapshot from the exact same v18 viewfinder Metal shader.
+    /// Crisp 720px shutter snapshot via the single-pass neutral viewfinder Metal shader.
     static func renderViewfinderSnapshot(
         _ buffer: CVPixelBuffer,
         look: DefinitiveLookID,
@@ -1115,6 +696,7 @@ enum DefinitiveGradingEngine {
         padTone: Float = 0.0,
         padColor: Float = 0.0
     ) -> CGImage? {
+        _ = (look, exposureEV, captureBiasEV, padTone, padColor)
         guard let rt = MetalRuntime.shared else { return nil }
         let srcW = CVPixelBufferGetWidth(buffer), srcH = CVPixelBufferGetHeight(buffer)
         let h = min(maxSide, max(srcW, srcH))
@@ -1123,21 +705,13 @@ enum DefinitiveGradingEngine {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
         desc.usage = [.shaderWrite]
         desc.storageMode = .shared
-        let snap = rt.vfBridge.snapshotState(for: look)
+        let encoding = VideoColorEncodingV9(pixelBuffer: buffer)
         guard let outTex = rt.device.makeTexture(descriptor: desc),
-              let cb = makeViewfinderCommandBuffer(
+              let cb = makeNeutralViewfinderCommandBuffer(
                 pixelBuffer: buffer,
                 outTexture: outTex,
-                look: look,
-                crop: crop,
-                exposureEV: exposureEV,
-                captureBiasEV: captureBiasEV,
-                padTone: padTone,
-                padColor: padColor,
-                state: snap.state,
-                solvedUserEV: snap.solvedUserEV,
-                masks: snap.masks,
-                maskEpoch: snap.maskEpoch,
+                encoding: encoding,
+                cropFactor: Float(max(1.0, crop)),
                 runtime: rt,
                 forSnapshot: true
               ) else { return nil }
@@ -1147,36 +721,25 @@ enum DefinitiveGradingEngine {
         return cgImageRGBA8(from: outTex)
     }
 
-    private static func makeViewfinderCommandBuffer(
+    private static func makeNeutralViewfinderCommandBuffer(
         pixelBuffer: CVPixelBuffer,
         outTexture: MTLTexture,
-        look: DefinitiveLookID,
-        crop: Double,
-        exposureEV: Double,
-        captureBiasEV: Double,
-        padTone: Float,
-        padColor: Float,
-        state liveState: V18GradingState,
-        solvedUserEV: Float,
-        masks: V18ProxyMasks,
-        maskEpoch: UInt64,
+        encoding enc: VideoColorEncodingV9,
+        cropFactor: Float,
         runtime rt: MetalRuntime,
-        forSnapshot: Bool = false,
-        outgoingBridgeTex: MTLTexture? = nil,
-        bridgeScale: Float = 1.0,
-        crossfadeAlpha: Float = 1.0
+        forSnapshot: Bool = false
     ) -> MTLCommandBuffer? {
         guard let tc = rt.textureCache else { return nil }
         let outW = outTexture.width, outH = outTexture.height
         guard outW > 0, outH > 0 else { return nil }
         rt.flushTextureCachePeriodicallyIfNeeded()
 
-        let enc = VideoColorEncodingV9(pixelBuffer: pixelBuffer)
         let srcW = CVPixelBufferGetWidth(pixelBuffer), srcH = CVPixelBufferGetHeight(pixelBuffer)
+        let isBiPlanar = (enc.isBiPlanarYUV == 1) && (CVPixelBufferGetPlaneCount(pixelBuffer) >= 2)
 
         var cvTex0: CVMetalTexture?, cvTex1: CVMetalTexture?
         rt.textureCacheLock.withLock {
-            if enc.isBiPlanarYUV == 1 {
+            if isBiPlanar {
                 let yFmt: MTLPixelFormat = (enc.bitDepth == 10) ? .r16Unorm : .r8Unorm
                 let cFmt: MTLPixelFormat = (enc.bitDepth == 10) ? .rg16Unorm : .rg8Unorm
                 CVMetalTextureCacheCreateTextureFromImage(
@@ -1199,171 +762,37 @@ enum DefinitiveGradingEngine {
         let t1 = cvTex1.flatMap { CVMetalTextureGetTexture($0) } ?? t0
 
         let cmdQueue = forSnapshot ? rt.snapshotQueue : rt.previewQueue
-        guard let cb = cmdQueue.makeCommandBuffer() else { return nil }
+        guard let cb = cmdQueue.makeCommandBuffer(),
+              let comp = cb.makeComputeCommandEncoder() else { return nil }
 
-        // Apply single-pass captureBiasEV + live EV dial delta + immediate 2D pad offsets
-        // on top of EMA-smoothed planner state (which already incorporates solvedUserEV).
-        var vfState = liveState
-        let dTone = padTone - vfState.padTone
-        let safeUserEV: Float = exposureEV.isFinite ? Float(exposureEV) : 0.0
-        let safeBiasEV: Float = captureBiasEV.isFinite ? Float(captureBiasEV) : 0.0
-        let dEV = safeUserEV - solvedUserEV
-        vfState.resolvedKnobs.ev += safeBiasEV + dEV + dTone * 0.34
-        vfState.resolvedKnobs.contrast = clamp(vfState.resolvedKnobs.contrast - dTone * 0.14, 0.92, 1.42)
-        vfState.resolvedKnobs.shLift = clamp(vfState.resolvedKnobs.shLift + dTone * 0.25, 0.0, 0.95)
-        vfState.padTone = padTone
-        vfState.padColor = padColor
-
-        var stock = look.stockUniforms
-        let hasSky = masks.skyWidth >= 2 && masks.skyHeight >= 2 && masks.skyMask.count >= masks.skyWidth * masks.skyHeight
-        let hasPer = masks.personWidth >= 2 && masks.personHeight >= 2 && masks.personMask.count >= masks.personWidth * masks.personHeight
-        let hasDepth = masks.depthWidth >= 2 && masks.depthHeight >= 2 && masks.depthDisparity.count >= masks.depthWidth * masks.depthHeight
-
-        var frame = makeFrameUniforms(
-            state: vfState,
-            fullW: outW, fullH: outH,
-            tileOriginX: 0, tileOriginY: 0,
-            tileCropX0: 0, tileCropY0: 0,
-            outW: outW, outH: outH,
-            userSaturation: 1.0,
-            userHighlights: 0.0,
-            grainSeed: 0,
-            hasSkyMask: hasSky,
-            hasDepthMap: hasDepth,
-            hasPersonMask: hasPer,
-            enableGrain: false,
-            enableClarityAcutance: false,
-            isViewfinder: true,
-            viewfinderContrastScale: 0.85,
-            cropFactor: Float(max(1.0, crop)),
+        let safeCrop: Float = cropFactor.isFinite ? max(1.0, cropFactor) : 1.0
+        var params = NeutralViewfinderParams(
+            cropFactor: safeCrop,
+            displayAlpha: 1.0,
             srcW: Float(srcW),
             srcH: Float(srcH),
-            videoEncoding: enc
+            outW: UInt32(outW),
+            outH: UInt32(outH),
+            isBiPlanarYUV: isBiPlanar ? 1 : 0,
+            is10Bit: (enc.bitDepth == 10) ? 1 : 0,
+            videoRange: UInt32(max(0, enc.range.rawValue)),
+            videoMatrix: UInt32(max(0, enc.matrix.rawValue)),
+            videoPrimaries: UInt32(max(0, enc.primaries.rawValue)),
+            videoTransfer: UInt32(max(0, enc.transfer.rawValue))
         )
 
-        // Phase 1a at 1/8-res (pooled viewfinder pre-pass textures — zero per-frame heap churn!)
-        let preDims = prepassDimensions(forWidth: outW, height: outH, isAlreadyProxy: false)
-        let pw = preDims.width, ph = preDims.height
-        var activeGlobalMaps: MTLTexture = rt.dummyGlobalMaps
-        var activeBloomHal: MTLTexture = rt.dummyTexture2D
-        var extraRetain: [MTLTexture] = []
-
-        if let pool = rt.acquireViewfinderPrepassPool(width: pw, height: ph, forSnapshot: forSnapshot) {
-            let cachedMasks = rt.cachedViewfinderMasks(
-                masks: masks,
-                maskEpoch: maskEpoch,
-                hasSky: hasSky,
-                hasPerson: hasPer,
-                hasDepth: hasDepth
-            )
-            let skyTex = cachedMasks.sky
-            let perTex = cachedMasks.person
-            let dispTex = cachedMasks.depth
-            if let skyTex { extraRetain.append(skyTex) }
-            if let perTex { extraRetain.append(perTex) }
-            if let dispTex { extraRetain.append(dispTex) }
-
-            var pp = PrepassParams(preW: Int32(pw), preH: Int32(ph), isLinearSRGB: 0, _pad0: 0)
-            let tg = MTLSize(width: 16, height: 16, depth: 1)
-            let pGrid = MTLSize(width: pw, height: ph, depth: 1)
-            let maxDim = Float(max(pw, ph))
-
-            if let enc1 = cb.makeComputeCommandEncoder() {
-                enc1.setComputePipelineState(rt.pViewfinderPrepassBase)
-                enc1.setTexture(t0, index: 0)
-                enc1.setTexture(t1, index: 1)
-                enc1.setTexture(skyTex ?? rt.dummyMaskR16, index: 2)
-                enc1.setTexture(perTex ?? rt.dummyMaskR16, index: 3)
-                enc1.setTexture(dispTex ?? rt.dummyMaskR16, index: 4)
-                enc1.setTexture(pool.workA, index: 5)
-                enc1.setBytes(&frame, length: MemoryLayout<V18FrameUniforms>.stride, index: 0)
-                enc1.setBytes(&pp, length: MemoryLayout<PrepassParams>.stride, index: 1)
-                enc1.dispatchThreads(pGrid, threadsPerThreadgroup: tg)
-                enc1.endEncoding()
-            }
-
-            let sigY1 = max(1.5, min(12.0, maxDim * 0.014))
-            let sigSculpt = max(2.0, min(16.0, maxDim * 0.022))
-            let sigPer = max(1.5, min(14.0, Float(pw) * 0.016))
-            let rad1 = Int32(max(4, min(20, Int(ceilf(max(sigY1, max(sigSculpt, sigPer)) * 2.1)))))
-            var blur1H = Blur4Params(
-                width: Int32(pw), height: Int32(ph), dirX: 1, dirY: 0, radius: rad1, channelMask: 0x0D,
-                sigma: SIMD4<Float>(sigY1, 1.0, sigSculpt, sigPer)
-            )
-            var blur1V = Blur4Params(
-                width: Int32(pw), height: Int32(ph), dirX: 0, dirY: 1, radius: rad1, channelMask: 0x0D,
-                sigma: SIMD4<Float>(sigY1, 1.0, sigSculpt, sigPer)
-            )
-            encodeBlur4(cb: cb, rt: rt, src: pool.workA, preserve: pool.workA, dst: pool.workB, params: &blur1H, grid: pGrid, tg: tg)
-            encodeBlur4(cb: cb, rt: rt, src: pool.workB, preserve: pool.workB, dst: pool.globalMaps, params: &blur1V, grid: pGrid, tg: tg)
-
-            if let enc3 = cb.makeComputeCommandEncoder() {
-                enc3.setComputePipelineState(rt.pViewfinderPrepassPostSculpt)
-                enc3.setTexture(t0, index: 0)
-                enc3.setTexture(t1, index: 1)
-                enc3.setTexture(pool.globalMaps, index: 2)
-                enc3.setTexture(pool.workA, index: 3)
-                enc3.setTexture(pool.bloomSrc, index: 4)
-                enc3.setBytes(&frame, length: MemoryLayout<V18FrameUniforms>.stride, index: 0)
-                enc3.setBytes(&stock, length: MemoryLayout<V18StockUniforms>.stride, index: 1)
-                enc3.setBytes(&pp, length: MemoryLayout<PrepassParams>.stride, index: 2)
-                enc3.dispatchThreads(pGrid, threadsPerThreadgroup: tg)
-                enc3.endEncoding()
-            }
-
-            let sigLmid = max(1.8, min(16.0, maxDim * 0.019))
-            let radLmid = Int32(max(4, min(20, Int(ceilf(sigLmid * 2.1)))))
-            var blurLMH = Blur4Params(
-                width: Int32(pw), height: Int32(ph), dirX: 1, dirY: 0, radius: radLmid, channelMask: 0x02,
-                sigma: SIMD4<Float>(1.0, sigLmid, 1.0, 1.0)
-            )
-            var blurLMV = Blur4Params(
-                width: Int32(pw), height: Int32(ph), dirX: 0, dirY: 1, radius: radLmid, channelMask: 0x02,
-                sigma: SIMD4<Float>(1.0, sigLmid, 1.0, 1.0)
-            )
-            encodeBlur4(cb: cb, rt: rt, src: pool.workA, preserve: pool.globalMaps, dst: pool.workB, params: &blurLMH, grid: pGrid, tg: tg)
-            encodeBlur4(cb: cb, rt: rt, src: pool.workB, preserve: pool.globalMaps, dst: pool.globalMaps, params: &blurLMV, grid: pGrid, tg: tg)
-
-            encodeDualBloom(
-                cb: cb, rt: rt,
-                bloomSrc: pool.bloomSrc, narrowH: pool.bloomNarrowH, wideH: pool.bloomWideH, bloomHal: pool.bloomHal,
-                pw: pw, ph: ph, halBoost: frame.resolved2.w, grid: pGrid, tg: tg
-            )
-
-            activeGlobalMaps = pool.globalMaps
-            activeBloomHal = pool.bloomHal
-            extraRetain.append(contentsOf: [pool.workA, pool.workB, pool.globalMaps, pool.bloomSrc, pool.bloomNarrowH, pool.bloomWideH, pool.bloomHal])
-        }
-
-        // Phase 1b: Main Viewfinder Render (13-step v18 Cinema Drama -> Display P3 .bgr10a2Unorm / .rgba8Unorm)
-        // Includes optional 100ms GPU shader crossfade against pinned outgoingBridgeTex for zero-hitch lens switching.
-        let useBridgeCrossfade = !forSnapshot && (outgoingBridgeTex != nil) && (crossfadeAlpha < 0.999)
-        if useBridgeCrossfade, let bTex = outgoingBridgeTex {
-            extraRetain.append(bTex)
-        }
-        var bridgeParams = ViewfinderBridgeParams(
-            bridgeScale: max(0.35, bridgeScale),
-            crossfadeAlpha: max(0.0, min(1.0, crossfadeAlpha)),
-            hasBridge: useBridgeCrossfade ? 1 : 0
-        )
-        guard let comp = cb.makeComputeCommandEncoder() else { return nil }
-        comp.setComputePipelineState(rt.pViewfinder)
+        comp.setComputePipelineState(rt.pNeutralViewfinder)
         comp.setTexture(t0, index: 0)
         comp.setTexture(t1, index: 1)
-        comp.setTexture(activeGlobalMaps, index: 2)
-        comp.setTexture(activeBloomHal, index: 3)
-        comp.setTexture(outTexture, index: 4)
-        comp.setTexture(useBridgeCrossfade ? (outgoingBridgeTex ?? rt.dummyTexture2D) : rt.dummyTexture2D, index: 5)
-        comp.setBytes(&frame, length: MemoryLayout<V18FrameUniforms>.stride, index: 0)
-        comp.setBytes(&stock, length: MemoryLayout<V18StockUniforms>.stride, index: 1)
-        comp.setBytes(&bridgeParams, length: MemoryLayout<ViewfinderBridgeParams>.stride, index: 2)
+        comp.setTexture(outTexture, index: 2)
+        comp.setBytes(&params, length: MemoryLayout<NeutralViewfinderParams>.stride, index: 0)
         comp.dispatchThreads(
             MTLSize(width: outW, height: outH, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
         )
         comp.endEncoding()
 
-        let retain = PreviewFrameHold(buffer: pixelBuffer, lumaTex: ct0, chromaTex: cvTex1, extraTextures: extraRetain)
+        let retain = PreviewFrameHold(buffer: pixelBuffer, lumaTex: ct0, chromaTex: cvTex1)
         cb.addCompletedHandler { _ in withExtendedLifetime(retain) {} }
         return cb
     }
@@ -1405,63 +834,99 @@ enum DefinitiveGradingEngine {
             isEditorInteractive: isSliderEdit
         )
         guard let guide = DefinitiveTechnicalIQEngine.cachedOrDecodeLinearGuide(
-            url: url, crop: crop, captureBias: captureBias, maxSide: maxSide, config: techCfg, opticalPhysics: opt
+            url: url, crop: crop, captureBias: captureBias, maxSide: maxSide, config: techCfg, opticalPhysics: opt,
+            decodeMode: decodeMode(for: look)
         ) else { return nil }
 
         let isTinyPreview = (maxSide <= 256 && !enableDetail)
-        let resolvedMasks = resolveStillLinearSRGBAndMasks(
-            url: url,
-            crop: crop,
-            captureBias: captureBias,
-            proxyR20: guide.proxyRGBA32F,
-            proxyW: guide.proxyWidth,
-            proxyH: guide.proxyHeight,
-            depthTexture: depthTexture,
-            accurate: !isTinyPreview,
-            allowCache: true
-        )
+        let skipNeutralPrepass = look.isNeutral
+            && abs(userSky) < 1e-4
+            && abs(userHighlights) < 1e-4
+            && abs(userShadows) < 1e-4
+            && abs(padTone) < 1e-4
 
+        let masks: V18ProxyMasks
         let v18State: V18GradingState
-        if let saved = savedV18State,
-           saved.matchesStillCache(
-               look: look,
-               padTone: padTone,
-               padColor: padColor,
-               hasDepthMap: resolvedMasks.masks.hasDepthDisparity,
-               userEV: userEV,
-               userWarmth: userWarmth,
-               userContrast: userContrast,
-               userSaturation: userSaturation,
-               userHighlights: userHighlights,
-               userShadows: userShadows,
-               userSky: userSky
-           ) {
-            v18State = saved
-        } else {
-            v18State = V18SceneAnalyzer.solveFrameState(
-                linearSRGBRGBA32F: resolvedMasks.linearSRGB,
-                width: resolvedMasks.width,
-                height: resolvedMasks.height,
-                look: look,
-                masks: resolvedMasks.masks,
+        if skipNeutralPrepass {
+            masks = V18ProxyMasks(
+                skyMask: [], skyWidth: 0, skyHeight: 0,
+                personMask: [], personWidth: 0, personHeight: 0,
+                depthDisparity: [], depthWidth: 0, depthHeight: 0
+            )
+            v18State = makeNeutralGradingState(
                 padTone: padTone,
                 padColor: padColor,
-                userEV: Float(userEV),
-                userWarmth: Float(userWarmth),
-                userContrast: Float(userContrast),
-                userSaturation: Float(userSaturation - 1.0),
-                userHighlights: Float(userHighlights),
-                userShadows: Float(userShadows),
-                userSky: Float(userSky),
-                isViewfinder: false
+                userEV: userEV,
+                userWarmth: userWarmth,
+                userContrast: userContrast,
+                userShadows: userShadows,
+                userSky: userSky,
+                hasDepthMap: false
             )
+        } else {
+            let resolvedMasks = resolveStillLinearSRGBAndMasks(
+                url: url,
+                crop: crop,
+                captureBias: captureBias,
+                proxyR20: guide.proxyRGBA32F,
+                proxyW: guide.proxyWidth,
+                proxyH: guide.proxyHeight,
+                depthTexture: depthTexture,
+                accurate: !isTinyPreview,
+                allowCache: true
+            )
+            masks = resolvedMasks.masks
+            if look.isNeutral {
+                v18State = makeNeutralGradingState(
+                    padTone: padTone,
+                    padColor: padColor,
+                    userEV: userEV,
+                    userWarmth: userWarmth,
+                    userContrast: userContrast,
+                    userShadows: userShadows,
+                    userSky: userSky,
+                    hasDepthMap: masks.hasDepthDisparity
+                )
+            } else if let saved = savedV18State,
+                      saved.matchesStillCache(
+                          look: look,
+                          padTone: padTone,
+                          padColor: padColor,
+                          hasDepthMap: masks.hasDepthDisparity,
+                          userEV: userEV,
+                          userWarmth: userWarmth,
+                          userContrast: userContrast,
+                          userSaturation: userSaturation,
+                          userHighlights: userHighlights,
+                          userShadows: userShadows,
+                          userSky: userSky
+                      ) {
+                v18State = saved
+            } else {
+                v18State = V18SceneAnalyzer.solveFrameState(
+                    linearSRGBRGBA32F: resolvedMasks.linearSRGB,
+                    width: resolvedMasks.width,
+                    height: resolvedMasks.height,
+                    look: look,
+                    masks: masks,
+                    padTone: padTone,
+                    padColor: padColor,
+                    userEV: Float(userEV),
+                    userWarmth: Float(userWarmth),
+                    userContrast: Float(userContrast),
+                    userSaturation: Float(userSaturation - 1.0),
+                    userHighlights: Float(userHighlights),
+                    userShadows: Float(userShadows),
+                    userSky: Float(userSky),
+                    isViewfinder: false
+                )
+            }
         }
 
         let w = guide.width, h = guide.height
-        let masks = resolvedMasks.masks
-        let hasSky = masks.skyWidth >= 2 && masks.skyHeight >= 2 && masks.skyMask.count >= masks.skyWidth * masks.skyHeight
-        let hasPer = masks.personWidth >= 2 && masks.personHeight >= 2 && masks.personMask.count >= masks.personWidth * masks.personHeight
-        let hasDepth = masks.depthWidth >= 2 && masks.depthHeight >= 2 && masks.depthDisparity.count >= masks.depthWidth * masks.depthHeight
+        let hasSky = !skipNeutralPrepass && masks.skyWidth >= 2 && masks.skyHeight >= 2 && masks.skyMask.count >= masks.skyWidth * masks.skyHeight
+        let hasPer = !skipNeutralPrepass && masks.personWidth >= 2 && masks.personHeight >= 2 && masks.personMask.count >= masks.personWidth * masks.personHeight
+        let hasDepth = !skipNeutralPrepass && masks.depthWidth >= 2 && masks.depthHeight >= 2 && masks.depthDisparity.count >= masks.depthWidth * masks.depthHeight
 
         var stock = look.stockUniforms
         var frame = makeFrameUniforms(
@@ -1476,15 +941,20 @@ enum DefinitiveGradingEngine {
             hasSkyMask: hasSky,
             hasDepthMap: hasDepth,
             hasPersonMask: hasPer,
-            enableGrain: !isTinyPreview,
-            enableClarityAcutance: enableDetail,
+            enableGrain: !isTinyPreview && !look.isNeutral,
+            enableClarityAcutance: enableDetail && !look.isNeutral,
             isViewfinder: false
         )
 
         let outCG: CGImage? = rt.stillLock.withLock {
             guard let outTex = rt.acquireOutRGBA8(width: w, height: h),
-                  let cb = rt.queue.makeCommandBuffer(),
-                  let prepass = encodeStillPrepass(
+                  let cb = rt.queue.makeCommandBuffer() else { return nil }
+
+            let prepass: PrepassTextures?
+            if skipNeutralPrepass {
+                prepass = nil
+            } else {
+                guard let pp = encodeStillPrepass(
                     srcTexture: guide.texture,
                     isAlreadyProxy: false,
                     isAlreadyLinearSRGB: false,
@@ -1493,13 +963,15 @@ enum DefinitiveGradingEngine {
                     masks: masks,
                     commandBuffer: cb,
                     runtime: rt
-                  ),
-                  let enc = cb.makeComputeCommandEncoder() else { return nil }
+                ) else { return nil }
+                prepass = pp
+            }
 
+            guard let enc = cb.makeComputeCommandEncoder() else { return nil }
             enc.setComputePipelineState(rt.pSystemC)
             enc.setTexture(guide.texture, index: 0)
-            enc.setTexture(prepass.globalMaps, index: 1)
-            enc.setTexture(prepass.bloomHal, index: 2)
+            enc.setTexture(prepass?.globalMaps ?? rt.dummyGlobalMaps, index: 1)
+            enc.setTexture(prepass?.bloomHal ?? rt.dummyTexture2D, index: 2)
             enc.setTexture(outTex, index: 3)
             enc.setBytes(&frame, length: MemoryLayout<V18FrameUniforms>.stride, index: 0)
             enc.setBytes(&stock, length: MemoryLayout<V18StockUniforms>.stride, index: 1)
@@ -1522,6 +994,261 @@ enum DefinitiveGradingEngine {
         BCPERFLogger.emit(stage: isSliderEdit ? .editorSlider : .systemC, ms: dt * 1000.0, width: w, height: h)
         recordTelemetry(look: look, plan: compatPlan, v18State: v18State, lutSource: lutTag, tiles: 1, seconds: dt)
         return (cg, compatPlan, v18State, lutTag)
+    }
+
+    // MARK: - Isolated Single-Decode Batched Look Strip Tile Renderer (Zero stillLock Contention!)
+
+    private static func readbackLinearRGBA16FToRGBA32F(
+        texture src: MTLTexture,
+        width w: Int,
+        height h: Int,
+        queue: MTLCommandQueue,
+        device: MTLDevice
+    ) -> [Float]? {
+        guard w >= 2, h >= 2 else { return nil }
+        let d = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false
+        )
+        d.usage = [.shaderRead]
+        d.storageMode = .shared
+        guard let staging = device.makeTexture(descriptor: d),
+              let cb = queue.makeCommandBuffer(),
+              let blit = cb.makeBlitCommandEncoder() else { return nil }
+        blit.copy(
+            from: src, sourceSlice: 0, sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: w, height: h, depth: 1),
+            to: staging, destinationSlice: 0, destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+        )
+        blit.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        guard cb.status == .completed else { return nil }
+        let count = w * h * 4
+        var f16 = [UInt16](repeating: 0, count: count)
+        f16.withUnsafeMutableBytes { ptr in
+            staging.getBytes(
+                ptr.baseAddress!,
+                bytesPerRow: w * 8,
+                from: MTLRegionMake2D(0, 0, w, h),
+                mipmapLevel: 0
+            )
+        }
+        var out = [Float](repeating: 0.0, count: count)
+        for i in 0..<count {
+            let v = Float(Float16(bitPattern: f16[i]))
+            out[i] = v.isFinite ? v : 0.0
+        }
+        return out
+    }
+
+    static func renderLookStripTiles(
+        url: URL,
+        crop: CGFloat,
+        captureBias: Float = 0,
+        looks: [DefinitiveLookID],
+        maxSide: CGFloat = 220,
+        effectiveCropRatio: Float = 1.0,
+        opticalPhysics: OpticalPhysicsConfig? = nil,
+        depthTexture: MTLTexture? = nil,
+        isCancelled: @escaping () -> Bool = { false }
+    ) -> [String: CGImage] {
+        _ = opticalPhysics
+        guard !isCancelled(), !looks.isEmpty, let rt = MetalRuntime.shared else { return [:] }
+
+        let techCfg = TechnicalIQConfig(
+            enableTechnicalNR: true,
+            enableDetailRestoration: false,
+            effectiveCropRatio: Double(effectiveCropRatio),
+            isEditorInteractive: true
+        )
+        let clampedMaxSide = max(32, Int(maxSide.rounded()))
+        let wantsNeutral = looks.contains(where: { $0.isNeutral })
+        let wantsNonNeutral = looks.contains(where: { !$0.isNeutral })
+
+        let neutralDecoded = wantsNeutral
+            ? DefinitiveTechnicalIQEngine.decodeLookStripLinearTexture(
+                url: url,
+                crop: Double(crop),
+                captureBias: Double(captureBias),
+                maxSide: clampedMaxSide,
+                config: techCfg,
+                decodeMode: .neutralDisplay
+            )
+            : nil
+        guard !isCancelled() else { return [:] }
+
+        let v18Decoded = wantsNonNeutral
+            ? DefinitiveTechnicalIQEngine.decodeLookStripLinearTexture(
+                url: url,
+                crop: Double(crop),
+                captureBias: Double(captureBias),
+                maxSide: clampedMaxSide,
+                config: techCfg,
+                decodeMode: .linearV18
+            )
+            : nil
+        guard !isCancelled() else { return [:] }
+
+        let resolvedMasks: (linearSRGB: [Float], width: Int, height: Int, masks: V18ProxyMasks)?
+        if let v18 = v18Decoded,
+           let proxyR20 = readbackLinearRGBA16FToRGBA32F(
+               texture: v18.texture,
+               width: v18.width,
+               height: v18.height,
+               queue: rt.stripQueue,
+               device: rt.device
+           ) {
+            resolvedMasks = resolveStillLinearSRGBAndMasks(
+                url: url,
+                crop: Double(crop),
+                captureBias: Double(captureBias),
+                proxyR20: proxyR20,
+                proxyW: v18.width,
+                proxyH: v18.height,
+                depthTexture: depthTexture,
+                accurate: false,
+                allowCache: true
+            )
+        } else {
+            resolvedMasks = nil
+        }
+        guard !isCancelled() else { return [:] }
+
+        let sharedMasks = resolvedMasks?.masks
+        let sharedHasSky = (sharedMasks.map { $0.skyWidth >= 2 && $0.skyHeight >= 2 && $0.skyMask.count >= $0.skyWidth * $0.skyHeight }) ?? false
+        let sharedHasPer = (sharedMasks.map { $0.personWidth >= 2 && $0.personHeight >= 2 && $0.personMask.count >= $0.personWidth * $0.personHeight }) ?? false
+        let sharedHasDepth = (sharedMasks.map { $0.depthWidth >= 2 && $0.depthHeight >= 2 && $0.depthDisparity.count >= $0.depthWidth * $0.depthHeight }) ?? false
+
+        // Dedicated local exact-size .rgba8Unorm .shared output texture(s) per call (ZERO stillLock / outRGBA8Tex contention!)
+        var localOutTex: MTLTexture? = nil
+        func ensureLocalOutTexture(width w: Int, height h: Int) -> MTLTexture? {
+            if let existing = localOutTex, existing.width == w, existing.height == h {
+                return existing
+            }
+            let d = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false
+            )
+            d.usage = [.shaderRead, .shaderWrite]
+            d.storageMode = .shared
+            localOutTex = rt.device.makeTexture(descriptor: d)
+            return localOutTex
+        }
+
+        var results: [String: CGImage] = [:]
+        results.reserveCapacity(looks.count)
+
+        for look in looks {
+            if isCancelled() { break }
+
+            let srcDecoded = look.isNeutral ? neutralDecoded : v18Decoded
+            guard let src = srcDecoded else { continue }
+            let w = src.width, h = src.height
+
+            let v18State: V18GradingState
+            if look.isNeutral {
+                v18State = makeNeutralGradingState(
+                    padTone: 0.0,
+                    padColor: 0.0,
+                    userEV: 0.0,
+                    userWarmth: 0.0,
+                    userContrast: 0.0,
+                    userShadows: 0.0,
+                    userSky: 0.0,
+                    hasDepthMap: false
+                )
+            } else if let resolved = resolvedMasks {
+                v18State = V18SceneAnalyzer.solveFrameState(
+                    linearSRGBRGBA32F: resolved.linearSRGB,
+                    width: resolved.width,
+                    height: resolved.height,
+                    look: look,
+                    masks: resolved.masks,
+                    padTone: 0.0,
+                    padColor: 0.0,
+                    userEV: 0.0,
+                    userWarmth: 0.0,
+                    userContrast: 0.0,
+                    userSaturation: 0.0,
+                    userHighlights: 0.0,
+                    userShadows: 0.0,
+                    userSky: 0.0,
+                    isViewfinder: false
+                )
+            } else {
+                continue
+            }
+
+            if isCancelled() { break }
+
+            var stock = look.stockUniforms
+            var frame = makeFrameUniforms(
+                state: v18State,
+                fullW: w, fullH: h,
+                tileOriginX: 0, tileOriginY: 0,
+                tileCropX0: 0, tileCropY0: 0,
+                outW: w, outH: h,
+                userSaturation: 1.0,
+                userHighlights: 0.0,
+                grainSeed: 1337,
+                hasSkyMask: !look.isNeutral && sharedHasSky,
+                hasDepthMap: !look.isNeutral && sharedHasDepth,
+                hasPersonMask: !look.isNeutral && sharedHasPer,
+                enableGrain: false,
+                enableClarityAcutance: false,
+                isViewfinder: false
+            )
+
+            let cg: CGImage? = autoreleasepool {
+                guard let outTex = ensureLocalOutTexture(width: w, height: h),
+                      let cb = rt.stripQueue.makeCommandBuffer() else { return nil }
+
+                let prepass: PrepassTextures?
+                if look.isNeutral {
+                    prepass = nil
+                } else if let masks = sharedMasks {
+                    guard let pp = encodeStillPrepass(
+                        srcTexture: src.texture,
+                        isAlreadyProxy: false,
+                        isAlreadyLinearSRGB: false,
+                        frameUniforms: frame,
+                        stockUniforms: stock,
+                        masks: masks,
+                        commandBuffer: cb,
+                        runtime: rt
+                    ) else { return nil }
+                    prepass = pp
+                } else {
+                    return nil
+                }
+
+                guard let enc = cb.makeComputeCommandEncoder() else { return nil }
+                enc.setComputePipelineState(rt.pSystemC)
+                enc.setTexture(src.texture, index: 0)
+                enc.setTexture(prepass?.globalMaps ?? rt.dummyGlobalMaps, index: 1)
+                enc.setTexture(prepass?.bloomHal ?? rt.dummyTexture2D, index: 2)
+                enc.setTexture(outTex, index: 3)
+                enc.setBytes(&frame, length: MemoryLayout<V18FrameUniforms>.stride, index: 0)
+                enc.setBytes(&stock, length: MemoryLayout<V18StockUniforms>.stride, index: 1)
+                enc.dispatchThreads(
+                    MTLSize(width: w, height: h, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+                )
+                enc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                withExtendedLifetime(prepass) {}
+                guard cb.status == .completed else { return nil }
+                return cgImageRGBA8(from: outTex, width: w, height: h)
+            }
+
+            if let cg {
+                results[look.rawValue] = cg
+            }
+        }
+
+        return results
     }
 
     // MARK: - Tile-Local 1:1 Zoom Detail Render (Zero Full-48MP Decode!)
@@ -1559,10 +1286,11 @@ enum DefinitiveGradingEngine {
             effectiveCropRatio: effectiveCropRatio
         )
 
+        let mode = decodeMode(for: look)
         var outW = 0, outH = 0
         let tileCG: CGImage? = autoreleasepool {
             guard let dec = DefinitiveTechnicalIQEngine.makeCleanDecoder(
-                    url: url, captureBias: captureBias, scaleFactor: 1.0, config: techCfg
+                    url: url, captureBias: captureBias, scaleFactor: 1.0, config: techCfg, decodeMode: mode
                   ),
                   let rawImg = DefinitiveTechnicalIQEngine.croppedRawImage(from: dec.filter, crop: crop) else {
                 return nil
@@ -1572,59 +1300,97 @@ enum DefinitiveGradingEngine {
             let region = rectCI.intersection(fullExt).integral
             guard !region.isEmpty, fullW >= 8, fullH >= 8 else { return nil }
 
-            guard let proxy = DefinitiveTechnicalIQEngine.decodeLinearProxy(
-                url: url, crop: crop, captureBias: captureBias, maxSide: 512, config: techCfg
-            ) else { return nil }
+            let skipNeutralPrepass = look.isNeutral
+                && abs(userSky) < 1e-4
+                && abs(userHighlights) < 1e-4
+                && abs(userShadows) < 1e-4
+                && abs(padTone) < 1e-4
 
-            let resolved = resolveStillLinearSRGBAndMasks(
-                url: url, crop: crop, captureBias: captureBias,
-                proxyR20: proxy.rgba32f, proxyW: proxy.width, proxyH: proxy.height,
-                depthTexture: depthTexture, accurate: true, allowCache: true
-            )
+            let masks: V18ProxyMasks
             let v18State: V18GradingState
-            if let saved = savedV18State,
-               saved.matchesStillCache(
-                   look: look,
-                   padTone: padTone,
-                   padColor: padColor,
-                   hasDepthMap: resolved.masks.hasDepthDisparity,
-                   userEV: userEV,
-                   userWarmth: userWarmth,
-                   userContrast: userContrast,
-                   userSaturation: userSaturation,
-                   userHighlights: userHighlights,
-                   userShadows: userShadows,
-                   userSky: userSky
-               ) {
-                v18State = saved
-            } else {
-                v18State = V18SceneAnalyzer.solveFrameState(
-                    linearSRGBRGBA32F: resolved.linearSRGB,
-                    width: resolved.width,
-                    height: resolved.height,
-                    look: look,
-                    masks: resolved.masks,
+            let proxyTex: MTLTexture?
+            if skipNeutralPrepass {
+                masks = V18ProxyMasks(
+                    skyMask: [], skyWidth: 0, skyHeight: 0,
+                    personMask: [], personWidth: 0, personHeight: 0,
+                    depthDisparity: [], depthWidth: 0, depthHeight: 0
+                )
+                v18State = makeNeutralGradingState(
                     padTone: padTone,
                     padColor: padColor,
-                    userEV: Float(userEV),
-                    userWarmth: Float(userWarmth),
-                    userContrast: Float(userContrast),
-                    userSaturation: Float(userSaturation - 1.0),
-                    userHighlights: Float(userHighlights),
-                    userShadows: Float(userShadows),
-                    userSky: Float(userSky),
-                    isViewfinder: false
+                    userEV: userEV,
+                    userWarmth: userWarmth,
+                    userContrast: userContrast,
+                    userShadows: userShadows,
+                    userSky: userSky,
+                    hasDepthMap: false
                 )
+                proxyTex = nil
+            } else {
+                guard let proxy = DefinitiveTechnicalIQEngine.decodeLinearProxy(
+                    url: url, crop: crop, captureBias: captureBias, maxSide: 512, config: techCfg, decodeMode: mode
+                ) else { return nil }
+
+                let resolved = resolveStillLinearSRGBAndMasks(
+                    url: url, crop: crop, captureBias: captureBias,
+                    proxyR20: proxy.rgba32f, proxyW: proxy.width, proxyH: proxy.height,
+                    depthTexture: depthTexture, accurate: true, allowCache: true
+                )
+                masks = resolved.masks
+                if look.isNeutral {
+                    v18State = makeNeutralGradingState(
+                        padTone: padTone,
+                        padColor: padColor,
+                        userEV: userEV,
+                        userWarmth: userWarmth,
+                        userContrast: userContrast,
+                        userShadows: userShadows,
+                        userSky: userSky,
+                        hasDepthMap: masks.hasDepthDisparity
+                    )
+                } else if let saved = savedV18State,
+                          saved.matchesStillCache(
+                              look: look,
+                              padTone: padTone,
+                              padColor: padColor,
+                              hasDepthMap: masks.hasDepthDisparity,
+                              userEV: userEV,
+                              userWarmth: userWarmth,
+                              userContrast: userContrast,
+                              userSaturation: userSaturation,
+                              userHighlights: userHighlights,
+                              userShadows: userShadows,
+                              userSky: userSky
+                          ) {
+                    v18State = saved
+                } else {
+                    v18State = V18SceneAnalyzer.solveFrameState(
+                        linearSRGBRGBA32F: resolved.linearSRGB,
+                        width: resolved.width,
+                        height: resolved.height,
+                        look: look,
+                        masks: masks,
+                        padTone: padTone,
+                        padColor: padColor,
+                        userEV: Float(userEV),
+                        userWarmth: Float(userWarmth),
+                        userContrast: Float(userContrast),
+                        userSaturation: Float(userSaturation - 1.0),
+                        userHighlights: Float(userHighlights),
+                        userShadows: Float(userShadows),
+                        userSky: Float(userSky),
+                        isViewfinder: false
+                    )
+                }
+                guard let uploadedProxy = uploadLinearProxyRGBA16F(
+                    fromRGBA32F: resolved.linearSRGB, width: resolved.width, height: resolved.height, device: rt.device
+                ) else { return nil }
+                proxyTex = uploadedProxy
             }
 
-            let masks = resolved.masks
-            let hasSky = masks.skyWidth >= 2 && masks.skyHeight >= 2 && masks.skyMask.count >= masks.skyWidth * masks.skyHeight
-            let hasPer = masks.personWidth >= 2 && masks.personHeight >= 2 && masks.personMask.count >= masks.personWidth * masks.personHeight
-            let hasDepth = masks.depthWidth >= 2 && masks.depthHeight >= 2 && masks.depthDisparity.count >= masks.depthWidth * masks.depthHeight
-
-            guard let proxyTex = uploadLinearProxyRGBA16F(
-                fromRGBA32F: resolved.linearSRGB, width: resolved.width, height: resolved.height, device: rt.device
-            ) else { return nil }
+            let hasSky = !skipNeutralPrepass && masks.skyWidth >= 2 && masks.skyHeight >= 2 && masks.skyMask.count >= masks.skyWidth * masks.skyHeight
+            let hasPer = !skipNeutralPrepass && masks.personWidth >= 2 && masks.personHeight >= 2 && masks.personMask.count >= masks.personWidth * masks.personHeight
+            let hasDepth = !skipNeutralPrepass && masks.depthWidth >= 2 && masks.depthHeight >= 2 && masks.depthDisparity.count >= masks.depthWidth * masks.depthHeight
 
             let tx = Int((region.minX - fullExt.minX).rounded())
             let ty = Int((fullExt.maxY - region.maxY).rounded())
@@ -1658,25 +1424,33 @@ enum DefinitiveGradingEngine {
                 hasSkyMask: hasSky,
                 hasDepthMap: hasDepth,
                 hasPersonMask: hasPer,
-                enableGrain: true,
-                enableClarityAcutance: true,
+                enableGrain: !look.isNeutral,
+                enableClarityAcutance: !look.isNeutral,
                 isViewfinder: false
             )
 
             return rt.stillLock.withLock {
                 guard let linTex = rt.acquireLinearTile(width: tw, height: th),
                       let outTex = rt.acquireOutRGBA8(width: outW, height: outH),
-                      let cb = rt.queue.makeCommandBuffer(),
-                      let prepass = encodeStillPrepass(
-                        srcTexture: proxyTex,
-                        isAlreadyProxy: true,
-                        isAlreadyLinearSRGB: true,
-                        frameUniforms: frame,
-                        stockUniforms: stock,
-                        masks: masks,
-                        commandBuffer: cb,
-                        runtime: rt
-                      ) else { return nil }
+                      let cb = rt.queue.makeCommandBuffer() else { return nil }
+
+                let prepass: PrepassTextures?
+                if skipNeutralPrepass {
+                    prepass = nil
+                } else {
+                    guard let pTex = proxyTex,
+                          let pp = encodeStillPrepass(
+                            srcTexture: pTex,
+                            isAlreadyProxy: true,
+                            isAlreadyLinearSRGB: true,
+                            frameUniforms: frame,
+                            stockUniforms: stock,
+                            masks: masks,
+                            commandBuffer: cb,
+                            runtime: rt
+                          ) else { return nil }
+                    prepass = pp
+                }
 
                 guard DefinitiveTechnicalIQEngine.encodeTechnicalTile(
                     from: rawImg, tileRectCI: paddedCI, tileSize: (tw, th), fullSize: (fullW, fullH),
@@ -1686,8 +1460,8 @@ enum DefinitiveGradingEngine {
                 guard let enc = cb.makeComputeCommandEncoder() else { return nil }
                 enc.setComputePipelineState(rt.pSystemC)
                 enc.setTexture(linTex, index: 0)
-                enc.setTexture(prepass.globalMaps, index: 1)
-                enc.setTexture(prepass.bloomHal, index: 2)
+                enc.setTexture(prepass?.globalMaps ?? rt.dummyGlobalMaps, index: 1)
+                enc.setTexture(prepass?.bloomHal ?? rt.dummyTexture2D, index: 2)
                 enc.setTexture(outTex, index: 3)
                 enc.setBytes(&frame, length: MemoryLayout<V18FrameUniforms>.stride, index: 0)
                 enc.setBytes(&stock, length: MemoryLayout<V18StockUniforms>.stride, index: 1)
@@ -1848,9 +1622,10 @@ enum DefinitiveGradingEngine {
         // EXCLUSIVELY inside this autoreleasepool and are completely released
         // before Phase 2 HEIF10 encoding allocates Apple's HEVC buffers!
         // =====================================================================
+        let mode = decodeMode(for: look)
         let phase1OK: Bool = autoreleasepool {
             var dec: (filter: CIRAWFilter, meta: TechnicalDecodeMetadata)? = DefinitiveTechnicalIQEngine.makeCleanDecoder(
-                url: url, captureBias: captureBias, scaleFactor: 1.0, config: techCfg
+                url: url, captureBias: captureBias, scaleFactor: 1.0, config: techCfg, decodeMode: mode
             )
             var rawImg: CIImage? = dec.flatMap { DefinitiveTechnicalIQEngine.croppedRawImage(from: $0.filter, crop: crop) }
             guard let activeDec = dec, let activeRawImg = rawImg else { return false }
@@ -1861,105 +1636,158 @@ enum DefinitiveGradingEngine {
             guard fullW >= 8, fullH >= 8 else { return false }
 
             // Phase 1a: Decode 512px proxy -> masks -> solveFrameState -> 1/8-res GPU pre-pass
-            var decodedProxy = DefinitiveTechnicalIQEngine.decodeLinearProxy(
-                url: url, crop: crop, captureBias: captureBias, maxSide: 512, config: techCfg
-            )
-            guard let proxy = decodedProxy else { return false }
-            let resolved = resolveStillLinearSRGBAndMasks(
-                url: url, crop: crop, captureBias: captureBias,
-                proxyR20: proxy.rgba32f, proxyW: proxy.width, proxyH: proxy.height,
-                depthTexture: depthTexture, accurate: true, allowCache: false
-            )
-            decodedProxy = nil
+            // (Skipped completely for Neutral when local sliders are zero for instant export!)
+            let skipNeutralPrepass = look.isNeutral
+                && abs(userSky) < 1e-4
+                && abs(userHighlights) < 1e-4
+                && abs(userShadows) < 1e-4
+                && abs(padTone) < 1e-4
 
             let v18State: V18GradingState
-            if let saved = savedV18State,
-               saved.matchesStillCache(
-                   look: look,
-                   padTone: padTone,
-                   padColor: padColor,
-                   hasDepthMap: resolved.masks.hasDepthDisparity,
-                   userEV: userEV,
-                   userWarmth: userWarmth,
-                   userContrast: userContrast,
-                   userSaturation: userSaturation,
-                   userHighlights: userHighlights,
-                   userShadows: userShadows,
-                   userSky: userSky
-               ) {
-                v18State = saved
-            } else {
-                v18State = V18SceneAnalyzer.solveFrameState(
-                    linearSRGBRGBA32F: resolved.linearSRGB,
-                    width: resolved.width,
-                    height: resolved.height,
-                    look: look,
-                    masks: resolved.masks,
-                    padTone: padTone,
-                    padColor: padColor,
-                    userEV: Float(userEV),
-                    userWarmth: Float(userWarmth),
-                    userContrast: Float(userContrast),
-                    userSaturation: Float(userSaturation - 1.0),
-                    userHighlights: Float(userHighlights),
-                    userShadows: Float(userShadows),
-                    userSky: Float(userSky),
-                    isViewfinder: false
-                )
-            }
-            finalState = v18State
-
-            let masks = resolved.masks
-            let hasSky = masks.skyWidth >= 2 && masks.skyHeight >= 2 && masks.skyMask.count >= masks.skyWidth * masks.skyHeight
-            let hasPer = masks.personWidth >= 2 && masks.personHeight >= 2 && masks.personMask.count >= masks.personWidth * masks.personHeight
-            let hasDepth = masks.depthWidth >= 2 && masks.depthHeight >= 2 && masks.depthDisparity.count >= masks.depthWidth * masks.depthHeight
-
             var stock = look.stockUniforms
-            let baseFrame = makeFrameUniforms(
-                state: v18State,
-                fullW: fullW, fullH: fullH,
-                tileOriginX: 0, tileOriginY: 0,
-                tileCropX0: 0, tileCropY0: 0,
-                outW: fullW, outH: fullH,
-                userSaturation: userSaturation,
-                userHighlights: userHighlights,
-                grainSeed: grainSeed,
-                hasSkyMask: hasSky,
-                hasDepthMap: hasDepth,
-                hasPersonMask: hasPer,
-                enableGrain: true,
-                enableClarityAcutance: true,
-                isViewfinder: false
-            )
-
+            let baseFrame: V18FrameUniforms
             var v18GlobalMapsTex: MTLTexture? = nil
             var v18BloomHalTex: MTLTexture? = nil
-            let prepassOK: Bool = rt.stillLock.withLock {
-                autoreleasepool {
-                    guard let proxyTex = uploadLinearProxyRGBA16F(
-                            fromRGBA32F: resolved.linearSRGB, width: resolved.width, height: resolved.height, device: rt.device
-                          ),
-                          let cb = rt.queue.makeCommandBuffer(),
-                          let pre = encodeStillPrepass(
-                            srcTexture: proxyTex,
-                            isAlreadyProxy: true,
-                            isAlreadyLinearSRGB: true,
-                            frameUniforms: baseFrame,
-                            stockUniforms: stock,
-                            masks: masks,
-                            commandBuffer: cb,
-                            runtime: rt
-                          ) else { return false }
-                    cb.commit()
-                    cb.waitUntilCompleted()
-                    withExtendedLifetime(pre.scratchRetain) {}
-                    guard cb.status == .completed else { return false }
-                    v18GlobalMapsTex = pre.globalMaps
-                    v18BloomHalTex = pre.bloomHal
-                    return true
+
+            if skipNeutralPrepass {
+                v18State = makeNeutralGradingState(
+                    padTone: padTone,
+                    padColor: padColor,
+                    userEV: userEV,
+                    userWarmth: userWarmth,
+                    userContrast: userContrast,
+                    userShadows: userShadows,
+                    userSky: userSky,
+                    hasDepthMap: false
+                )
+                finalState = v18State
+                baseFrame = makeFrameUniforms(
+                    state: v18State,
+                    fullW: fullW, fullH: fullH,
+                    tileOriginX: 0, tileOriginY: 0,
+                    tileCropX0: 0, tileCropY0: 0,
+                    outW: fullW, outH: fullH,
+                    userSaturation: userSaturation,
+                    userHighlights: userHighlights,
+                    grainSeed: grainSeed,
+                    hasSkyMask: false,
+                    hasDepthMap: false,
+                    hasPersonMask: false,
+                    enableGrain: false,
+                    enableClarityAcutance: false,
+                    isViewfinder: false
+                )
+                v18GlobalMapsTex = rt.dummyGlobalMaps
+                v18BloomHalTex = rt.dummyTexture2D
+            } else {
+                var decodedProxy = DefinitiveTechnicalIQEngine.decodeLinearProxy(
+                    url: url, crop: crop, captureBias: captureBias, maxSide: 512, config: techCfg, decodeMode: mode
+                )
+                guard let proxy = decodedProxy else { return false }
+                let resolved = resolveStillLinearSRGBAndMasks(
+                    url: url, crop: crop, captureBias: captureBias,
+                    proxyR20: proxy.rgba32f, proxyW: proxy.width, proxyH: proxy.height,
+                    depthTexture: depthTexture, accurate: true, allowCache: false
+                )
+                decodedProxy = nil
+
+                if look.isNeutral {
+                    v18State = makeNeutralGradingState(
+                        padTone: padTone,
+                        padColor: padColor,
+                        userEV: userEV,
+                        userWarmth: userWarmth,
+                        userContrast: userContrast,
+                        userShadows: userShadows,
+                        userSky: userSky,
+                        hasDepthMap: resolved.masks.hasDepthDisparity
+                    )
+                } else if let saved = savedV18State,
+                          saved.matchesStillCache(
+                              look: look,
+                              padTone: padTone,
+                              padColor: padColor,
+                              hasDepthMap: resolved.masks.hasDepthDisparity,
+                              userEV: userEV,
+                              userWarmth: userWarmth,
+                              userContrast: userContrast,
+                              userSaturation: userSaturation,
+                              userHighlights: userHighlights,
+                              userShadows: userShadows,
+                              userSky: userSky
+                          ) {
+                    v18State = saved
+                } else {
+                    v18State = V18SceneAnalyzer.solveFrameState(
+                        linearSRGBRGBA32F: resolved.linearSRGB,
+                        width: resolved.width,
+                        height: resolved.height,
+                        look: look,
+                        masks: resolved.masks,
+                        padTone: padTone,
+                        padColor: padColor,
+                        userEV: Float(userEV),
+                        userWarmth: Float(userWarmth),
+                        userContrast: Float(userContrast),
+                        userSaturation: Float(userSaturation - 1.0),
+                        userHighlights: Float(userHighlights),
+                        userShadows: Float(userShadows),
+                        userSky: Float(userSky),
+                        isViewfinder: false
+                    )
                 }
+                finalState = v18State
+
+                let masks = resolved.masks
+                let hasSky = masks.skyWidth >= 2 && masks.skyHeight >= 2 && masks.skyMask.count >= masks.skyWidth * masks.skyHeight
+                let hasPer = masks.personWidth >= 2 && masks.personHeight >= 2 && masks.personMask.count >= masks.personWidth * masks.personHeight
+                let hasDepth = masks.depthWidth >= 2 && masks.depthHeight >= 2 && masks.depthDisparity.count >= masks.depthWidth * masks.depthHeight
+
+                baseFrame = makeFrameUniforms(
+                    state: v18State,
+                    fullW: fullW, fullH: fullH,
+                    tileOriginX: 0, tileOriginY: 0,
+                    tileCropX0: 0, tileCropY0: 0,
+                    outW: fullW, outH: fullH,
+                    userSaturation: userSaturation,
+                    userHighlights: userHighlights,
+                    grainSeed: grainSeed,
+                    hasSkyMask: hasSky,
+                    hasDepthMap: hasDepth,
+                    hasPersonMask: hasPer,
+                    enableGrain: !look.isNeutral,
+                    enableClarityAcutance: !look.isNeutral,
+                    isViewfinder: false
+                )
+
+                let prepassOK: Bool = rt.stillLock.withLock {
+                    autoreleasepool {
+                        guard let proxyTex = uploadLinearProxyRGBA16F(
+                                fromRGBA32F: resolved.linearSRGB, width: resolved.width, height: resolved.height, device: rt.device
+                              ),
+                              let cb = rt.queue.makeCommandBuffer(),
+                              let pre = encodeStillPrepass(
+                                srcTexture: proxyTex,
+                                isAlreadyProxy: true,
+                                isAlreadyLinearSRGB: true,
+                                frameUniforms: baseFrame,
+                                stockUniforms: stock,
+                                masks: masks,
+                                commandBuffer: cb,
+                                runtime: rt
+                              ) else { return false }
+                        cb.commit()
+                        cb.waitUntilCompleted()
+                        withExtendedLifetime(pre.scratchRetain) {}
+                        guard cb.status == .completed else { return false }
+                        v18GlobalMapsTex = pre.globalMaps
+                        v18BloomHalTex = pre.bloomHal
+                        return true
+                    }
+                }
+                guard prepassOK else { return false }
             }
-            guard prepassOK, let globalMapsTex = v18GlobalMapsTex, let bloomHalTex = v18BloomHalTex else {
+            guard let globalMapsTex = v18GlobalMapsTex, let bloomHalTex = v18BloomHalTex else {
                 return false
             }
 
@@ -2181,9 +2009,10 @@ enum DefinitiveGradingEngine {
         }
 
         // Phase 1 (Strictly Scoped): CIRAWFilter, rawImg, proxy, masks, v18GlobalMapsTex, v18BloomHalTex
+        let mode = decodeMode(for: look)
         let phase1OK: Bool = autoreleasepool {
             var dec: (filter: CIRAWFilter, meta: TechnicalDecodeMetadata)? = DefinitiveTechnicalIQEngine.makeCleanDecoder(
-                url: url, captureBias: captureBias, scaleFactor: 1.0, config: techCfg
+                url: url, captureBias: captureBias, scaleFactor: 1.0, config: techCfg, decodeMode: mode
             )
             var rawImg: CIImage? = dec.flatMap { DefinitiveTechnicalIQEngine.croppedRawImage(from: $0.filter, crop: crop) }
             guard let activeDec = dec, let activeRawImg = rawImg else { return false }
@@ -2194,105 +2023,157 @@ enum DefinitiveGradingEngine {
             guard fullW >= 8, fullH >= 8 else { return false }
             rowBytes = fullW * 4
 
-            var decodedProxy = DefinitiveTechnicalIQEngine.decodeLinearProxy(
-                url: url, crop: crop, captureBias: captureBias, maxSide: 512, config: techCfg
-            )
-            guard let proxy = decodedProxy else { return false }
-            let resolved = resolveStillLinearSRGBAndMasks(
-                url: url, crop: crop, captureBias: captureBias,
-                proxyR20: proxy.rgba32f, proxyW: proxy.width, proxyH: proxy.height,
-                depthTexture: depthTexture, accurate: true, allowCache: false
-            )
-            decodedProxy = nil
+            let skipNeutralPrepass = look.isNeutral
+                && abs(userSky) < 1e-4
+                && abs(userHighlights) < 1e-4
+                && abs(userShadows) < 1e-4
+                && abs(padTone) < 1e-4
 
             let v18State: V18GradingState
-            if let saved = savedV18State,
-               saved.matchesStillCache(
-                   look: look,
-                   padTone: padTone,
-                   padColor: padColor,
-                   hasDepthMap: resolved.masks.hasDepthDisparity,
-                   userEV: userEV,
-                   userWarmth: userWarmth,
-                   userContrast: userContrast,
-                   userSaturation: userSaturation,
-                   userHighlights: userHighlights,
-                   userShadows: userShadows,
-                   userSky: userSky
-               ) {
-                v18State = saved
-            } else {
-                v18State = V18SceneAnalyzer.solveFrameState(
-                    linearSRGBRGBA32F: resolved.linearSRGB,
-                    width: resolved.width,
-                    height: resolved.height,
-                    look: look,
-                    masks: resolved.masks,
-                    padTone: padTone,
-                    padColor: padColor,
-                    userEV: Float(userEV),
-                    userWarmth: Float(userWarmth),
-                    userContrast: Float(userContrast),
-                    userSaturation: Float(userSaturation - 1.0),
-                    userHighlights: Float(userHighlights),
-                    userShadows: Float(userShadows),
-                    userSky: Float(userSky),
-                    isViewfinder: false
-                )
-            }
-            finalState = v18State
-
-            let masks = resolved.masks
-            let hasSky = masks.skyWidth >= 2 && masks.skyHeight >= 2 && masks.skyMask.count >= masks.skyWidth * masks.skyHeight
-            let hasPer = masks.personWidth >= 2 && masks.personHeight >= 2 && masks.personMask.count >= masks.personWidth * masks.personHeight
-            let hasDepth = masks.depthWidth >= 2 && masks.depthHeight >= 2 && masks.depthDisparity.count >= masks.depthWidth * masks.depthHeight
-
             var stock = look.stockUniforms
-            let baseFrame = makeFrameUniforms(
-                state: v18State,
-                fullW: fullW, fullH: fullH,
-                tileOriginX: 0, tileOriginY: 0,
-                tileCropX0: 0, tileCropY0: 0,
-                outW: fullW, outH: fullH,
-                userSaturation: userSaturation,
-                userHighlights: userHighlights,
-                grainSeed: grainSeed,
-                hasSkyMask: hasSky,
-                hasDepthMap: hasDepth,
-                hasPersonMask: hasPer,
-                enableGrain: true,
-                enableClarityAcutance: true,
-                isViewfinder: false
-            )
-
+            let baseFrame: V18FrameUniforms
             var v18GlobalMapsTex: MTLTexture? = nil
             var v18BloomHalTex: MTLTexture? = nil
-            let prepassOK: Bool = rt.stillLock.withLock {
-                autoreleasepool {
-                    guard let proxyTex = uploadLinearProxyRGBA16F(
-                            fromRGBA32F: resolved.linearSRGB, width: resolved.width, height: resolved.height, device: rt.device
-                          ),
-                          let cb = rt.queue.makeCommandBuffer(),
-                          let pre = encodeStillPrepass(
-                            srcTexture: proxyTex,
-                            isAlreadyProxy: true,
-                            isAlreadyLinearSRGB: true,
-                            frameUniforms: baseFrame,
-                            stockUniforms: stock,
-                            masks: masks,
-                            commandBuffer: cb,
-                            runtime: rt
-                          ) else { return false }
-                    cb.commit()
-                    cb.waitUntilCompleted()
-                    withExtendedLifetime(pre.scratchRetain) {}
-                    guard cb.status == .completed else { return false }
-                    v18GlobalMapsTex = pre.globalMaps
-                    v18BloomHalTex = pre.bloomHal
-                    return true
+
+            if skipNeutralPrepass {
+                v18State = makeNeutralGradingState(
+                    padTone: padTone,
+                    padColor: padColor,
+                    userEV: userEV,
+                    userWarmth: userWarmth,
+                    userContrast: userContrast,
+                    userShadows: userShadows,
+                    userSky: userSky,
+                    hasDepthMap: false
+                )
+                finalState = v18State
+                baseFrame = makeFrameUniforms(
+                    state: v18State,
+                    fullW: fullW, fullH: fullH,
+                    tileOriginX: 0, tileOriginY: 0,
+                    tileCropX0: 0, tileCropY0: 0,
+                    outW: fullW, outH: fullH,
+                    userSaturation: userSaturation,
+                    userHighlights: userHighlights,
+                    grainSeed: grainSeed,
+                    hasSkyMask: false,
+                    hasDepthMap: false,
+                    hasPersonMask: false,
+                    enableGrain: false,
+                    enableClarityAcutance: false,
+                    isViewfinder: false
+                )
+                v18GlobalMapsTex = rt.dummyGlobalMaps
+                v18BloomHalTex = rt.dummyTexture2D
+            } else {
+                var decodedProxy = DefinitiveTechnicalIQEngine.decodeLinearProxy(
+                    url: url, crop: crop, captureBias: captureBias, maxSide: 512, config: techCfg, decodeMode: mode
+                )
+                guard let proxy = decodedProxy else { return false }
+                let resolved = resolveStillLinearSRGBAndMasks(
+                    url: url, crop: crop, captureBias: captureBias,
+                    proxyR20: proxy.rgba32f, proxyW: proxy.width, proxyH: proxy.height,
+                    depthTexture: depthTexture, accurate: true, allowCache: false
+                )
+                decodedProxy = nil
+
+                if look.isNeutral {
+                    v18State = makeNeutralGradingState(
+                        padTone: padTone,
+                        padColor: padColor,
+                        userEV: userEV,
+                        userWarmth: userWarmth,
+                        userContrast: userContrast,
+                        userShadows: userShadows,
+                        userSky: userSky,
+                        hasDepthMap: resolved.masks.hasDepthDisparity
+                    )
+                } else if let saved = savedV18State,
+                          saved.matchesStillCache(
+                              look: look,
+                              padTone: padTone,
+                              padColor: padColor,
+                              hasDepthMap: resolved.masks.hasDepthDisparity,
+                              userEV: userEV,
+                              userWarmth: userWarmth,
+                              userContrast: userContrast,
+                              userSaturation: userSaturation,
+                              userHighlights: userHighlights,
+                              userShadows: userShadows,
+                              userSky: userSky
+                          ) {
+                    v18State = saved
+                } else {
+                    v18State = V18SceneAnalyzer.solveFrameState(
+                        linearSRGBRGBA32F: resolved.linearSRGB,
+                        width: resolved.width,
+                        height: resolved.height,
+                        look: look,
+                        masks: resolved.masks,
+                        padTone: padTone,
+                        padColor: padColor,
+                        userEV: Float(userEV),
+                        userWarmth: Float(userWarmth),
+                        userContrast: Float(userContrast),
+                        userSaturation: Float(userSaturation - 1.0),
+                        userHighlights: Float(userHighlights),
+                        userShadows: Float(userShadows),
+                        userSky: Float(userSky),
+                        isViewfinder: false
+                    )
                 }
+                finalState = v18State
+
+                let masks = resolved.masks
+                let hasSky = masks.skyWidth >= 2 && masks.skyHeight >= 2 && masks.skyMask.count >= masks.skyWidth * masks.skyHeight
+                let hasPer = masks.personWidth >= 2 && masks.personHeight >= 2 && masks.personMask.count >= masks.personWidth * masks.personHeight
+                let hasDepth = masks.depthWidth >= 2 && masks.depthHeight >= 2 && masks.depthDisparity.count >= masks.depthWidth * masks.depthHeight
+
+                baseFrame = makeFrameUniforms(
+                    state: v18State,
+                    fullW: fullW, fullH: fullH,
+                    tileOriginX: 0, tileOriginY: 0,
+                    tileCropX0: 0, tileCropY0: 0,
+                    outW: fullW, outH: fullH,
+                    userSaturation: userSaturation,
+                    userHighlights: userHighlights,
+                    grainSeed: grainSeed,
+                    hasSkyMask: hasSky,
+                    hasDepthMap: hasDepth,
+                    hasPersonMask: hasPer,
+                    enableGrain: !look.isNeutral,
+                    enableClarityAcutance: !look.isNeutral,
+                    isViewfinder: false
+                )
+
+                let prepassOK: Bool = rt.stillLock.withLock {
+                    autoreleasepool {
+                        guard let proxyTex = uploadLinearProxyRGBA16F(
+                                fromRGBA32F: resolved.linearSRGB, width: resolved.width, height: resolved.height, device: rt.device
+                              ),
+                              let cb = rt.queue.makeCommandBuffer(),
+                              let pre = encodeStillPrepass(
+                                srcTexture: proxyTex,
+                                isAlreadyProxy: true,
+                                isAlreadyLinearSRGB: true,
+                                frameUniforms: baseFrame,
+                                stockUniforms: stock,
+                                masks: masks,
+                                commandBuffer: cb,
+                                runtime: rt
+                              ) else { return false }
+                        cb.commit()
+                        cb.waitUntilCompleted()
+                        withExtendedLifetime(pre.scratchRetain) {}
+                        guard cb.status == .completed else { return false }
+                        v18GlobalMapsTex = pre.globalMaps
+                        v18BloomHalTex = pre.bloomHal
+                        return true
+                    }
+                }
+                guard prepassOK else { return false }
             }
-            guard prepassOK, let globalMapsTex = v18GlobalMapsTex, let bloomHalTex = v18BloomHalTex else {
+            guard let globalMapsTex = v18GlobalMapsTex, let bloomHalTex = v18BloomHalTex else {
                 return false
             }
 
@@ -2434,21 +2315,27 @@ enum DefinitiveGradingEngine {
         let dOut = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
         dOut.usage = [.shaderRead, .shaderWrite]; dOut.storageMode = .shared
         guard let inTex = rt.device.makeTexture(descriptor: dIn),
-              let outTex = rt.device.makeTexture(descriptor: dOut),
-              let cb = rt.queue.makeCommandBuffer() else { return nil }
+              let outTex = rt.device.makeTexture(descriptor: dOut) else { return nil }
 
-        let shifted = input.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
-        let dest = CIRenderDestination(mtlTexture: inTex, commandBuffer: cb)
-        dest.colorSpace = outputDisplayP3
-        dest.isFlipped = true
-        guard (try? rt.ciExportHEIF10.startTask(
-            toRender: shifted, from: CGRect(x: 0, y: 0, width: w, height: h), to: dest, at: .zero
-        )) != nil else { return nil }
-
-        var state = V18GradingState.neutral(for: look, padTone: padTone, padColor: padColor)
-        state.resolvedKnobs.ev += Float(exposureEV)
-        state.resolvedKnobs.wbTemp = clamp(Float(warmth) * 0.055, -0.18, 0.18)
-        state.resolvedKnobs.contrast = clamp(state.resolvedKnobs.contrast * exp2f(0.28 * Float(contrast)), 0.78, 1.48)
+        let state: V18GradingState
+        if look.isNeutral {
+            state = makeNeutralGradingState(
+                padTone: padTone,
+                padColor: padColor,
+                userEV: exposureEV,
+                userWarmth: warmth,
+                userContrast: contrast,
+                userShadows: 0.0,
+                userSky: 0.0,
+                hasDepthMap: false
+            )
+        } else {
+            var s = V18GradingState.neutral(for: look, padTone: padTone, padColor: padColor)
+            s.resolvedKnobs.ev += Float(exposureEV)
+            s.resolvedKnobs.wbTemp = clamp(Float(warmth) * 0.055, -0.18, 0.18)
+            s.resolvedKnobs.contrast = clamp(s.resolvedKnobs.contrast * exp2f(0.28 * Float(contrast)), 0.78, 1.48)
+            state = s
+        }
 
         var stock = look.stockUniforms
         var frame = makeFrameUniforms(
@@ -2464,26 +2351,41 @@ enum DefinitiveGradingEngine {
             hasDepthMap: false,
             hasPersonMask: false,
             enableGrain: false,
-            enableClarityAcutance: true,
+            enableClarityAcutance: !look.isNeutral,
             isViewfinder: false
         )
 
-        guard let enc = cb.makeComputeCommandEncoder() else { return nil }
-        enc.setComputePipelineState(rt.pDisplayRGBA)
-        enc.setTexture(inTex, index: 0)
-        enc.setTexture(rt.dummyGlobalMaps, index: 1)
-        enc.setTexture(rt.dummyTexture2D, index: 2)
-        enc.setTexture(outTex, index: 3)
-        enc.setBytes(&frame, length: MemoryLayout<V18FrameUniforms>.stride, index: 0)
-        enc.setBytes(&stock, length: MemoryLayout<V18StockUniforms>.stride, index: 1)
-        enc.dispatchThreads(
-            MTLSize(width: w, height: h, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
-        )
-        enc.endEncoding()
-        cb.commit()
-        cb.waitUntilCompleted()
-        guard cb.status == .completed, let cg = cgImageRGBA8(from: outTex, width: w, height: h) else { return nil }
+        let shifted = input.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+        // Dedicated queue-matched CIContext + lock across startTask -> compute -> commit -> waitUntilCompleted
+        // eliminates cross-queue races & uninitialized .private textures on concurrent non-RAW renders!
+        let cg: CGImage? = rt.displayCILock.withLock {
+            guard let cb = rt.displayCIQueue.makeCommandBuffer() else { return nil }
+            let dest = CIRenderDestination(mtlTexture: inTex, commandBuffer: cb)
+            dest.colorSpace = outputDisplayP3
+            dest.isFlipped = true
+            guard (try? rt.ciDisplayP3.startTask(
+                toRender: shifted, from: CGRect(x: 0, y: 0, width: w, height: h), to: dest, at: .zero
+            )) != nil else { return nil }
+
+            guard let enc = cb.makeComputeCommandEncoder() else { return nil }
+            enc.setComputePipelineState(rt.pDisplayRGBA)
+            enc.setTexture(inTex, index: 0)
+            enc.setTexture(rt.dummyGlobalMaps, index: 1)
+            enc.setTexture(rt.dummyTexture2D, index: 2)
+            enc.setTexture(outTex, index: 3)
+            enc.setBytes(&frame, length: MemoryLayout<V18FrameUniforms>.stride, index: 0)
+            enc.setBytes(&stock, length: MemoryLayout<V18StockUniforms>.stride, index: 1)
+            enc.dispatchThreads(
+                MTLSize(width: w, height: h, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+            )
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            guard cb.status == .completed else { return nil }
+            return cgImageRGBA8(from: outTex, width: w, height: h)
+        }
+        guard let cg else { return nil }
         return CIImage(cgImage: cg)
     }
 
@@ -2609,19 +2511,6 @@ enum DefinitiveGradingEngine {
         return c <= 0.0031308 ? (12.92 * c) : (1.055 * powf(c, 1.0 / 2.4) - 0.055)
     }
 
-    private static func transferToLinearScalar(_ e: Float, transfer: VideoColorEncodingV9.Transfer) -> Float {
-        let x = max(0, e)
-        switch transfer {
-        case .linear: return x
-        case .rec709: return x < 0.081 ? x / 4.5 : powf((x + 0.099) / 1.099, 1.0 / 0.45)
-        case .hlg:
-            let a: Float = 0.17883277, b: Float = 0.28466892, c: Float = 0.55991073
-            let s = x <= 0.5 ? (x * x) / 3.0 : (expf((x - c) / a) + b) / 12.0
-            return s * 1.2
-        case .sRGB: return x <= 0.04045 ? x / 12.92 : powf((x + 0.055) / 1.055, 2.4)
-        }
-    }
-
     // MARK: - Auxiliary Pre-Pass Parameter Structs (16-Byte Aligned)
 
     private struct PrepassParams {
@@ -2654,18 +2543,26 @@ enum DefinitiveGradingEngine {
         var _pad0: Float
     }
 
-    private struct DownsampleSnapshotParams {
+    // Exact 48-byte / 16-byte-aligned layout matching MSL NeutralViewfinderParams verbatim
+    private struct NeutralViewfinderParams {
+        var cropFactor: Float
+        var displayAlpha: Float
+        var srcW: Float
+        var srcH: Float
         var outW: UInt32
         var outH: UInt32
-        var orientationMode: Int32
-        var _pad0: Int32 = 0
-    }
+        var isBiPlanarYUV: UInt32
+        var is10Bit: UInt32
+        var videoRange: UInt32
+        var videoMatrix: UInt32
+        var videoPrimaries: UInt32
+        var videoTransfer: UInt32
 
-    private struct ViewfinderBridgeParams {
-        var bridgeScale: Float
-        var crossfadeAlpha: Float
-        var hasBridge: UInt32
-        var _pad0: UInt32 = 0
+        static func verifyMetalLayout() -> Bool {
+            MemoryLayout<NeutralViewfinderParams>.size == 48
+                && MemoryLayout<NeutralViewfinderParams>.stride == 48
+                && MemoryLayout<NeutralViewfinderParams>.offset(of: \.videoTransfer) == 44
+        }
     }
 
     // MARK: - Runtime-Compiled Pure-Metal v18 Cinema Drama Shaders (ZERO double literals!)
@@ -2675,6 +2572,7 @@ enum DefinitiveGradingEngine {
     using namespace metal;
 
     constant float3 kLuma709 = float3(0.2126f, 0.7152f, 0.0722f);
+    constant float3 kLumaP3  = float3(0.22897456f, 0.69173852f, 0.07928691f);
     constant float kHueCenters6[6] = { 29.0f, 56.0f, 102.0f, 132.0f, 194.0f, 248.0f };
     constant float kHueWidths6[6]  = { 18.0f, 18.0f, 18.0f, 20.0f, 22.0f, 26.0f };
 
@@ -2686,6 +2584,7 @@ enum DefinitiveGradingEngine {
     constant uint kFlagIsHLG10               = 1u << 5u;
     constant uint kFlagEnableClarityAcutance = 1u << 6u;
     constant uint kFlagBypassUserPad         = 1u << 7u;
+    constant uint kFlagIsNeutral             = 1u << 8u;
 
     // Exact 544-byte / 16-byte-aligned layout matching Swift V18StockUniforms verbatim
     struct V18StockUniforms {
@@ -2759,12 +2658,21 @@ enum DefinitiveGradingEngine {
         float _pad0;
     };
 
-    struct ViewfinderBridgeParams {
-        float bridgeScale;
-        float crossfadeAlpha;
-        uint  hasBridge;
-        uint  _pad0;
+    struct NeutralViewfinderParams {
+        float cropFactor;       // offset  0
+        float displayAlpha;     // offset  4 (reserved, always 1.0)
+        float srcW;             // offset  8
+        float srcH;             // offset 12
+        uint  outW;             // offset 16
+        uint  outH;             // offset 20
+        uint  isBiPlanarYUV;    // offset 24
+        uint  is10Bit;          // offset 28
+        uint  videoRange;       // offset 32 (0=full, 1=video)
+        uint  videoMatrix;      // offset 36 (0=bt709, 1=bt601, 2=bt2020)
+        uint  videoPrimaries;   // offset 40 (0=rec709, 1=displayP3, 2=rec2020)
+        uint  videoTransfer;    // offset 44 (0=sRGB, 1=rec709, 2=hlg, 3=linear)
     };
+    static_assert(sizeof(NeutralViewfinderParams) == 48, "NeutralViewfinderParams must be 48 bytes");
 
     inline float sstep(float e0, float e1, float x) {
         float t = clamp((x - e0) / max(e1 - e0, 1e-6f), 0.0f, 1.0f);
@@ -2779,6 +2687,11 @@ enum DefinitiveGradingEngine {
     inline float3 srgbOETF(float3 x) {
         float3 c = clamp(x, 0.0f, 1.0f);
         return select(1.055f * pow(c, 1.0f / 2.4f) - 0.055f, 12.92f * c, c <= 0.0031308f);
+    }
+
+    inline float srgbOETF1(float x) {
+        float c = clamp(x, 0.0f, 1.0f);
+        return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * pow(c, 1.0f / 2.4f) - 0.055f);
     }
 
     inline float transferToLinear1(float e, uint transfer) {
@@ -2832,6 +2745,15 @@ enum DefinitiveGradingEngine {
         );
     }
 
+    // Exact Linear Rec.2020 -> Linear Display P3 (D65)
+    inline float3 rec2020ToLinearP3(float3 c) {
+        return float3(
+             1.34357825f * c.r - 0.28217967f * c.g - 0.06139858f * c.b,
+            -0.06529745f * c.r + 1.07578792f * c.g - 0.01049046f * c.b,
+             0.00282179f * c.r - 0.01959850f * c.g + 1.01677671f * c.b
+        );
+    }
+
     // Replace non-finite (NaN/Inf) components with 0.0 and safely cap extreme EDR spikes
     inline float3 sanitizeLinearRGB(float3 c) {
         float3 f = select(float3(0.0f), c, isfinite(c));
@@ -2851,6 +2773,86 @@ enum DefinitiveGradingEngine {
             }
         }
         return c;
+    }
+
+    // Constant-luminance negative gamut containment in Linear Display P3
+    inline float3 containLinearP3(float3 c) {
+        float y = max(dot(c, kLumaP3), 0.0f);
+        float mn = min(c.r, min(c.g, c.b));
+        if (mn < 0.0f) {
+            if (y > 1e-7f) {
+                float t = y / (y - mn);
+                c = max(float3(0.0f), float3(y) + t * (c - float3(y)));
+            } else {
+                c = float3(0.0f);
+            }
+        }
+        return c;
+    }
+
+    // Native Display P3 Neutral fast-path (zero shadow crush, zero sRGB clip, zero double-knee)
+    inline float3 v18NeutralDisplayP3(
+        float3 linP3,
+        float4 globalMaps,
+        constant V18FrameUniforms& frame
+    ) {
+        uint flags = frame.flagsAndSeed.y;
+        float3 c = containLinearP3(sanitizeLinearRGB(linP3));
+
+        // Optional user EV gain
+        float ev = frame.resolved0.x;
+        if (abs(ev) > 1e-4f) {
+            c *= exp2(ev);
+        }
+
+        // Optional user Shadows / Tone-pad shadow adjustment
+        float shLift = frame.resolved0.w;
+        if (abs(shLift) > 1e-4f) {
+            float ySh = max(dot(c, kLumaP3), 0.0f);
+            float yLocal = (globalMaps.r > 1e-5f) ? (0.55f * ySh + 0.45f * globalMaps.r) : ySh;
+            c *= exp2(shLift * exp(-yLocal / 0.15f));
+        }
+
+        // Optional luminance-locked Contrast around pivot (default 0.18)
+        float contrast = frame.resolved0.y;
+        if (abs(contrast - 1.0f) > 1e-4f) {
+            float pivot = max(frame.resolved0.z, 0.05f);
+            float yC = max(dot(c, kLumaP3), 1e-6f);
+            float yOut = pivot * pow(yC / pivot, contrast);
+            float3 cLuma = c * (yOut / yC);
+            float3 cRGB = pivot * pow(max(c, float3(1e-6f)) / pivot, float3(contrast));
+            c = mix(cRGB, cLuma, 0.92f);
+        }
+
+        // Optional Warmth trim
+        float wbTemp = frame.resolved1.x;
+        if (abs(wbTemp) > 1e-4f) {
+            c *= float3(1.0f + wbTemp, 1.0f, 1.0f - wbTemp);
+        }
+
+        // Optional Sky density sculpting (only when sky mask & prepass active)
+        if ((flags & kFlagHasSkyMask) != 0u && abs(globalMaps.b) > 1e-4f) {
+            c *= exp2(globalMaps.b);
+        }
+
+        // Optional Highlights adjustment (zero double-knee when slider is 0)
+        float hiAdj = frame.userAdjust.y;
+        if (abs(hiAdj) > 1e-4f) {
+            float yH = max(dot(c, kLumaP3), 0.0f);
+            float hiMask = sstep(0.42f, 0.95f, yH);
+            c *= exp2(hiAdj * 0.55f * hiMask);
+        }
+
+        // Optional Saturation + 2D Pad Color
+        float padColor = ((flags & kFlagBypassUserPad) != 0u) ? 0.0f : frame.resolved3.w;
+        float satMult = max(0.0f, frame.userAdjust.x * (1.0f + padColor * 0.24f));
+        if (abs(satMult - 1.0f) > 1e-4f) {
+            float yS = max(dot(c, kLumaP3), 0.0f);
+            c = max(float3(0.0f), float3(yS) + (c - float3(yS)) * satMult);
+        }
+
+        c = select(float3(0.0f), c, isfinite(c));
+        return srgbOETF(clamp(c, 0.0f, 1.0f));
     }
 
     inline float3 linearSRGBToOKLab(float3 c) {
@@ -2950,63 +2952,30 @@ enum DefinitiveGradingEngine {
         return clamp(mix(k, float3(yk), wHi), 0.0f, 1.0f);
     }
 
-    // Viewfinder aspect-fill + crop + rotation UV mapper
-    inline float2 vfOutputToSrcUV(float2 outUV, constant V18FrameUniforms& frame) {
-        float srcW = max(frame.vfTransform.y, 1.0f);
-        float srcH = max(frame.vfTransform.z, 1.0f);
-        bool rotateRight = (srcW > srcH);
-        float rotW = rotateRight ? srcH : srcW;
-        float rotH = rotateRight ? srcW : srcH;
+    // Viewfinder aspect-fill + crop + rotation UV mapper (cropFactor clamped >= 1.0)
+    inline float2 vfOutputToSrcUV(
+        float2 outUV,
+        float srcW,
+        float srcH,
+        uint outW,
+        uint outH,
+        float cropFactor
+    ) {
+        float sW = max(srcW, 1.0f);
+        float sH = max(srcH, 1.0f);
+        bool rotateRight = (sW > sH);
+        float rotW = rotateRight ? sH : sW;
+        float rotH = rotateRight ? sW : sH;
         float srcAspect = rotW / max(rotH, 1.0f);
-        float dstAspect = float(max(frame.tileCrop.z, 1u)) / float(max(frame.tileCrop.w, 1u));
+        float dstAspect = float(max(outW, 1u)) / float(max(outH, 1u));
         float scaleX = (srcAspect > dstAspect) ? (dstAspect / srcAspect) : 1.0f;
         float scaleY = (srcAspect < dstAspect) ? (srcAspect / dstAspect) : 1.0f;
-        float invCrop = 1.0f / max(frame.vfTransform.x, 1.0f);
+        float invCrop = 1.0f / max(1.0f, cropFactor);
         float2 cUV = (outUV - 0.5f) * float2(scaleX, scaleY) * invCrop + 0.5f;
         if (rotateRight) {
             return clamp(float2(cUV.y, 1.0f - cUV.x), 0.0f, 1.0f);
         }
         return clamp(cUV, 0.0f, 1.0f);
-    }
-
-    // Viewfinder YUV / BGRA sample -> Linear sRGB (T1 HLG BT.2020 or T2 SDR Display P3 / Rec.709)
-    inline float3 sampleViewfinderLinearSRGB(
-        texture2d<float, access::sample> tex0,
-        texture2d<float, access::sample> tex1,
-        sampler s,
-        float2 srcUV,
-        constant V18FrameUniforms& frame
-    ) {
-        float3 sig;
-        if (frame.flagsAndSeed.z != 0u) {
-            float y = tex0.sample(s, srcUV).r;
-            float2 cbcr = tex1.sample(s, srcUV).rg - 0.5f;
-            if (frame.videoEncoding.x == 1u) { // video range
-                y = max(0.0f, (y - 16.0f / 255.0f) * (255.0f / 219.0f));
-                cbcr *= (255.0f / 224.0f);
-            }
-            uint mat = frame.flagsAndSeed.w;
-            float kr = (mat == 1u) ? 0.299f : ((mat == 2u) ? 0.2627f : 0.2126f);
-            float kb = (mat == 1u) ? 0.114f : ((mat == 2u) ? 0.0593f : 0.0722f);
-            float kg = max(1e-4f, 1.0f - kr - kb);
-            float r = y + 2.0f * (1.0f - kr) * cbcr.y;
-            float b = y + 2.0f * (1.0f - kb) * cbcr.x;
-            float g = (y - kr * r - kb * b) / kg;
-            sig = float3(r, g, b);
-        } else {
-            sig = tex0.sample(s, srcUV).rgb;
-        }
-        float3 lin = transferToLinear3(sig, frame.videoEncoding.z);
-        uint prim = frame.videoEncoding.y;
-        float3 linSRGB;
-        if (prim == 2u) {
-            linSRGB = rec2020ToLinearSRGB(lin);
-        } else if (prim == 1u) {
-            linSRGB = linearP3ToLinearSRGB(lin);
-        } else {
-            linSRGB = lin;
-        }
-        return containLinearSRGB(sanitizeLinearRGB(linSRGB));
     }
 
     // Steps 1..5 sculpted Linear sRGB (shared between Phase 1a post-sculpt and Phase 1b main kernel)
@@ -3350,25 +3319,6 @@ enum DefinitiveGradingEngine {
         outTex.write(computePrepassBaseRGBA(linSRGB, uv, skyTex, perTex, dispTex, s, frame), gid);
     }
 
-    kernel void v18ViewfinderPrepassBase(
-        texture2d<float, access::sample> vfTex0  [[texture(0)]],
-        texture2d<float, access::sample> vfTex1  [[texture(1)]],
-        texture2d<float, access::sample> skyTex  [[texture(2)]],
-        texture2d<float, access::sample> perTex  [[texture(3)]],
-        texture2d<float, access::sample> dispTex [[texture(4)]],
-        texture2d<float, access::write>  outTex  [[texture(5)]],
-        constant V18FrameUniforms& frame         [[buffer(0)]],
-        constant PrepassParams& pp               [[buffer(1)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= pp.preW || int(gid.y) >= pp.preH) return;
-        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-        float2 uv = (float2(gid) + 0.5f) / float2(float(pp.preW), float(pp.preH));
-        float2 srcUV = vfOutputToSrcUV(uv, frame);
-        float3 linSRGB = sampleViewfinderLinearSRGB(vfTex0, vfTex1, s, srcUV, frame);
-        outTex.write(computePrepassBaseRGBA(linSRGB, uv, skyTex, perTex, dispTex, s, frame), gid);
-    }
-
     kernel void v18SeparableBlur4(
         texture2d<float, access::read>  srcTex      [[texture(0)]],
         texture2d<float, access::read>  preserveTex [[texture(1)]],
@@ -3421,30 +3371,6 @@ enum DefinitiveGradingEngine {
         float3 linSRGB = (pp.isLinearSRGB != 0)
             ? containLinearSRGB(raw)
             : containLinearSRGB(sanitizeLinearRGB(rec2020ToLinearSRGB(raw)));
-        float4 gm = globalMapsIn.read(gid);
-        float3 xSculpted = v18UpstreamSculpted(linSRGB, gm, frame);
-        float3 hiEx = max(min(xSculpted, float3(1.0f)) - float3(0.74f), float3(0.0f));
-        float3 lab = v18UpstreamOKLab(v18HighlightKnee(xSculpted, frame.userAdjust.y), frame, stock);
-        lMidOut.write(float4(gm.r, lab.x, gm.b, gm.a), gid);
-        bloomSrcOut.write(float4(hiEx, 1.0f), gid);
-    }
-
-    kernel void v18ViewfinderPrepassPostSculpt(
-        texture2d<float, access::sample> vfTex0       [[texture(0)]],
-        texture2d<float, access::sample> vfTex1       [[texture(1)]],
-        texture2d<float, access::read>   globalMapsIn [[texture(2)]],
-        texture2d<float, access::write>  lMidOut      [[texture(3)]],
-        texture2d<float, access::write>  bloomSrcOut  [[texture(4)]],
-        constant V18FrameUniforms& frame              [[buffer(0)]],
-        constant V18StockUniforms& stock              [[buffer(1)]],
-        constant PrepassParams& pp                    [[buffer(2)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= pp.preW || int(gid.y) >= pp.preH) return;
-        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-        float2 uv = (float2(gid) + 0.5f) / float2(float(pp.preW), float(pp.preH));
-        float2 srcUV = vfOutputToSrcUV(uv, frame);
-        float3 linSRGB = sampleViewfinderLinearSRGB(vfTex0, vfTex1, s, srcUV, frame);
         float4 gm = globalMapsIn.read(gid);
         float3 xSculpted = v18UpstreamSculpted(linSRGB, gm, frame);
         float3 hiEx = max(min(xSculpted, float3(1.0f)) - float3(0.74f), float3(0.0f));
@@ -3551,15 +3477,26 @@ enum DefinitiveGradingEngine {
         uint gy = frame.tileGeom.w + gid.y;
         float2 globalUV = (float2(float(gx), float(gy)) + 0.5f) / float2(float(max(frame.tileGeom.x, 1u)), float(max(frame.tileGeom.y, 1u)));
 
-        float4 gm = globalMapsTex.sample(linSamp, globalUV);
-        float3 bloomHal = bloomHalTex.sample(linSamp, globalUV).rgb;
-
         int cx = int(frame.tileCrop.x + gid.x);
         int cy = int(frame.tileCrop.y + gid.y);
         int maxX = int(inR20.get_width()) - 1;
         int maxY = int(inR20.get_height()) - 1;
 
         float3 rawCenter = sanitizeLinearRGB(inR20.read(uint2(uint(clamp(cx, 0, maxX)), uint(clamp(cy, 0, maxY)))).rgb);
+
+        // Native Display P3 Neutral fast-path: direct Rec.2020 -> Linear Display P3 -> Display P3 OETF
+        // (zero sRGB clip, zero shadow crush, zero Print Engine/OKLab/halation/grain/double-knee)
+        if ((frame.flagsAndSeed.y & kFlagIsNeutral) != 0u) {
+            bool needsLocalMaps = (abs(frame.resolved0.w) > 1e-4f) || ((frame.flagsAndSeed.y & kFlagHasSkyMask) != 0u);
+            float4 gmNeutral = needsLocalMaps ? globalMapsTex.sample(linSamp, globalUV) : float4(0.0f);
+            float3 linP3 = rec2020ToLinearP3(rawCenter);
+            float3 dispP3 = v18NeutralDisplayP3(linP3, gmNeutral, frame);
+            outDispP3.write(float4(dispP3, 1.0f), gid);
+            return;
+        }
+
+        float4 gm = globalMapsTex.sample(linSamp, globalUV);
+        float3 bloomHal = bloomHalTex.sample(linSamp, globalUV).rgb;
         float3 centerLin = containLinearSRGB(sanitizeLinearRGB(rec2020ToLinearSRGB(rawCenter)));
 
         float dFine = 0.0f;
@@ -3592,94 +3529,250 @@ enum DefinitiveGradingEngine {
         outDispP3.write(float4(dispP3, 1.0f), gid);
     }
 
-    inline float3 sampleOutgoingBridgeP3(
-        texture2d<float, access::sample> outgoingBridgeTex,
-        sampler linSamp,
-        float2 outUV,
-        float bridgeScale
-    ) {
-        float scale = max(bridgeScale, 0.35f);
-        float2 bUV = (outUV - 0.5f) / scale + 0.5f;
-        float3 col = outgoingBridgeTex.sample(linSamp, clamp(bUV, 0.0f, 1.0f)).rgb;
-        if (scale < 0.999f) {
-            float2 d = max(float2(0.0f) - bUV, bUV - float2(1.0f));
-            float edge = max(d.x, d.y);
-            float fade = 1.0f - sstep(0.0f, 0.025f, edge);
-            col = mix(float3(0.031f, 0.031f, 0.035f), col, fade);
-        }
-        return col;
-    }
-
-    kernel void v18ViewfinderBridgeZoom(
-        texture2d<float, access::sample> outgoingBridgeTex [[texture(0)]],
-        texture2d<float, access::write>  outDrawable       [[texture(1)]],
-        constant ViewfinderBridgeParams& bp                [[buffer(0)]],
+    // Single-pass stateless 120Hz Neutral Passthrough Metal Viewfinder -> Display P3
+    // - Anti-ringing 4x4 Catmull-Rom (B=0, C=0.5, clamped to local 2x2 [min, max]) on luma when
+    //   cropFactor > 1.02 or oriented source luma resolution differs from output drawable by >2%.
+    // - Hardware bilinear on half-res 4:2:0 chroma (avoids chroma ringing, < 0.6ms @ 120Hz).
+    // - Subtle zero-halo preview-only optical micro-acutance match (amount = 0.12) on Display P3
+    //   preview luma/RGB when sharp sampling is active, smoothly gated off in near-black shadows.
+    kernel void vfNeutralPassthrough(
+        texture2d<float, access::sample> vfTex0       [[texture(0)]],
+        texture2d<float, access::sample> vfTex1       [[texture(1)]],
+        texture2d<float, access::write>  outDrawable  [[texture(2)]],
+        constant NeutralViewfinderParams& p           [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        uint outW = outDrawable.get_width();
-        uint outH = outDrawable.get_height();
-        if (gid.x >= outW || gid.y >= outH) return;
+        if (gid.x >= p.outW || gid.y >= p.outH) return;
         constexpr sampler linSamp(coord::normalized, address::clamp_to_edge, filter::linear);
-        float2 outUV = (float2(gid) + 0.5f) / float2(float(max(outW, 1u)), float(max(outH, 1u)));
-        float3 col = sampleOutgoingBridgeP3(outgoingBridgeTex, linSamp, outUV, bp.bridgeScale);
-        outDrawable.write(float4(col, 1.0f), gid);
-    }
+        constexpr sampler ptSamp(coord::pixel, address::clamp_to_edge, filter::nearest);
 
-    kernel void v18ViewfinderRender(
-        texture2d<float, access::sample> vfTex0            [[texture(0)]],
-        texture2d<float, access::sample> vfTex1            [[texture(1)]],
-        texture2d<float, access::sample> globalMapsTex     [[texture(2)]],
-        texture2d<float, access::sample> bloomHalTex       [[texture(3)]],
-        texture2d<float, access::write>  outDrawable       [[texture(4)]],
-        texture2d<float, access::sample> outgoingBridgeTex [[texture(5)]],
-        constant V18FrameUniforms& frame                   [[buffer(0)]],
-        constant V18StockUniforms& stock                   [[buffer(1)]],
-        constant ViewfinderBridgeParams& bp                [[buffer(2)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (gid.x >= frame.tileCrop.z || gid.y >= frame.tileCrop.w) return;
-        constexpr sampler linSamp(coord::normalized, address::clamp_to_edge, filter::linear);
-
-        float2 outSize = float2(float(max(frame.tileCrop.z, 1u)), float(max(frame.tileCrop.w, 1u)));
+        float2 outSize = float2(float(max(p.outW, 1u)), float(max(p.outH, 1u)));
         float2 outUV = (float2(gid) + 0.5f) / outSize;
-        float2 srcUV = vfOutputToSrcUV(outUV, frame);
+        float safeCrop = max(1.0f, p.cropFactor);
+        float2 srcUV = vfOutputToSrcUV(outUV, p.srcW, p.srcH, p.outW, p.outH, safeCrop);
 
-        float4 gm = globalMapsTex.sample(linSamp, outUV);
-        float3 bloomHal = bloomHalTex.sample(linSamp, outUV).rgb;
-        float3 centerLin = sampleViewfinderLinearSRGB(vfTex0, vfTex1, linSamp, srcUV, frame);
+        float2 texSize = float2(float(max(vfTex0.get_width(), 1u)), float(max(vfTex0.get_height(), 1u)));
+        bool rotateRight = (texSize.x > texSize.y);
+        float rotW = rotateRight ? texSize.y : texSize.x;
+        float rotH = rotateRight ? texSize.x : texSize.y;
+        bool resDiffers = (abs(rotW - outSize.x) > 0.02f * outSize.x) ||
+                          (abs(rotH - outSize.y) > 0.02f * outSize.y);
+        bool needsSharpSampling = (safeCrop > 1.02f) || resDiffers;
 
-        float dFine = 0.0f;
-        if ((frame.flagsAndSeed.y & kFlagEnableClarityAcutance) != 0u) {
-            float lCenter = v18FineLumaProxy(centerLin, gm, frame);
-            float2 stepUV = float2(1.0f) / outSize;
-            float lBlur = 0.0f;
-            const float kW[3] = { 1.0f, 2.0f, 1.0f };
-            for (int dy = -1; dy <= 1; ++dy) {
-                float wy = kW[dy + 1];
-                for (int dx = -1; dx <= 1; ++dx) {
-                    float w = wy * kW[dx + 1];
-                    float lVal;
-                    if (dx == 0 && dy == 0) {
-                        lVal = lCenter;
-                    } else {
-                        float2 nbUV = vfOutputToSrcUV(clamp(outUV + float2(float(dx), float(dy)) * stepUV, 0.0f, 1.0f), frame);
-                        float3 nbLin = sampleViewfinderLinearSRGB(vfTex0, vfTex1, linSamp, nbUV, frame);
-                        lVal = v18FineLumaProxy(nbLin, gm, frame);
+        float3 sig;
+        float ySharpNorm = 0.0f;
+        float yBlurNorm = 0.0f;
+        bool hasSharpLumaDetail = false;
+
+        if (p.isBiPlanarYUV != 0u) {
+            float y;
+            float yBlur = 0.0f;
+            if (needsSharpSampling) {
+                // Anti-ringing 4x4 Catmull-Rom (B=0, C=0.5) with exact pixel-center coordinates
+                float2 pos = srcUV * texSize - 0.5f;
+                float2 fPos = floor(pos);
+                float2 f = pos - fPos;
+                float fx = f.x, fy = f.y;
+                float fx2 = fx * fx, fx3 = fx2 * fx;
+                float fy2 = fy * fy, fy3 = fy2 * fy;
+
+                float wx[4] = {
+                    -0.5f * fx + fx2 - 0.5f * fx3,
+                     1.0f - 2.5f * fx2 + 1.5f * fx3,
+                     0.5f * fx + 2.0f * fx2 - 1.5f * fx3,
+                    -0.5f * fx2 + 0.5f * fx3
+                };
+                float wy[4] = {
+                    -0.5f * fy + fy2 - 0.5f * fy3,
+                     1.0f - 2.5f * fy2 + 1.5f * fy3,
+                     0.5f * fy + 2.0f * fy2 - 1.5f * fy3,
+                    -0.5f * fy2 + 0.5f * fy3
+                };
+
+                // Shift-invariant sigma=1.0 Gaussian weights over the same 4x4 taps (zero extra fetches).
+                // Factoring out exp(-0.5 * f^2) (cancels on normalization) cuts 8 exp() calls to 2 per pixel.
+                float ex = exp(fx);
+                float ey = exp(fy);
+                float gx[4] = {
+                    0.60653066f / ex,
+                    1.0f,
+                    0.60653066f * ex,
+                    0.13533528f * ex * ex
+                };
+                float gy[4] = {
+                    0.60653066f / ey,
+                    1.0f,
+                    0.60653066f * ey,
+                    0.13533528f * ey * ey
+                };
+                float sumGx = gx[0] + gx[1] + gx[2] + gx[3];
+                float sumGy = gy[0] + gy[1] + gy[2] + gy[3];
+                float invSumG = 1.0f / max(sumGx * sumGy, 1e-6f);
+
+                float acc = 0.0f;
+                float blurAcc = 0.0f;
+                float min2x2 = 1e9f;
+                float max2x2 = -1e9f;
+                for (int j = 0; j < 4; ++j) {
+                    float py = fPos.y + float(j - 1) + 0.5f;
+                    float rowAcc = 0.0f;
+                    float rowBlur = 0.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        float px = fPos.x + float(i - 1) + 0.5f;
+                        float s = vfTex0.sample(ptSamp, float2(px, py)).r;
+                        rowAcc += s * wx[i];
+                        rowBlur += s * gx[i];
+                        if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
+                            min2x2 = min(min2x2, s);
+                            max2x2 = max(max2x2, s);
+                        }
                     }
-                    lBlur += w * lVal;
+                    acc += rowAcc * wy[j];
+                    blurAcc += rowBlur * gy[j];
+                }
+                y = clamp(acc, min2x2, max2x2);
+                yBlur = blurAcc * invSumG;
+                hasSharpLumaDetail = true;
+            } else {
+                y = vfTex0.sample(linSamp, srcUV).r;
+                yBlur = y;
+            }
+
+            float2 cbcr = vfTex1.sample(linSamp, srcUV).rg - 0.5f;
+            if (p.videoRange == 1u) {
+                if (p.is10Bit != 0u) {
+                    y     = max(0.0f, (y     - (64.0f / 1023.0f)) * (1023.0f / 876.0f));
+                    yBlur = max(0.0f, (yBlur - (64.0f / 1023.0f)) * (1023.0f / 876.0f));
+                    cbcr *= (1023.0f / 896.0f);
+                } else {
+                    y     = max(0.0f, (y     - (16.0f / 255.0f)) * (255.0f / 219.0f));
+                    yBlur = max(0.0f, (yBlur - (16.0f / 255.0f)) * (255.0f / 219.0f));
+                    cbcr *= (255.0f / 224.0f);
                 }
             }
-            lBlur *= (1.0f / 16.0f);
-            dFine = lCenter - lBlur;
+            ySharpNorm = y;
+            yBlurNorm = yBlur;
+
+            uint mat = p.videoMatrix;
+            float kr = (mat == 1u) ? 0.299f : ((mat == 2u) ? 0.2627f : 0.2126f);
+            float kb = (mat == 1u) ? 0.114f : ((mat == 2u) ? 0.0593f : 0.0722f);
+            float kg = max(1e-4f, 1.0f - kr - kb);
+            float r = y + 2.0f * (1.0f - kr) * cbcr.y;
+            float b = y + 2.0f * (1.0f - kb) * cbcr.x;
+            float g = (y - kr * r - kb * b) / kg;
+            sig = float3(r, g, b);
+        } else {
+            if (needsSharpSampling) {
+                float2 pos = srcUV * texSize - 0.5f;
+                float2 fPos = floor(pos);
+                float2 f = pos - fPos;
+                float fx = f.x, fy = f.y;
+                float fx2 = fx * fx, fx3 = fx2 * fx;
+                float fy2 = fy * fy, fy3 = fy2 * fy;
+
+                float wx[4] = {
+                    -0.5f * fx + fx2 - 0.5f * fx3,
+                     1.0f - 2.5f * fx2 + 1.5f * fx3,
+                     0.5f * fx + 2.0f * fx2 - 1.5f * fx3,
+                    -0.5f * fx2 + 0.5f * fx3
+                };
+                float wy[4] = {
+                    -0.5f * fy + fy2 - 0.5f * fy3,
+                     1.0f - 2.5f * fy2 + 1.5f * fy3,
+                     0.5f * fy + 2.0f * fy2 - 1.5f * fy3,
+                    -0.5f * fy2 + 0.5f * fy3
+                };
+
+                float ex = exp(fx);
+                float ey = exp(fy);
+                float gx[4] = {
+                    0.60653066f / ex,
+                    1.0f,
+                    0.60653066f * ex,
+                    0.13533528f * ex * ex
+                };
+                float gy[4] = {
+                    0.60653066f / ey,
+                    1.0f,
+                    0.60653066f * ey,
+                    0.13533528f * ey * ey
+                };
+                float sumGx = gx[0] + gx[1] + gx[2] + gx[3];
+                float sumGy = gy[0] + gy[1] + gy[2] + gy[3];
+                float invSumG = 1.0f / max(sumGx * sumGy, 1e-6f);
+
+                float3 acc = float3(0.0f);
+                float3 blurAcc = float3(0.0f);
+                float3 min2x2 = float3(1e9f);
+                float3 max2x2 = float3(-1e9f);
+                for (int j = 0; j < 4; ++j) {
+                    float py = fPos.y + float(j - 1) + 0.5f;
+                    float3 rowAcc = float3(0.0f);
+                    float3 rowBlur = float3(0.0f);
+                    for (int i = 0; i < 4; ++i) {
+                        float px = fPos.x + float(i - 1) + 0.5f;
+                        float3 s = vfTex0.sample(ptSamp, float2(px, py)).rgb;
+                        rowAcc += s * wx[i];
+                        rowBlur += s * gx[i];
+                        if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
+                            min2x2 = min(min2x2, s);
+                            max2x2 = max(max2x2, s);
+                        }
+                    }
+                    acc += rowAcc * wy[j];
+                    blurAcc += rowBlur * gy[j];
+                }
+                sig = clamp(acc, min2x2, max2x2);
+                float3 sigBlur = blurAcc * invSumG;
+                ySharpNorm = dot(sig, kLuma709);
+                yBlurNorm = dot(sigBlur, kLuma709);
+                hasSharpLumaDetail = true;
+            } else {
+                sig = vfTex0.sample(linSamp, srcUV).rgb;
+            }
         }
 
-        float3 dispP3 = v18GradePixel(centerLin, dFine, gm, bloomHal, gid.x, gid.y, frame, stock);
-        if (bp.hasBridge != 0u && bp.crossfadeAlpha < 0.999f) {
-            float3 outgoingP3 = sampleOutgoingBridgeP3(outgoingBridgeTex, linSamp, outUV, bp.bridgeScale);
-            float t = sstep(0.0f, 1.0f, clamp(bp.crossfadeAlpha, 0.0f, 1.0f));
-            dispP3 = mix(outgoingP3, dispP3, t);
+        float3 outRGB;
+        uint prim = p.videoPrimaries;
+        uint xfer = p.videoTransfer;
+        if (prim == 1u && xfer == 0u) {
+            // Display P3 + sRGB transfer: direct passthrough without sRGB gamut clipping
+            outRGB = clamp(sig, 0.0f, 1.0f);
+        } else if (prim == 1u) {
+            float3 linP3 = transferToLinear3(sig, xfer);
+            outRGB = srgbOETF(clamp(linP3, 0.0f, 1.0f));
+        } else if (prim == 2u) {
+            float3 lin2020 = transferToLinear3(sig, xfer);
+            float3 linP3 = rec2020ToLinearP3(lin2020);
+            outRGB = srgbOETF(clamp(linP3, 0.0f, 1.0f));
+        } else {
+            float3 lin709 = transferToLinear3(sig, xfer);
+            float3 linP3 = linearSRGBToLinearP3(lin709);
+            outRGB = srgbOETF(clamp(linP3, 0.0f, 1.0f));
         }
-        outDrawable.write(float4(dispP3, 1.0f), gid);
+
+        // Subtle, zero-halo preview-only optical micro-acutance match (Display P3 only; never RAW)
+        if (hasSharpLumaDetail) {
+            float dSharp;
+            float dBlur;
+            if (prim == 1u && xfer == 0u) {
+                dSharp = clamp(ySharpNorm, 0.0f, 1.0f);
+                dBlur  = clamp(yBlurNorm,  0.0f, 1.0f);
+            } else {
+                dSharp = srgbOETF1(clamp(transferToLinear1(ySharpNorm, xfer), 0.0f, 1.0f));
+                dBlur  = srgbOETF1(clamp(transferToLinear1(yBlurNorm,  xfer), 0.0f, 1.0f));
+            }
+            float dispLuma = dot(outRGB, float3(0.22897f, 0.69174f, 0.07929f));
+            float shadowGate = smoothstep(0.04f, 0.16f, dispLuma);
+            float hiGate = 1.0f - smoothstep(0.88f, 0.99f, dispLuma);
+            float rawDelta = 0.12f * (dSharp - dBlur);
+            const float kMaxUsmHalo = 0.035f;
+            float usm = (rawDelta / (1.0f + abs(rawDelta) / kMaxUsmHalo)) * (shadowGate * hiGate);
+            outRGB = clamp(outRGB + float3(usm), 0.0f, 1.0f);
+        }
+
+        outRGB = select(float3(0.0f), outRGB, isfinite(outRGB));
+        outDrawable.write(float4(outRGB, 1.0f), gid);
     }
 
     kernel void v18DisplayP3GradeRGBA(
@@ -3696,15 +3789,21 @@ enum DefinitiveGradingEngine {
 
         float2 outSize = float2(float(max(frame.tileCrop.z, 1u)), float(max(frame.tileCrop.w, 1u)));
         float2 uv = (float2(gid) + 0.5f) / outSize;
-        float4 gm = globalMapsTex.sample(linSamp, uv);
-        float3 bloomHal = bloomHalTex.sample(linSamp, uv).rgb;
-
         int maxX = int(inTex.get_width()) - 1;
         int maxY = int(inTex.get_height()) - 1;
         int cx = clamp(int(gid.x), 0, maxX);
         int cy = clamp(int(gid.y), 0, maxY);
 
-        float3 centerLin = containLinearSRGB(linearP3ToLinearSRGB(srgbEOTF(clamp(inTex.read(uint2(uint(cx), uint(cy))).rgb, 0.0f, 1.0f))));
+        float3 rawP3 = srgbEOTF(clamp(inTex.read(uint2(uint(cx), uint(cy))).rgb, 0.0f, 1.0f));
+        if ((frame.flagsAndSeed.y & kFlagIsNeutral) != 0u) {
+            float3 dispP3 = v18NeutralDisplayP3(rawP3, float4(0.0f), frame);
+            outTex.write(float4(dispP3, 1.0f), gid);
+            return;
+        }
+
+        float4 gm = globalMapsTex.sample(linSamp, uv);
+        float3 bloomHal = bloomHalTex.sample(linSamp, uv).rgb;
+        float3 centerLin = containLinearSRGB(linearP3ToLinearSRGB(rawP3));
         float dFine = 0.0f;
         if ((frame.flagsAndSeed.y & kFlagEnableClarityAcutance) != 0u) {
             float lCenter = v18FineLumaProxy(centerLin, gm, frame);
@@ -3747,36 +3846,6 @@ enum DefinitiveGradingEngine {
         float3 res = v18ApplyPrintEngine(inSRGB[gid].rgb, stock);
         outSRGB[gid] = float4(res, 1.0f);
     }
-
-    struct DownsampleSnapshotParams {
-        uint outW;
-        uint outH;
-        int  orientationMode;
-        int  _pad0;
-    };
-
-    kernel void v18DownsampleGradedSnapshot(
-        texture2d<float, access::sample> inTex  [[texture(0)]],
-        texture2d<float, access::write>  outTex [[texture(1)]],
-        constant DownsampleSnapshotParams& p    [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (gid.x >= p.outW || gid.y >= p.outH) return;
-        constexpr sampler linSamp(coord::normalized, address::clamp_to_edge, filter::linear);
-        float2 outUV = (float2(gid) + 0.5f) / float2(float(max(p.outW, 1u)), float(max(p.outH, 1u)));
-        float2 srcUV;
-        if (p.orientationMode == 1) {
-            srcUV = float2(outUV.y, 1.0f - outUV.x);
-        } else if (p.orientationMode == 2) {
-            srcUV = float2(1.0f - outUV.x, 1.0f - outUV.y);
-        } else if (p.orientationMode == 3) {
-            srcUV = float2(1.0f - outUV.y, outUV.x);
-        } else {
-            srcUV = outUV;
-        }
-        float3 rgb = clamp(inTex.sample(linSamp, srcUV).rgb, 0.0f, 1.0f);
-        outTex.write(float4(rgb, 1.0f), gid);
-    }
     """
 
     // MARK: - Pure-Metal Runtime & Bounded Texture Pools
@@ -3788,22 +3857,23 @@ enum DefinitiveGradingEngine {
         let queue: MTLCommandQueue
         let previewQueue: MTLCommandQueue
         let snapshotQueue: MTLCommandQueue
+        let stripQueue: MTLCommandQueue
+        let displayCIQueue: MTLCommandQueue
         /// Dedicated `.RGBAh` CIContext exclusively for Phase 2 true 10-bit Display P3 HEIF export.
         let ciExportHEIF10: CIContext
+        /// Dedicated Display P3 CIContext bound strictly to `displayCIQueue` (zero cross-queue race!).
+        let ciDisplayP3: CIContext
+        let displayCILock = NSLock()
 
         let pPrepassBase: MTLComputePipelineState
-        let pViewfinderPrepassBase: MTLComputePipelineState
         let pSeparableBlur4: MTLComputePipelineState
         let pPrepassPostSculpt: MTLComputePipelineState
-        let pViewfinderPrepassPostSculpt: MTLComputePipelineState
         let pDualBloomBlurH: MTLComputePipelineState
         let pDualBloomBlurVCombine: MTLComputePipelineState
         let pSystemC: MTLComputePipelineState
-        let pViewfinder: MTLComputePipelineState
-        let pViewfinderBridgeZoom: MTLComputePipelineState
+        let pNeutralViewfinder: MTLComputePipelineState
         let pDisplayRGBA: MTLComputePipelineState
         let pPrintUnitTest: MTLComputePipelineState
-        let pDownsampleSnapshot: MTLComputePipelineState
 
         let dummyTexture2D: MTLTexture
         let dummyGlobalMaps: MTLTexture
@@ -3811,52 +3881,10 @@ enum DefinitiveGradingEngine {
         let textureCache: CVMetalTextureCache?
         let textureCacheLock = NSLock()
         let vfInFlight = DispatchSemaphore(value: 3)
-        let vfBridge: ViewfinderFrameBridge
         let stillLock = NSLock()
 
-        private let vfGradedLock = NSLock()
-        /// 3-slot .private graded viewfinder ring so 1 slot can be zero-copy pinned as the outgoing
-        /// lens-switch bridge texture while the remaining 2 slots continue ping-pong writing & snapshots.
-        private var vfGradedRing: [MTLTexture?] = [nil, nil, nil]
-        private var vfGradedWritingCount: [Int] = [0, 0, 0]
-        private var vfGradedReadingCount: [Int] = [0, 0, 0]
-        private var vfGradedReadyIndex: Int = -1
-        private var vfGradedGeneration: UInt64 = 0
-        private var vfGradedUptime: TimeInterval = 0
-        private var vfGradedInvalidatedEpoch: UInt64 = 0
-        private var vfOutgoingBridgeSlot: Int = -1
-        private var vfOutgoingBridgeTex: MTLTexture? = nil
-
-        let snapshotOutLock = NSLock()
-        private var snapshotOutTex: MTLTexture?
-
-        struct ViewfinderPrepassPool {
-            let width: Int
-            let height: Int
-            let workA: MTLTexture
-            let workB: MTLTexture
-            let globalMaps: MTLTexture
-            let bloomSrc: MTLTexture
-            let bloomNarrowH: MTLTexture
-            let bloomWideH: MTLTexture
-            let bloomHal: MTLTexture
-        }
-
-        private let vfPoolLock = NSLock()
-        /// Triple-buffered viewfinder pre-pass texture ring (`vfPools[0..2]`) indexed by frame counter % 3
-        /// so 120Hz triple-buffered GPU frames never serialize on shared intermediate pre-pass textures.
-        private var vfPools: [ViewfinderPrepassPool?] = [nil, nil, nil]
-        private var vfPoolSlotCounter: UInt64 = 0
-        private var snapshotPool: ViewfinderPrepassPool?
+        private let vfFrameCountLock = NSLock()
         private var vfFrameCount: UInt64 = 0
-
-        private let vfMaskCacheLock = NSLock()
-        private var cachedSkyMaskEpoch: UInt64 = 0
-        private var cachedSkyTex: MTLTexture?
-        private var cachedPersonMaskEpoch: UInt64 = 0
-        private var cachedPersonTex: MTLTexture?
-        private var cachedDepthMaskEpoch: UInt64 = 0
-        private var cachedDepthTex: MTLTexture?
 
         private let tileLock = NSLock()
         private var linearTileTex: MTLTexture?
@@ -3866,7 +3894,8 @@ enum DefinitiveGradingEngine {
         private init?() {
             guard V18StockUniforms.verifyMetalLayout(),
                   V18FrameUniforms.verifyMetalLayout(),
-                  OpticalPhysicsConfig.verifyMetalLayout() else {
+                  OpticalPhysicsConfig.verifyMetalLayout(),
+                  NeutralViewfinderParams.verifyMetalLayout() else {
                 DefinitiveGradingEngine.log.error("V18 Swift/Metal uniform layout verification failed")
                 return nil
             }
@@ -3874,32 +3903,35 @@ enum DefinitiveGradingEngine {
                   let q = DefinitiveTechnicalIQEngine.sharedCommandQueue ?? dev.makeCommandQueue(),
                   let pq = dev.makeCommandQueue(),
                   let sq = dev.makeCommandQueue(),
+                  let stq = dev.makeCommandQueue(),
+                  let dcq = dev.makeCommandQueue(),
                   let eq = dev.makeCommandQueue() else { return nil }
             self.device = dev
             self.queue = q
             self.previewQueue = pq
             self.snapshotQueue = sq
-            self.vfBridge = ViewfinderFrameBridge(planner: DefinitiveGradingEngine.sharedPlanner)
+            self.stripQueue = stq
+            self.displayCIQueue = dcq
             self.ciExportHEIF10 = CIContext(mtlCommandQueue: eq, options: [
                 .workingColorSpace: DefinitiveGradingEngine.outputDisplayP3,
                 .workingFormat: CIFormat.RGBAh,
                 .cacheIntermediates: false,
             ])
+            self.ciDisplayP3 = CIContext(mtlCommandQueue: dcq, options: [
+                .workingColorSpace: DefinitiveGradingEngine.outputDisplayP3,
+                .cacheIntermediates: false,
+            ])
 
             let functionNames = [
                 "v18PrepassBase",
-                "v18ViewfinderPrepassBase",
                 "v18SeparableBlur4",
                 "v18PrepassPostSculpt",
-                "v18ViewfinderPrepassPostSculpt",
                 "v18DualBloomBlurH",
                 "v18DualBloomBlurVCombine",
                 "v18SystemCGradeTile",
-                "v18ViewfinderRender",
-                "v18ViewfinderBridgeZoom",
+                "vfNeutralPassthrough",
                 "v18DisplayP3GradeRGBA",
                 "v18PrintEngineUnitTest",
-                "v18DownsampleGradedSnapshot",
             ]
             guard let pipelines = MetalPipelineCache.loadComputePipelines(
                 device: dev,
@@ -3908,35 +3940,27 @@ enum DefinitiveGradingEngine {
                 functionNames: functionNames
             ),
             let pPrepassBase                 = pipelines["v18PrepassBase"],
-            let pViewfinderPrepassBase       = pipelines["v18ViewfinderPrepassBase"],
             let pSeparableBlur4              = pipelines["v18SeparableBlur4"],
             let pPrepassPostSculpt           = pipelines["v18PrepassPostSculpt"],
-            let pViewfinderPrepassPostSculpt = pipelines["v18ViewfinderPrepassPostSculpt"],
             let pDualBloomBlurH              = pipelines["v18DualBloomBlurH"],
             let pDualBloomBlurVCombine       = pipelines["v18DualBloomBlurVCombine"],
             let pSystemC                     = pipelines["v18SystemCGradeTile"],
-            let pViewfinder                  = pipelines["v18ViewfinderRender"],
-            let pViewfinderBridgeZoom        = pipelines["v18ViewfinderBridgeZoom"],
+            let pNeutralViewfinder           = pipelines["vfNeutralPassthrough"],
             let pDisplayRGBA                 = pipelines["v18DisplayP3GradeRGBA"],
-            let pPrintUnitTest               = pipelines["v18PrintEngineUnitTest"],
-            let pDownsampleSnapshot          = pipelines["v18DownsampleGradedSnapshot"] else {
+            let pPrintUnitTest               = pipelines["v18PrintEngineUnitTest"] else {
                 DefinitiveGradingEngine.log.error("V18 System C Metal pipeline cache load failed")
                 Task { @MainActor in DefinitiveEngineStatus.shared.reportError("V18 Metal compile failed") }
                 return nil
             }
             self.pPrepassBase                 = pPrepassBase
-            self.pViewfinderPrepassBase       = pViewfinderPrepassBase
             self.pSeparableBlur4              = pSeparableBlur4
             self.pPrepassPostSculpt           = pPrepassPostSculpt
-            self.pViewfinderPrepassPostSculpt = pViewfinderPrepassPostSculpt
             self.pDualBloomBlurH              = pDualBloomBlurH
             self.pDualBloomBlurVCombine       = pDualBloomBlurVCombine
             self.pSystemC                     = pSystemC
-            self.pViewfinder                  = pViewfinder
-            self.pViewfinderBridgeZoom        = pViewfinderBridgeZoom
+            self.pNeutralViewfinder           = pNeutralViewfinder
             self.pDisplayRGBA                 = pDisplayRGBA
             self.pPrintUnitTest               = pPrintUnitTest
-            self.pDownsampleSnapshot          = pDownsampleSnapshot
 
             let d2 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1, height: 1, mipmapped: false)
             d2.usage = [.shaderRead]; d2.storageMode = .shared
@@ -3972,44 +3996,9 @@ enum DefinitiveGradingEngine {
             self.textureCache = tc
         }
 
-        func acquireViewfinderPrepassPool(width w: Int, height h: Int, forSnapshot: Bool = false) -> ViewfinderPrepassPool? {
-            vfPoolLock.withLock {
-                let slot: Int
-                if forSnapshot {
-                    if let p = snapshotPool, p.width == w, p.height == h { return p }
-                    slot = -1
-                } else {
-                    slot = Int(vfPoolSlotCounter % 3)
-                    vfPoolSlotCounter &+= 1
-                    if let p = vfPools[slot], p.width == w, p.height == h { return p }
-                }
-                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
-                d.usage = [.shaderRead, .shaderWrite]
-                d.storageMode = .private
-                guard let t0 = device.makeTexture(descriptor: d),
-                      let t1 = device.makeTexture(descriptor: d),
-                      let t2 = device.makeTexture(descriptor: d),
-                      let t3 = device.makeTexture(descriptor: d),
-                      let t4 = device.makeTexture(descriptor: d),
-                      let t5 = device.makeTexture(descriptor: d),
-                      let t6 = device.makeTexture(descriptor: d) else { return nil }
-                let created = ViewfinderPrepassPool(
-                    width: w, height: h,
-                    workA: t0, workB: t1, globalMaps: t2,
-                    bloomSrc: t3, bloomNarrowH: t4, bloomWideH: t5, bloomHal: t6
-                )
-                if forSnapshot {
-                    snapshotPool = created
-                } else {
-                    vfPools[slot] = created
-                }
-                return created
-            }
-        }
-
         func acquireLinearTile(width w: Int, height h: Int) -> MTLTexture? {
             tileLock.withLock {
-                if let t = linearTileTex, t.width >= w, t.height >= h { return t }
+                if let t = linearTileTex, t.width == w, t.height == h { return t }
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
                 d.usage = [.shaderRead, .shaderWrite, .renderTarget]; d.storageMode = .private
                 linearTileTex = device.makeTexture(descriptor: d)
@@ -4037,135 +4026,9 @@ enum DefinitiveGradingEngine {
             }
         }
 
-        func beginGradedRingWrite(matching drawableTexture: MTLTexture) -> (slot: Int, texture: MTLTexture, epoch: UInt64)? {
-            let w = drawableTexture.width, h = drawableTexture.height
-            guard w > 0, h > 0 else { return nil }
-            let fmt = drawableTexture.pixelFormat
-            return vfGradedLock.withLock {
-                var chosen = -1
-                for i in 0..<vfGradedRing.count {
-                    if i != vfGradedReadyIndex && i != vfOutgoingBridgeSlot
-                        && vfGradedWritingCount[i] == 0 && vfGradedReadingCount[i] == 0 {
-                        chosen = i
-                        break
-                    }
-                }
-                guard chosen >= 0 else { return nil }
-                let target: MTLTexture
-                if let existing = vfGradedRing[chosen],
-                   existing.width == w, existing.height == h, existing.pixelFormat == fmt {
-                    target = existing
-                } else {
-                    let d = MTLTextureDescriptor.texture2DDescriptor(
-                        pixelFormat: fmt, width: w, height: h, mipmapped: false
-                    )
-                    d.usage = [.shaderRead]
-                    d.storageMode = .private
-                    guard let created = device.makeTexture(descriptor: d) else { return nil }
-                    vfGradedRing[chosen] = created
-                    target = created
-                }
-                vfGradedWritingCount[chosen] += 1
-                return (chosen, target, vfGradedInvalidatedEpoch)
-            }
-        }
-
-        func captureOutgoingBridgeFrame() -> Bool {
-            vfGradedLock.withLock {
-                let idx = vfGradedReadyIndex
-                if idx >= 0, idx < vfGradedRing.count,
-                   let tex = vfGradedRing[idx],
-                   vfGradedWritingCount[idx] == 0 {
-                    if vfOutgoingBridgeSlot >= 0 && vfOutgoingBridgeSlot != idx {
-                        vfGradedReadingCount[vfOutgoingBridgeSlot] = max(0, vfGradedReadingCount[vfOutgoingBridgeSlot] - 1)
-                    }
-                    if vfOutgoingBridgeSlot != idx {
-                        vfGradedReadingCount[idx] += 1
-                        vfOutgoingBridgeSlot = idx
-                    }
-                    vfOutgoingBridgeTex = tex
-                    return true
-                }
-                return vfOutgoingBridgeTex != nil
-            }
-        }
-
-        func clearOutgoingBridgeFrame() {
-            vfGradedLock.withLock {
-                if vfOutgoingBridgeSlot >= 0 && vfOutgoingBridgeSlot < vfGradedReadingCount.count {
-                    vfGradedReadingCount[vfOutgoingBridgeSlot] = max(0, vfGradedReadingCount[vfOutgoingBridgeSlot] - 1)
-                }
-                vfOutgoingBridgeSlot = -1
-                vfOutgoingBridgeTex = nil
-            }
-        }
-
-        func hasOutgoingBridgeFrame() -> Bool {
-            vfGradedLock.withLock { vfOutgoingBridgeTex != nil }
-        }
-
-        func currentOutgoingBridgeTexture() -> MTLTexture? {
-            vfGradedLock.withLock { vfOutgoingBridgeTex }
-        }
-
-        func finishGradedRingWrite(slot: Int, epoch: UInt64, generation: Int, succeeded: Bool) {
-            vfGradedLock.withLock {
-                guard slot >= 0 && slot < vfGradedWritingCount.count else { return }
-                vfGradedWritingCount[slot] = max(0, vfGradedWritingCount[slot] - 1)
-                if succeeded && epoch == vfGradedInvalidatedEpoch {
-                    vfGradedReadyIndex = slot
-                    vfGradedGeneration = UInt64(max(0, generation))
-                    vfGradedUptime = ProcessInfo.processInfo.systemUptime
-                }
-            }
-        }
-
-        func invalidateGradedRing() {
-            vfGradedLock.withLock {
-                vfGradedInvalidatedEpoch &+= 1
-                vfGradedReadyIndex = -1
-                vfGradedUptime = 0
-            }
-        }
-
-        func acquireGradedRingRead(expectedGeneration: Int?, maxAgeSeconds: TimeInterval) -> (slot: Int, texture: MTLTexture)? {
-            let now = ProcessInfo.processInfo.systemUptime
-            return vfGradedLock.withLock {
-                let idx = vfGradedReadyIndex
-                guard idx >= 0, idx < vfGradedRing.count,
-                      let tex = vfGradedRing[idx],
-                      vfGradedWritingCount[idx] == 0,
-                      vfGradedUptime > 0,
-                      (now - vfGradedUptime) <= maxAgeSeconds else { return nil }
-                if let expectedGeneration, vfGradedGeneration != UInt64(max(0, expectedGeneration)) {
-                    return nil
-                }
-                vfGradedReadingCount[idx] += 1
-                return (idx, tex)
-            }
-        }
-
-        func releaseGradedRingRead(slot: Int) {
-            vfGradedLock.withLock {
-                guard slot >= 0 && slot < vfGradedReadingCount.count else { return }
-                vfGradedReadingCount[slot] = max(0, vfGradedReadingCount[slot] - 1)
-            }
-        }
-
-        func acquireSnapshotOutRGBA8Locked(width w: Int, height h: Int) -> MTLTexture? {
-            if let t = snapshotOutTex, t.width == w, t.height == h { return t }
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false
-            )
-            d.usage = [.shaderWrite]
-            d.storageMode = .shared
-            snapshotOutTex = device.makeTexture(descriptor: d)
-            return snapshotOutTex
-        }
-
         func flushTextureCachePeriodicallyIfNeeded() {
             guard let tc = textureCache else { return }
-            let shouldFlush: Bool = vfPoolLock.withLock {
+            let shouldFlush: Bool = vfFrameCountLock.withLock {
                 vfFrameCount &+= 1
                 return (vfFrameCount & 15) == 0
             }
@@ -4176,92 +4039,11 @@ enum DefinitiveGradingEngine {
             }
         }
 
-        func cachedViewfinderMasks(
-            masks: V18ProxyMasks,
-            maskEpoch: UInt64,
-            hasSky: Bool,
-            hasPerson: Bool,
-            hasDepth: Bool
-        ) -> (sky: MTLTexture?, person: MTLTexture?, depth: MTLTexture?) {
-            guard maskEpoch != 0 else { return (nil, nil, nil) }
-
-            let (hitSky, hitPer, hitDepth): (MTLTexture?, MTLTexture?, MTLTexture?) = vfMaskCacheLock.withLock {
-                let s = (cachedSkyMaskEpoch == maskEpoch) ? cachedSkyTex : nil
-                let p = (cachedPersonMaskEpoch == maskEpoch) ? cachedPersonTex : nil
-                let d = (cachedDepthMaskEpoch == maskEpoch) ? cachedDepthTex : nil
-                return (s, p, d)
-            }
-
-            let needSky = hasSky && hitSky == nil
-            let needPer = hasPerson && hitPer == nil
-            let needDepth = hasDepth && hitDepth == nil
-
-            let resolvedSky: MTLTexture? = needSky
-                ? DefinitiveGradingEngine.uploadMaskR16Float(
-                    values: masks.skyMask, width: masks.skyWidth, height: masks.skyHeight, device: device
-                )
-                : (hasSky ? hitSky : nil)
-            let resolvedPer: MTLTexture? = needPer
-                ? DefinitiveGradingEngine.uploadMaskR16Float(
-                    values: masks.personMask, width: masks.personWidth, height: masks.personHeight, device: device
-                )
-                : (hasPerson ? hitPer : nil)
-            let resolvedDepth: MTLTexture? = needDepth
-                ? DefinitiveGradingEngine.uploadMaskR16Float(
-                    values: masks.depthDisparity, width: masks.depthWidth, height: masks.depthHeight, device: device
-                )
-                : (hasDepth ? hitDepth : nil)
-
-            if needSky || needPer || needDepth {
-                vfMaskCacheLock.withLock {
-                    if needSky {
-                        cachedSkyMaskEpoch = maskEpoch
-                        cachedSkyTex = resolvedSky
-                    }
-                    if needPer {
-                        cachedPersonMaskEpoch = maskEpoch
-                        cachedPersonTex = resolvedPer
-                    }
-                    if needDepth {
-                        cachedDepthMaskEpoch = maskEpoch
-                        cachedDepthTex = resolvedDepth
-                    }
-                }
-            }
-
-            return (resolvedSky, resolvedPer, resolvedDepth)
-        }
-
         func purgeTilePool() {
             tileLock.withLock {
                 linearTileTex = nil
                 outRGBA8Tex = nil
                 outRGBA16Tex = nil
-            }
-            vfPoolLock.withLock {
-                vfPools = [nil, nil, nil]
-                snapshotPool = nil
-            }
-            vfMaskCacheLock.withLock {
-                cachedSkyMaskEpoch = 0
-                cachedSkyTex = nil
-                cachedPersonMaskEpoch = 0
-                cachedPersonTex = nil
-                cachedDepthMaskEpoch = 0
-                cachedDepthTex = nil
-            }
-            vfGradedLock.withLock {
-                vfGradedInvalidatedEpoch &+= 1
-                vfGradedReadyIndex = -1
-                vfGradedUptime = 0
-                for i in 0..<vfGradedRing.count {
-                    if i != vfOutgoingBridgeSlot && vfGradedWritingCount[i] == 0 && vfGradedReadingCount[i] == 0 {
-                        vfGradedRing[i] = nil
-                    }
-                }
-            }
-            snapshotOutLock.withLock {
-                snapshotOutTex = nil
             }
             if let tc = textureCache {
                 textureCacheLock.withLock {

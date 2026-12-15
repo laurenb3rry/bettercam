@@ -165,6 +165,7 @@
 				DEVELOPMENT_TEAM = DP3KBQVZ4X;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "BetterCam-Info.plist";
+				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = bettercam;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "bettercam needs the camera to take photos and videos.";
@@ -201,6 +202,7 @@
 				DEVELOPMENT_TEAM = DP3KBQVZ4X;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "BetterCam-Info.plist";
+				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = bettercam;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "bettercam needs the camera to take photos and videos.";
@@ -253,6 +255,7 @@
 				DEVELOPMENT_TEAM = DP3KBQVZ4X;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "BetterCam-Info.plist";
+				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = bettercam;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "bettercam needs the camera to take photos and videos.";
@@ -305,6 +308,7 @@
 				DEVELOPMENT_TEAM = DP3KBQVZ4X;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "BetterCam-Info.plist";
+				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "bettercam V5";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "bettercam needs the camera to take photos and videos.";
@@ -358,6 +362,7 @@
 				DEVELOPMENT_TEAM = DP3KBQVZ4X;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "BetterCam-Info.plist";
+				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "bettercam Final";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "bettercam needs the camera to take photos and videos.";
@@ -411,6 +416,7 @@
 				DEVELOPMENT_TEAM = DP3KBQVZ4X;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "BetterCam-Info.plist";
+				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "bettercam V6";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "bettercam needs the camera to take photos and videos.";
@@ -464,6 +470,7 @@
 				DEVELOPMENT_TEAM = DP3KBQVZ4X;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "BetterCam-Info.plist";
+				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = BetterCam;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "bettercam needs the camera to take photos and videos.";
@@ -517,6 +524,7 @@
 				DEVELOPMENT_TEAM = DP3KBQVZ4X;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "BetterCam-Info.plist";
+				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "BetterCam Pro";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "bettercam needs the camera to take photos and videos.";
@@ -568,6 +576,7 @@
 				DEVELOPMENT_TEAM = DP3KBQVZ4X;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "BetterCam-Info.plist";
+				INFOPLIST_KEY_CADisableMinimumFrameDurationOnPhone = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "BetterCam Pro";
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "bettercam needs the camera to take photos and videos.";

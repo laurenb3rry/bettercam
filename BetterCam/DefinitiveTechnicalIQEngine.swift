@@ -26,6 +26,16 @@ import os
 //   - Tile overlap: 16 px nominal / 24 px safety margin (< 36 MB @ 48MP)
 // =============================================================================
 
+/// RAW decode policy controlling CIRAWFilter tone curve, EDR headroom, and System B Display-Prep/MicroDeconv.
+enum RawDecodeMode: Int, Codable, Hashable, Sendable {
+    /// Single-stage CIRAWFilter Display P3 Neutral (boost=1.0, shBoost=0.0, ltm=0.0, edr=0.0, NO Display-Prep).
+    case neutralDisplay = 0
+    /// Legacy v18 Cinema Drama stocks (Drama/Deep/Editorial/Silver): boost=0.0, edr=1.0 + Display-Prep.
+    case linearV18 = 1
+    /// Pure scene-linear Extended Rec.2020 for Layer 3 (`BetterCamColorist.mlpackage`): boost=0.0, edr=1.0, NO Display-Prep.
+    case sceneLinearPure = 2
+}
+
 /// Exact immutable metadata emitted by System B's clean RAW decoder.
 struct TechnicalDecodeMetadata: Codable, Equatable, Sendable {
     let isProRAW: Bool
@@ -42,6 +52,7 @@ struct TechnicalDecodeMetadata: Codable, Equatable, Sendable {
     let neutralTemperature: Float
     let neutralTint: Float
     let decoderVersion: String
+    let decodeMode: RawDecodeMode
 
     init(
         isProRAW: Bool,
@@ -57,7 +68,8 @@ struct TechnicalDecodeMetadata: Codable, Equatable, Sendable {
         appliedCaptureBias: Float,
         neutralTemperature: Float,
         neutralTint: Float,
-        decoderVersion: String
+        decoderVersion: String,
+        decodeMode: RawDecodeMode = .linearV18
     ) {
         self.isProRAW = isProRAW
         self.isSystemABayer = isSystemABayer
@@ -73,6 +85,7 @@ struct TechnicalDecodeMetadata: Codable, Equatable, Sendable {
         self.neutralTemperature = neutralTemperature
         self.neutralTint = neutralTint
         self.decoderVersion = decoderVersion
+        self.decodeMode = decodeMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -90,6 +103,7 @@ struct TechnicalDecodeMetadata: Codable, Equatable, Sendable {
         case neutralTemperature
         case neutralTint
         case decoderVersion
+        case decodeMode
     }
 
     init(from decoder: Decoder) throws {
@@ -108,6 +122,7 @@ struct TechnicalDecodeMetadata: Codable, Equatable, Sendable {
         self.neutralTemperature = try c.decode(Float.self, forKey: .neutralTemperature)
         self.neutralTint = try c.decode(Float.self, forKey: .neutralTint)
         self.decoderVersion = try c.decode(String.self, forKey: .decoderVersion)
+        self.decodeMode = try c.decodeIfPresent(RawDecodeMode.self, forKey: .decodeMode) ?? .linearV18
     }
 }
 
@@ -149,9 +164,11 @@ enum DefinitiveTechnicalIQEngine {
         isProRAW: Bool,
         isSystemABayer: Bool = false,
         config: TechnicalIQConfig,
-        opticalPhysics: OpticalPhysicsConfig = .v18Bypass
+        opticalPhysics: OpticalPhysicsConfig = .v18Bypass,
+        decodeMode: RawDecodeMode = .linearV18
     ) -> Int {
         _ = isProRAW
+        guard decodeMode == .linearV18 else { return 0 }
         let phys = opticalPhysics.clamped()
         let needsBayerMicroDeconv = isSystemABayer
             && config.enableDetailRestoration
@@ -169,15 +186,61 @@ enum DefinitiveTechnicalIQEngine {
 
     // MARK: - Stage 1: Clean SDR-Anchored Wide-Gamut Rec.2020 RAW Decoder
 
-    /// Builds a clean 16-bit float wide-gamut Rec.2020 `CIRAWFilter` matching v18's SDR-anchored
-    /// `[0, 1]` linear input domain and the live viewfinder ISP feed (preserving `baselineExposure`
-    /// in Apple's pre-tone-curve slot and applying `captureBias` once via `exposure`), while keeping
-    /// Apple sharpening, detail enhancement, extra contrast, and EDR headroom disabled.
+    /// Applies ISO- and scale-aware technical luma/chroma NR to `CIRAWFilter`.
+    /// Must be re-applied whenever `filter.scaleFactor` is lowered below `0.75` so downscaled
+    /// previews/thumbnails stay above Apple's chroma NR downscale cliff (`>= 0.55`).
+    private static func applyTechnicalNoiseReduction(
+        to filter: CIRAWFilter,
+        isProRAW: Bool,
+        iso isoNum: Float,
+        scaleFactor: Float,
+        enabled: Bool
+    ) {
+        let targetLumaNR: Float
+        let targetChromaNR: Float
+        if enabled {
+            if isProRAW {
+                targetLumaNR = isoNum <= 1000.0
+                    ? 0.0
+                    : min(0.16, log2(isoNum / 1000.0) * 0.045)
+                targetChromaNR = isoNum <= 1000.0
+                    ? 0.28
+                    : min(0.52, 0.28 + log2(isoNum / 1000.0) * 0.075)
+            } else {
+                // ISO- & scale-aware Chroma NR (zero luma blur through ISO 800; kills rainbow confetti
+                // and avoids Apple CIRAWFilter's downscale threshold cliff below scaleFactor 0.75).
+                let iso = Double(isoNum)
+                targetLumaNR = iso <= 800.0
+                    ? 0.0
+                    : Float(min(0.12, log2(iso / 800.0) * 0.06))
+                let scaleFloor: Double = (scaleFactor < 0.75) ? 0.55 : 0.35
+                let isoRamp: Double = iso <= 200.0
+                    ? 0.35
+                    : min(0.70, 0.35 + log2(iso / 200.0) * 0.115)
+                targetChromaNR = Float(max(scaleFloor, isoRamp))
+            }
+        } else {
+            targetLumaNR = 0.0
+            targetChromaNR = 0.0
+        }
+        if filter.isLuminanceNoiseReductionSupported {
+            filter.luminanceNoiseReductionAmount = targetLumaNR
+        }
+        if filter.isColorNoiseReductionSupported {
+            filter.colorNoiseReductionAmount = targetChromaNR
+        }
+    }
+
+    /// Builds a clean 16-bit float wide-gamut Rec.2020 `CIRAWFilter` configured for `decodeMode`:
+    /// - `.neutralDisplay`: Single-stage CIRAWFilter Display P3 Neutral (`boost=1.0`, `shBoost=0.0`, `ltm=0.0`, `edr=0.0`, NO Display-Prep)
+    /// - `.linearV18`: Scene-linear EDR (`boost=0.0`, `shBoost=0.0`, `ltm=0.0`, `edr=1.0`) + Photochemical Display-Prep
+    /// - `.sceneLinearPure`: Pure scene-linear EDR (`boost=0.0`, `shBoost=0.0`, `ltm=0.0`, `edr=1.0`, NO Display-Prep)
     static func makeCleanDecoder(
         url: URL,
         captureBias: Double = 0.0,
         scaleFactor: Float = 1.0,
-        config: TechnicalIQConfig = .init()
+        config: TechnicalIQConfig = .init(),
+        decodeMode: RawDecodeMode = .linearV18
     ) -> (filter: CIRAWFilter, meta: TechnicalDecodeMetadata)? {
         guard let filter = CIRAWFilter(imageURL: url) else {
             log.error("CIRAWFilter failed to open \(url.lastPathComponent, privacy: .public)")
@@ -208,7 +271,6 @@ enum DefinitiveTechnicalIQEngine {
         let isBetterCamSystemA = software.hasPrefix("BetterCam SystemA")
         let isProRAW = filter.isLocalToneMapSupported && !isBetterCamSystemA
         let isSystemABayer = isBetterCamSystemA
-        let isLinear16SystemA = isBetterCamSystemA && software.contains("Linear16")
         let savedBL = filter.baselineExposure
         let supported = filter.supportedDecoderVersions
 
@@ -223,9 +285,7 @@ enum DefinitiveTechnicalIQEngine {
         }
 
         filter.isDraftModeEnabled = false
-        if filter.isLensCorrectionSupported {
-            filter.isLensCorrectionEnabled = !isLinear16SystemA
-        }
+        filter.isLensCorrectionEnabled = true
         if isProRAW {
             // Preserve legacy ProRAW rendering consistency for existing library captures.
             filter.localToneMapAmount = 1.0
@@ -238,67 +298,42 @@ enum DefinitiveTechnicalIQEngine {
             filter.isGamutMappingEnabled = true
             filter.extendedDynamicRangeAmount = 0.0
         } else {
-            // Pure Bayer CFA & Linear16 Scene-Referred DNG decode (System A v2/v3 & pure RAW):
-            // disable all Apple tone boost/local tone map/shadow lift/sharpening/detail and preserve full EDR headroom.
+            // Non-ProRAW Bayer CFA / BetterCam System A v4 Bayer & legacy DNGs:
+            // Zero shadow lift (boostShadowAmount=0.0 kills Apple's +10-13 DN milky shadow lift),
+            // zero LTM, zero sharpening/detail/contrast; branch boost & EDR strictly on decodeMode.
             if filter.isLocalToneMapSupported {
                 filter.localToneMapAmount = 0.0
             }
-            filter.boostAmount = 0.0
             filter.boostShadowAmount = 0.0
             filter.shadowBias = 0.0
             filter.contrastAmount = 0.0
             filter.detailAmount = 0.0
             filter.sharpnessAmount = 0.0
-            filter.extendedDynamicRangeAmount = 1.0
             filter.isGamutMappingEnabled = true
+            if decodeMode == .neutralDisplay {
+                filter.boostAmount = 1.0
+                filter.extendedDynamicRangeAmount = 0.0
+            } else {
+                filter.boostAmount = 0.0
+                filter.extendedDynamicRangeAmount = 1.0
+            }
         }
 
-        // ISO-gated technical NR (caps from @recovery #25: avoids lumaNR=0.34 watercolor texture erasure)
-        let targetLumaNR: Float
-        let targetChromaNR: Float
-        if config.enableTechnicalNR {
-            if isProRAW {
-                targetLumaNR = isoNum <= 1000.0
-                    ? 0.0
-                    : min(0.16, log2(isoNum / 1000.0) * 0.045)
-                targetChromaNR = isoNum <= 1000.0
-                    ? 0.28
-                    : min(0.52, 0.28 + log2(isoNum / 1000.0) * 0.075)
-            } else if isSystemABayer {
-                // Multi-frame Bayer HDR+ stacking already achieved +1-2 stops physical SNR:
-                // keep luma NR zero through ISO 400 and ultra-gentle above for crisp detail,
-                // while keeping chroma NR strong enough to eliminate indoor yellow/blue mottling.
-                targetLumaNR = isoNum <= 400.0
-                    ? 0.0
-                    : min(0.14, log2(isoNum / 400.0) * 0.045)
-                targetChromaNR = isoNum <= 400.0
-                    ? 0.28
-                    : min(0.50, 0.28 + log2(isoNum / 400.0) * 0.07)
-            } else {
-                targetLumaNR = isoNum <= 200.0
-                    ? 0.0
-                    : min(0.22, log2(isoNum / 200.0) * 0.055)
-                targetChromaNR = isoNum <= 640.0
-                    ? 0.35
-                    : min(0.58, 0.35 + log2(isoNum / 640.0) * 0.075)
-            }
-        } else {
-            targetLumaNR = 0.0
-            targetChromaNR = 0.0
-        }
-        if filter.isLuminanceNoiseReductionSupported {
-            filter.luminanceNoiseReductionAmount = targetLumaNR
-        }
-        if filter.isColorNoiseReductionSupported {
-            filter.colorNoiseReductionAmount = targetChromaNR
-        }
+        let clampedScale = max(0.02, min(1.0, scaleFactor))
+        applyTechnicalNoiseReduction(
+            to: filter,
+            isProRAW: isProRAW,
+            iso: isoNum,
+            scaleFactor: clampedScale,
+            enabled: config.enableTechnicalNR
+        )
 
         // Single-application capture bias compensation: preserve `filter.baselineExposure` in
         // CIRAWFilter's pre-tone-curve slot and apply only `captureBias` via `filter.exposure`.
         let neutralTemp = filter.neutralTemperature
         let neutralTint = filter.neutralTint
         filter.exposure = Float(captureBias)
-        filter.scaleFactor = max(0.02, min(1.0, scaleFactor))
+        filter.scaleFactor = clampedScale
 
         let nat = filter.nativeSize
         let ev100 = Float(log2((Double(fNum) * Double(fNum)) / expTime) - log2(Double(isoNum) / 100.0))
@@ -316,7 +351,8 @@ enum DefinitiveTechnicalIQEngine {
             appliedCaptureBias: Float(captureBias),
             neutralTemperature: neutralTemp,
             neutralTint: neutralTint,
-            decoderVersion: filter.decoderVersion.rawValue
+            decoderVersion: filter.decoderVersion.rawValue,
+            decodeMode: decodeMode
         )
         return (filter, meta)
     }
@@ -429,15 +465,25 @@ enum DefinitiveTechnicalIQEngine {
         meta: TechnicalDecodeMetadata,
         crop: Double,
         maxSide: Int,
+        enableTechnicalNR: Bool = true,
         runtime rt: Runtime
     ) -> (rgba32f: [Float], width: Int, height: Int, meta: TechnicalDecodeMetadata)? {
         let t0 = ProcessInfo.processInfo.systemUptime
         let longNat = max(meta.nativeWidth, meta.nativeHeight)
+        let proxyScale: Float
         if longNat > maxSide {
-            filter.scaleFactor = Float(max(0.02, min(1.0, Double(maxSide) * max(1.0, crop) / Double(longNat))))
+            proxyScale = Float(max(0.02, min(1.0, Double(maxSide) * max(1.0, crop) / Double(longNat))))
         } else {
-            filter.scaleFactor = 1.0
+            proxyScale = 1.0
         }
+        filter.scaleFactor = proxyScale
+        applyTechnicalNoiseReduction(
+            to: filter,
+            isProRAW: meta.isProRAW,
+            iso: meta.iso,
+            scaleFactor: proxyScale,
+            enabled: enableTechnicalNR
+        )
         guard let img = croppedRawImage(from: filter, crop: crop) else { return nil }
         let ext = img.extent.integral
         let pw = Int(ext.width), ph = Int(ext.height)
@@ -445,13 +491,14 @@ enum DefinitiveTechnicalIQEngine {
 
         var buf = [Float](repeating: 0, count: pw * ph * 4)
         buf.withUnsafeMutableBytes { ptr in
-            rt.ciRec2020.render(img, toBitmap: ptr.baseAddress!, rowBytes: pw * 16, bounds: ext, format: .RGBAf, colorSpace: workingRec2020)
+            rt.ciLock.withLock {
+                rt.ciRec2020.render(img, toBitmap: ptr.baseAddress!, rowBytes: pw * 16, bounds: ext, format: .RGBAf, colorSpace: workingRec2020)
+            }
         }
         // Sanitize any NaN/Inf values from CIRAWFilter EDR output and soft-clamp extreme EDR spikes
         // so specular outliers can never poison V18SceneAnalyzer / BetterCamSkySeg / V18GradingState.
-        // For pure non-ProRAW Bayer DNGs, apply the Photochemical Display-Prep Transform so the
-        // analyzer and sky segmentation see the exact display-prepped brightness matching the viewfinder.
-        let applyDisplayPrep = !meta.isProRAW
+        // Apply Photochemical Display-Prep ONLY for non-ProRAW Bayer DNGs in `.linearV18` mode.
+        let applyDisplayPrep = !meta.isProRAW && (meta.decodeMode == .linearV18)
         let dp = displayPrepParameters(for: meta)
         let edrKnee: Float = 8.0
         let edrSpan: Float = 8.0
@@ -491,13 +538,14 @@ enum DefinitiveTechnicalIQEngine {
         crop: Double = 1.0,
         captureBias: Double = 0.0,
         maxSide: Int = 512,
-        config: TechnicalIQConfig = .init()
+        config: TechnicalIQConfig = .init(),
+        decodeMode: RawDecodeMode = .linearV18
     ) -> (rgba32f: [Float], width: Int, height: Int, meta: TechnicalDecodeMetadata)? {
         guard let rt = Runtime.shared,
-              let dec = makeCleanDecoder(url: url, captureBias: captureBias, scaleFactor: 1.0, config: config) else {
+              let dec = makeCleanDecoder(url: url, captureBias: captureBias, scaleFactor: 1.0, config: config, decodeMode: decodeMode) else {
             return nil
         }
-        return renderLinearProxy(from: dec.filter, meta: dec.meta, crop: crop, maxSide: maxSide, runtime: rt)
+        return renderLinearProxy(from: dec.filter, meta: dec.meta, crop: crop, maxSide: maxSide, enableTechnicalNR: config.enableTechnicalNR, runtime: rt)
     }
 
     // MARK: - 3-Shot LRU Cached 2400px Linear Guide Texture (Zero RAW Re-Decode on Editor Sliders!)
@@ -511,6 +559,7 @@ enum DefinitiveTechnicalIQEngine {
         let mtfSoftenKey: Int
         let mtfBoostKey: Int
         let maxSide: Int
+        let decodeMode: RawDecodeMode
     }
 
     private static let guideLock = NSLock()
@@ -523,7 +572,8 @@ enum DefinitiveTechnicalIQEngine {
         captureBias: Double = 0.0,
         maxSide: Int = 2400,
         config: TechnicalIQConfig = .init(),
-        opticalPhysics: OpticalPhysicsConfig = .v18Bypass
+        opticalPhysics: OpticalPhysicsConfig = .v18Bypass,
+        decodeMode: RawDecodeMode = .linearV18
     ) -> CachedLinearGuide? {
         let phys = opticalPhysics.clamped()
         let key = GuideCacheKey(
@@ -534,7 +584,8 @@ enum DefinitiveTechnicalIQEngine {
             effCropKey: Int((config.effectiveCropRatio * 100.0).rounded()),
             mtfSoftenKey: Int((phys.mtfHighFreqSoften * 1000.0).rounded()),
             mtfBoostKey: Int((phys.mtfMidFreqBoost * 1000.0).rounded()),
-            maxSide: maxSide
+            maxSide: maxSide,
+            decodeMode: decodeMode
         )
         let shouldCacheInLRU = maxSide > 512
         if shouldCacheInLRU, let hit = guideLock.withLock({ guideLRU.first(where: { $0.key == key })?.value }) {
@@ -543,12 +594,20 @@ enum DefinitiveTechnicalIQEngine {
         // Single CIRAWFilter open: render the guide tile first, then adjust scaleFactor on the same
         // filter instance to render the 512px proxy without opening CIRAWFilter twice.
         guard let rt = Runtime.shared,
-              let dec = makeCleanDecoder(url: url, captureBias: captureBias, scaleFactor: 1.0, config: config) else {
+              let dec = makeCleanDecoder(url: url, captureBias: captureBias, scaleFactor: 1.0, config: config, decodeMode: decodeMode) else {
             return nil
         }
         let longNat = max(dec.meta.nativeWidth, dec.meta.nativeHeight)
         if longNat > maxSide {
-            dec.filter.scaleFactor = Float(max(0.02, min(1.0, Double(maxSide) * max(1.0, crop) / Double(longNat))))
+            let guideScale = Float(max(0.02, min(1.0, Double(maxSide) * max(1.0, crop) / Double(longNat))))
+            dec.filter.scaleFactor = guideScale
+            applyTechnicalNoiseReduction(
+                to: dec.filter,
+                isProRAW: dec.meta.isProRAW,
+                iso: dec.meta.iso,
+                scaleFactor: guideScale,
+                enabled: config.enableTechnicalNR
+            )
         }
         guard let img = croppedRawImage(from: dec.filter, crop: crop) else { return nil }
         let ext = img.extent.integral
@@ -558,29 +617,35 @@ enum DefinitiveTechnicalIQEngine {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
         desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
         desc.storageMode = .private
-        guard let outTex = rt.device.makeTexture(descriptor: desc),
-              let cb = rt.queue.makeCommandBuffer() else { return nil }
+        guard let outTex = rt.device.makeTexture(descriptor: desc) else { return nil }
 
         let t0 = ProcessInfo.processInfo.systemUptime
-        guard encodeTechnicalTile(
-            from: img,
-            tileRectCI: ext,
-            tileSize: (w, h),
-            fullSize: (w, h),
-            meta: dec.meta,
-            config: config,
-            opticalPhysics: phys,
-            into: outTex,
-            commandBuffer: cb
-        ) else { return nil }
-        cb.commit()
-        cb.waitUntilCompleted()
-        guard cb.status == .completed else { return nil }
+        // R4 Fix #1: Serialize `ciRec2020` across encode + commit + waitUntilCompleted so two
+        // concurrent threads NEVER have overlapping uncommitted `CIRAWFilter` tasks in `ciRec2020`.
+        let ok: Bool = rt.ciLock.withLock {
+            guard let cb = rt.queue.makeCommandBuffer() else { return false }
+            guard encodeTechnicalTile(
+                from: img,
+                tileRectCI: ext,
+                tileSize: (w, h),
+                fullSize: (w, h),
+                meta: dec.meta,
+                config: config,
+                opticalPhysics: phys,
+                into: outTex,
+                commandBuffer: cb,
+                ciLockHeld: true
+            ) else { return false }
+            cb.commit()
+            cb.waitUntilCompleted()
+            return cb.status == .completed
+        }
+        guard ok else { return nil }
 
         let ms = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
         BCPERFLogger.emit(stage: .systemB, ms: ms, width: w, height: h)
 
-        guard let proxy = renderLinearProxy(from: dec.filter, meta: dec.meta, crop: crop, maxSide: 512, runtime: rt) else {
+        guard let proxy = renderLinearProxy(from: dec.filter, meta: dec.meta, crop: crop, maxSide: 512, enableTechnicalNR: config.enableTechnicalNR, runtime: rt) else {
             return nil
         }
 
@@ -603,6 +668,107 @@ enum DefinitiveTechnicalIQEngine {
             }
         }
         return entry
+    }
+
+    // MARK: - Dedicated Isolated Look-Strip Linear Decoder (R4 Fix #4)
+
+    /// Dedicated, fully isolated look-strip RAW decoder for `DefinitiveGradingEngine.renderLookStripTiles`.
+    /// Uses its own private `MTLCommandQueue`, `CIContext` (`.cacheIntermediates: false`), and `stripLock`,
+    /// allocates fresh exact-size `(w, h)` `.rgba16Float` textures per call (zero LRU caching, zero shared
+    /// `ciRec2020`, zero shared `rawIn` pool, `dest.isFlipped = true`), applies Display-Prep ONLY when
+    /// `!meta.isProRAW && decodeMode == .linearV18`, and waits for GPU completion before releasing `stripLock`.
+    static func decodeLookStripLinearTexture(
+        url: URL,
+        crop: Double = 1.0,
+        captureBias: Double = 0.0,
+        maxSide: Int = 220,
+        config: TechnicalIQConfig = .init(),
+        decodeMode: RawDecodeMode = .linearV18
+    ) -> (texture: MTLTexture, meta: TechnicalDecodeMetadata, width: Int, height: Int, fullWidth: Int, fullHeight: Int)? {
+        guard let rt = Runtime.shared,
+              let dec = makeCleanDecoder(
+                url: url,
+                captureBias: captureBias,
+                scaleFactor: 1.0,
+                config: config,
+                decodeMode: decodeMode
+              ) else {
+            return nil
+        }
+        let clampedMaxSide = max(32, maxSide)
+        let longNat = max(dec.meta.nativeWidth, dec.meta.nativeHeight)
+        if longNat > clampedMaxSide {
+            let stripScale = Float(max(0.02, min(1.0, Double(clampedMaxSide) * max(1.0, crop) / Double(longNat))))
+            dec.filter.scaleFactor = stripScale
+            applyTechnicalNoiseReduction(
+                to: dec.filter,
+                isProRAW: dec.meta.isProRAW,
+                iso: dec.meta.iso,
+                scaleFactor: stripScale,
+                enabled: config.enableTechnicalNR
+            )
+        }
+        guard let img = croppedRawImage(from: dec.filter, crop: crop) else { return nil }
+        let ext = img.extent.integral
+        let w = Int(ext.width), h = Int(ext.height)
+        guard w >= 8, h >= 8 else { return nil }
+
+        let shifted = img.cropped(to: ext)
+            .transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+
+        let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        outDesc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        outDesc.storageMode = .private
+        guard let outTex = rt.device.makeTexture(descriptor: outDesc) else { return nil }
+
+        let shouldApplyDisplayPrep = !dec.meta.isProRAW && (decodeMode == .linearV18)
+        let dp = displayPrepParameters(for: dec.meta)
+        let renderRect = CGRect(x: 0, y: 0, width: w, height: h)
+
+        let ok: Bool = rt.stripLock.withLock {
+            guard let cb = rt.stripQueue.makeCommandBuffer() else { return false }
+            if !shouldApplyDisplayPrep {
+                let dest = CIRenderDestination(mtlTexture: outTex, commandBuffer: cb)
+                dest.colorSpace = workingRec2020
+                dest.isFlipped = true
+                guard (try? rt.ciStripRec2020.startTask(toRender: shifted, from: renderRect, to: dest, at: .zero)) != nil else {
+                    return false
+                }
+            } else {
+                guard let rawInTex = rt.device.makeTexture(descriptor: outDesc) else { return false }
+                let dest = CIRenderDestination(mtlTexture: rawInTex, commandBuffer: cb)
+                dest.colorSpace = workingRec2020
+                dest.isFlipped = true
+                guard (try? rt.ciStripRec2020.startTask(toRender: shifted, from: renderRect, to: dest, at: .zero)) != nil else {
+                    return false
+                }
+                var sp = TileDimParams(
+                    w: Int32(w),
+                    h: Int32(h),
+                    applyDisplayPrep: 1,
+                    displayPrepMidEV: dp.midLiftEV,
+                    displayPrepToeKnee: dp.toeKnee
+                )
+                guard let enc = cb.makeComputeCommandEncoder() else { return false }
+                enc.setComputePipelineState(rt.pPhotochemicalDisplayPrep)
+                enc.setTexture(rawInTex, index: 0)
+                enc.setTexture(outTex, index: 1)
+                enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+                enc.dispatchThreads(
+                    MTLSize(width: w, height: h, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+                )
+                enc.endEncoding()
+            }
+            cb.commit()
+            cb.waitUntilCompleted()
+            return cb.status == .completed
+        }
+        guard ok else { return nil }
+
+        let fullW = max(1, Int((Double(dec.meta.nativeWidth) / max(1.0, crop)).rounded()))
+        let fullH = max(1, Int((Double(dec.meta.nativeHeight) / max(1.0, crop)).rounded()))
+        return (texture: outTex, meta: dec.meta, width: w, height: h, fullWidth: fullW, fullHeight: fullH)
     }
 
     /// Computes ISO- and lens-aware band-pass DoG micro-deconvolution parameters for System A Bayer DNGs.
@@ -641,29 +807,32 @@ enum DefinitiveTechnicalIQEngine {
         config: TechnicalIQConfig,
         opticalPhysics: OpticalPhysicsConfig = .v18Bypass,
         into outLinearR20: MTLTexture,
-        commandBuffer cb: MTLCommandBuffer
+        commandBuffer cb: MTLCommandBuffer,
+        ciLockHeld: Bool = false
     ) -> Bool {
         _ = fullSize
         guard let rt = Runtime.shared else { return false }
         let tw = tileSize.width, th = tileSize.height
         guard tw > 0, th > 0 else { return false }
 
-        // Render ONLY this tile from CIRAWFilter directly into top-left-origin texture bounds [0..<tw, 0..<th].
+        // R4 Fix #2: Translate cropped CI tile to origin (0, 0) WITHOUT manual Y-flip, and set
+        // `dest.isFlipped = true` on every CIRenderDestination so `at: .zero` ALWAYS writes to Metal (0, 0).
         let tileImg = rawImage.cropped(to: tileRectCI)
             .transformed(by: CGAffineTransform(translationX: -tileRectCI.minX, y: -tileRectCI.minY))
-            .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -CGFloat(th)))
 
         // Clamp optical physics config and auto-bypass MTF shaping at ISO >= 6400, crop >= 1.55x,
-        // or when both MTF shaping strengths are <= 0.
+        // non-v18 decode modes, or when both MTF shaping strengths are <= 0.
         var phys = opticalPhysics.clamped()
-        let shouldRunMTF = config.enableDetailRestoration
+        let shouldRunMTF = (meta.decodeMode == .linearV18)
+            && config.enableDetailRestoration
             && meta.iso < 6400.0
             && config.effectiveCropRatio < 1.55
             && (phys.mtfHighFreqSoften > 0.0 || phys.mtfMidFreqBoost > 0.0)
-        // ProRAW already includes Apple's boostAmount=0.50 + LTM=1.0; only pure Bayer DNGs need display-prep.
-        let shouldApplyDisplayPrep = !meta.isProRAW
-        // Lightweight, halo-proof optical demosaic micro-contrast recovery strictly for System A Bayer DNGs.
+        // Only non-ProRAW Bayer DNGs in `.linearV18` mode apply Display-Prep; `.neutralDisplay`
+        // and `.sceneLinearPure` bypass Display-Prep & MicroDeconv for 100% crisp untouched CIRAWFilter v9 output.
+        let shouldApplyDisplayPrep = !meta.isProRAW && (meta.decodeMode == .linearV18)
         let shouldRunBayerMicroDeconv = meta.isSystemABayer
+            && (meta.decodeMode == .linearV18)
             && config.enableDetailRestoration
             && config.effectiveCropRatio < 1.55
             && meta.iso < 6400.0
@@ -684,54 +853,200 @@ enum DefinitiveTechnicalIQEngine {
         let tg = MTLSize(width: 16, height: 16, depth: 1)
         let grid = MTLSize(width: tw, height: th, depth: 1)
 
-        if !shouldRunMTF {
-            guard shouldApplyDisplayPrep else {
-                // ProRAW MTF-bypass path: decode directly into outLinearR20 (zero copy, untouched!)
+        func encodeBody() -> Bool {
+            if !shouldRunMTF {
+                if !shouldApplyDisplayPrep && !shouldRunBayerMicroDeconv {
+                    // Zero-copy direct fast-path (ProRAW, `.neutralDisplay`, `.sceneLinearPure`):
+                    // decode straight into outLinearR20 untouched.
+                    let dest = CIRenderDestination(mtlTexture: outLinearR20, commandBuffer: cb)
+                    dest.colorSpace = workingRec2020
+                    dest.isFlipped = true
+                    return (try? rt.ciRec2020.startTask(toRender: tileImg, from: CGRect(x: 0, y: 0, width: tw, height: th), to: dest, at: .zero)) != nil
+                }
+                guard let rawIn = rt.checkoutRawIn(width: tw, height: th, commandBuffer: cb) else {
+                    return false
+                }
+                let dest = CIRenderDestination(mtlTexture: rawIn, commandBuffer: cb)
+                dest.colorSpace = workingRec2020
+                dest.isFlipped = true
+                guard (try? rt.ciRec2020.startTask(toRender: tileImg, from: CGRect(x: 0, y: 0, width: tw, height: th), to: dest, at: .zero)) != nil else {
+                    return false
+                }
+                var sp = TileDimParams(
+                    w: Int32(tw),
+                    h: Int32(th),
+                    applyDisplayPrep: 1,
+                    displayPrepMidEV: dp.midLiftEV,
+                    displayPrepToeKnee: dp.toeKnee
+                )
+
+                if shouldRunBayerMicroDeconv {
+                    // System A Bayer DNG: Photochemical Display-Prep + band-pass DoG (sigma 0.85 vs 2.40)
+                    // optical demosaic micro-contrast recovery using concurrency-safe per-CB pooled scratch.
+                    guard let preppedTex = rt.checkoutRGBA16Scratch(width: tw, height: th, commandBuffer: cb),
+                          let lumaTex = rt.checkoutR32Scratch(width: tw, height: th, commandBuffer: cb),
+                          let blurTmp = rt.checkoutR32Scratch(width: tw, height: th, commandBuffer: cb),
+                          let fineY = rt.checkoutR32Scratch(width: tw, height: th, commandBuffer: cb),
+                          let enc = cb.makeComputeCommandEncoder() else {
+                        return false
+                    }
+                    var deconvParams = makeDeconvParams()
+
+                    // Pass 1: Display-Prep RGB -> preppedTex + Rec.2020 luminance Y -> lumaTex
+                    enc.setComputePipelineState(rt.pDisplayPrepAndLuma)
+                    enc.setTexture(rawIn, index: 0)
+                    enc.setTexture(preppedTex, index: 1)
+                    enc.setTexture(lumaTex, index: 2)
+                    enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+                    enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+                    // Pass 2 & 3: Fine Gaussian (sigma = 0.85): lumaTex -> blurTmp -> fineY
+                    enc.setComputePipelineState(rt.pMTFGaussFineH)
+                    enc.setTexture(lumaTex, index: 0)
+                    enc.setTexture(blurTmp, index: 1)
+                    enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+                    enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+                    enc.setComputePipelineState(rt.pMTFGaussFineV)
+                    enc.setTexture(blurTmp, index: 0)
+                    enc.setTexture(fineY, index: 1)
+                    enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+                    enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+                    // Pass 4 & 5: Mid Gaussian (sigma = 2.40): lumaTex -> blurTmp -> lumaTex (holds midY)
+                    enc.setComputePipelineState(rt.pMTFGaussMidH)
+                    enc.setTexture(lumaTex, index: 0)
+                    enc.setTexture(blurTmp, index: 1)
+                    enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+                    enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+                    enc.setComputePipelineState(rt.pMTFGaussMidV)
+                    enc.setTexture(blurTmp, index: 0)
+                    enc.setTexture(lumaTex, index: 1)
+                    enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+                    enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+                    // Pass 6: Halo-proof, skin/sky-protected DoG micro-deconvolution -> outLinearR20
+                    enc.setComputePipelineState(rt.pBayerMicroDeconv)
+                    enc.setTexture(preppedTex, index: 0)
+                    enc.setTexture(fineY, index: 1)
+                    enc.setTexture(lumaTex, index: 2)
+                    enc.setTexture(outLinearR20, index: 3)
+                    enc.setBytes(&deconvParams, length: MemoryLayout<BayerMicroDeconvParams>.stride, index: 0)
+                    enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+                    enc.endEncoding()
+                    return true
+                }
+
+                // Non-System-A Bayer DNG (or System A Bayer with micro-deconv bypassed):
+                // 1-pass halo-free Photochemical Display-Prep Transform into outLinearR20.
+                guard let enc = cb.makeComputeCommandEncoder() else { return false }
+                enc.setComputePipelineState(rt.pPhotochemicalDisplayPrep)
+                enc.setTexture(rawIn, index: 0)
+                enc.setTexture(outLinearR20, index: 1)
+                enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+                enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+                enc.endEncoding()
+                return true
+            }
+
+            guard let rawIn = rt.checkoutRawIn(width: tw, height: th, commandBuffer: cb),
+                  let lumaWork = rt.checkoutR32Scratch(width: tw, height: th, commandBuffer: cb),
+                  let blurTmp = rt.checkoutR32Scratch(width: tw, height: th, commandBuffer: cb),
+                  let fineY = rt.checkoutR32Scratch(width: tw, height: th, commandBuffer: cb) else {
+                guard !shouldApplyDisplayPrep else { return false }
                 let dest = CIRenderDestination(mtlTexture: outLinearR20, commandBuffer: cb)
                 dest.colorSpace = workingRec2020
-                dest.isFlipped = false
+                dest.isFlipped = true
                 return (try? rt.ciRec2020.startTask(toRender: tileImg, from: CGRect(x: 0, y: 0, width: tw, height: th), to: dest, at: .zero)) != nil
             }
-            guard let rawIn = rt.checkoutRawIn(width: tw, height: th, commandBuffer: cb) else {
-                return false
-            }
+
+            // 1. Decode clean Extended Linear Rec.2020 tile into per-CB rawIn (unclipped signed Float16)
             let dest = CIRenderDestination(mtlTexture: rawIn, commandBuffer: cb)
             dest.colorSpace = workingRec2020
-            dest.isFlipped = false
+            dest.isFlipped = true
             guard (try? rt.ciRec2020.startTask(toRender: tileImg, from: CGRect(x: 0, y: 0, width: tw, height: th), to: dest, at: .zero)) != nil else {
                 return false
             }
+
+            // 2. 2-Level Separable DoG MTF Shaping on scene-linear Rec.2020 luminance Y:
+            //    - Y_fine = 5-tap separable Gaussian (sigma = 0.85, radius 2px)
+            //    - Y_mid  = 11-tap separable Gaussian (sigma = 2.40, radius 5px, within 16px tile pad)
+            //    - HF = Y - Y_fine, MF = Y_fine - Y_mid
+            //    - Y_shaped = max(0, Y - mtfHighFreqSoften * HF + mtfMidFreqBoost * MF)
+            //    - ratio = clamp(Y_shaped / max(Y, 1e-5), 0.75, 1.30); rgb_out = rgb * ratio
+            //    - If !meta.isProRAW, v9SysBMTFApply composes Photochemical Display-Prep on the final write.
             var sp = TileDimParams(
                 w: Int32(tw),
                 h: Int32(th),
-                applyDisplayPrep: 1,
+                applyDisplayPrep: shouldApplyDisplayPrep ? 1 : 0,
                 displayPrepMidEV: dp.midLiftEV,
                 displayPrepToeKnee: dp.toeKnee
             )
 
-            if shouldRunBayerMicroDeconv {
-                // System A Bayer DNG: Photochemical Display-Prep + band-pass DoG (sigma 0.85 vs 2.40)
-                // optical demosaic micro-contrast recovery using concurrency-safe per-CB pooled scratch.
-                guard let preppedTex = rt.checkoutRGBA16Scratch(width: tw, height: th, commandBuffer: cb),
-                      let lumaTex = rt.checkoutR32Scratch(width: tw, height: th, commandBuffer: cb),
-                      let blurTmp = rt.checkoutR32Scratch(width: tw, height: th, commandBuffer: cb),
-                      let fineY = rt.checkoutR32Scratch(width: tw, height: th, commandBuffer: cb),
-                      let enc = cb.makeComputeCommandEncoder() else {
-                    return false
-                }
+            let preppedTexForDeconv: MTLTexture? = shouldRunBayerMicroDeconv
+                ? rt.checkoutRGBA16Scratch(width: tw, height: th, commandBuffer: cb)
+                : nil
+            if shouldRunBayerMicroDeconv && preppedTexForDeconv == nil { return false }
+
+            guard let enc = cb.makeComputeCommandEncoder() else { return false }
+
+            // Extract scene-linear Rec.2020 luminance Y -> lumaWork
+            enc.setComputePipelineState(rt.pExtractLuma)
+            enc.setTexture(rawIn, index: 0)
+            enc.setTexture(lumaWork, index: 1)
+            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+            // Fine blur (sigma = 0.85, 5-tap, radius 2px): lumaWork -> blurTmp -> fineY
+            enc.setComputePipelineState(rt.pMTFGaussFineH)
+            enc.setTexture(lumaWork, index: 0)
+            enc.setTexture(blurTmp, index: 1)
+            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+            enc.setComputePipelineState(rt.pMTFGaussFineV)
+            enc.setTexture(blurTmp, index: 0)
+            enc.setTexture(fineY, index: 1)
+            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+            // Mid blur (sigma = 2.40, 11-tap, radius 5px): lumaWork -> blurTmp -> lumaWork (holds Y_mid)
+            enc.setComputePipelineState(rt.pMTFGaussMidH)
+            enc.setTexture(lumaWork, index: 0)
+            enc.setTexture(blurTmp, index: 1)
+            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+            enc.setComputePipelineState(rt.pMTFGaussMidV)
+            enc.setTexture(blurTmp, index: 0)
+            enc.setTexture(lumaWork, index: 1)
+            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+            // Recombine shaped luminance ratio back onto signed Extended Linear Rec.2020 RGB
+            enc.setComputePipelineState(rt.pMTFApply)
+            enc.setTexture(rawIn, index: 0)
+            enc.setTexture(fineY, index: 1)
+            enc.setTexture(lumaWork, index: 2)
+            enc.setTexture(preppedTexForDeconv ?? outLinearR20, index: 3)
+            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
+            enc.setBytes(&phys, length: MemoryLayout<OpticalPhysicsConfig>.stride, index: 1)
+            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
+
+            // If System A Bayer micro-deconvolution is also active, run it right after Display-Prep
+            if let preppedTex = preppedTexForDeconv {
                 var deconvParams = makeDeconvParams()
 
-                // Pass 1: Display-Prep RGB -> preppedTex + Rec.2020 luminance Y -> lumaTex
-                enc.setComputePipelineState(rt.pDisplayPrepAndLuma)
-                enc.setTexture(rawIn, index: 0)
-                enc.setTexture(preppedTex, index: 1)
-                enc.setTexture(lumaTex, index: 2)
+                enc.setComputePipelineState(rt.pExtractLuma)
+                enc.setTexture(preppedTex, index: 0)
+                enc.setTexture(lumaWork, index: 1)
                 enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
                 enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
 
-                // Pass 2 & 3: Fine Gaussian (sigma = 0.85): lumaTex -> blurTmp -> fineY
                 enc.setComputePipelineState(rt.pMTFGaussFineH)
-                enc.setTexture(lumaTex, index: 0)
+                enc.setTexture(lumaWork, index: 0)
                 enc.setTexture(blurTmp, index: 1)
                 enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
                 enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
@@ -742,170 +1057,34 @@ enum DefinitiveTechnicalIQEngine {
                 enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
                 enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
 
-                // Pass 4 & 5: Mid Gaussian (sigma = 2.40): lumaTex -> blurTmp -> lumaTex (holds midY)
                 enc.setComputePipelineState(rt.pMTFGaussMidH)
-                enc.setTexture(lumaTex, index: 0)
+                enc.setTexture(lumaWork, index: 0)
                 enc.setTexture(blurTmp, index: 1)
                 enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
                 enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
 
                 enc.setComputePipelineState(rt.pMTFGaussMidV)
                 enc.setTexture(blurTmp, index: 0)
-                enc.setTexture(lumaTex, index: 1)
+                enc.setTexture(lumaWork, index: 1)
                 enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
                 enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
 
-                // Pass 6: Halo-proof, skin/sky-protected DoG micro-deconvolution -> outLinearR20
                 enc.setComputePipelineState(rt.pBayerMicroDeconv)
                 enc.setTexture(preppedTex, index: 0)
                 enc.setTexture(fineY, index: 1)
-                enc.setTexture(lumaTex, index: 2)
+                enc.setTexture(lumaWork, index: 2)
                 enc.setTexture(outLinearR20, index: 3)
                 enc.setBytes(&deconvParams, length: MemoryLayout<BayerMicroDeconvParams>.stride, index: 0)
                 enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-                enc.endEncoding()
-                return true
             }
 
-            // Non-System-A Bayer DNG (or System A Bayer with micro-deconv bypassed):
-            // 1-pass halo-free Photochemical Display-Prep Transform into outLinearR20.
-            guard let enc = cb.makeComputeCommandEncoder() else { return false }
-            enc.setComputePipelineState(rt.pPhotochemicalDisplayPrep)
-            enc.setTexture(rawIn, index: 0)
-            enc.setTexture(outLinearR20, index: 1)
-            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
             enc.endEncoding()
             return true
         }
 
-        guard let scratch = rt.acquireScratch(width: tw, height: th) else {
-            guard !shouldApplyDisplayPrep else { return false }
-            let dest = CIRenderDestination(mtlTexture: outLinearR20, commandBuffer: cb)
-            dest.colorSpace = workingRec2020
-            dest.isFlipped = false
-            return (try? rt.ciRec2020.startTask(toRender: tileImg, from: CGRect(x: 0, y: 0, width: tw, height: th), to: dest, at: .zero)) != nil
-        }
-
-        // 1. Decode clean Extended Linear Rec.2020 tile into scratch.rawIn (unclipped signed Float16)
-        let dest = CIRenderDestination(mtlTexture: scratch.rawIn, commandBuffer: cb)
-        dest.colorSpace = workingRec2020
-        dest.isFlipped = false
-        guard (try? rt.ciRec2020.startTask(toRender: tileImg, from: CGRect(x: 0, y: 0, width: tw, height: th), to: dest, at: .zero)) != nil else {
-            return false
-        }
-
-        // 2. 2-Level Separable DoG MTF Shaping on scene-linear Rec.2020 luminance Y:
-        //    - Y_fine = 5-tap separable Gaussian (sigma = 0.85, radius 2px)
-        //    - Y_mid  = 11-tap separable Gaussian (sigma = 2.40, radius 5px, within 16px tile pad)
-        //    - HF = Y - Y_fine, MF = Y_fine - Y_mid
-        //    - Y_shaped = max(0, Y - mtfHighFreqSoften * HF + mtfMidFreqBoost * MF)
-        //    - ratio = clamp(Y_shaped / max(Y, 1e-5), 0.75, 1.30); rgb_out = rgb * ratio
-        //    - If !meta.isProRAW, v9SysBMTFApply composes Photochemical Display-Prep on the final write.
-        var sp = TileDimParams(
-            w: Int32(tw),
-            h: Int32(th),
-            applyDisplayPrep: shouldApplyDisplayPrep ? 1 : 0,
-            displayPrepMidEV: dp.midLiftEV,
-            displayPrepToeKnee: dp.toeKnee
-        )
-
-        let preppedTexForDeconv: MTLTexture? = shouldRunBayerMicroDeconv
-            ? rt.checkoutRGBA16Scratch(width: tw, height: th, commandBuffer: cb)
-            : nil
-        if shouldRunBayerMicroDeconv && preppedTexForDeconv == nil { return false }
-
-        guard let enc = cb.makeComputeCommandEncoder() else { return false }
-
-        // Extract scene-linear Rec.2020 luminance Y -> scratch.lumaWork
-        enc.setComputePipelineState(rt.pExtractLuma)
-        enc.setTexture(scratch.rawIn, index: 0)
-        enc.setTexture(scratch.lumaWork, index: 1)
-        enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-        enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-        // Fine blur (sigma = 0.85, 5-tap, radius 2px): lumaWork -> blurTmp -> fineY
-        enc.setComputePipelineState(rt.pMTFGaussFineH)
-        enc.setTexture(scratch.lumaWork, index: 0)
-        enc.setTexture(scratch.blurTmp, index: 1)
-        enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-        enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-        enc.setComputePipelineState(rt.pMTFGaussFineV)
-        enc.setTexture(scratch.blurTmp, index: 0)
-        enc.setTexture(scratch.fineY, index: 1)
-        enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-        enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-        // Mid blur (sigma = 2.40, 11-tap, radius 5px): lumaWork -> blurTmp -> lumaWork (holds Y_mid)
-        enc.setComputePipelineState(rt.pMTFGaussMidH)
-        enc.setTexture(scratch.lumaWork, index: 0)
-        enc.setTexture(scratch.blurTmp, index: 1)
-        enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-        enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-        enc.setComputePipelineState(rt.pMTFGaussMidV)
-        enc.setTexture(scratch.blurTmp, index: 0)
-        enc.setTexture(scratch.lumaWork, index: 1)
-        enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-        enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-        // Recombine shaped luminance ratio back onto signed Extended Linear Rec.2020 RGB
-        enc.setComputePipelineState(rt.pMTFApply)
-        enc.setTexture(scratch.rawIn, index: 0)
-        enc.setTexture(scratch.fineY, index: 1)
-        enc.setTexture(scratch.lumaWork, index: 2)
-        enc.setTexture(preppedTexForDeconv ?? outLinearR20, index: 3)
-        enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-        enc.setBytes(&phys, length: MemoryLayout<OpticalPhysicsConfig>.stride, index: 1)
-        enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-        // If System A Bayer micro-deconvolution is also active, run it right after Display-Prep
-        if let preppedTex = preppedTexForDeconv {
-            var deconvParams = makeDeconvParams()
-
-            enc.setComputePipelineState(rt.pExtractLuma)
-            enc.setTexture(preppedTex, index: 0)
-            enc.setTexture(scratch.lumaWork, index: 1)
-            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-            enc.setComputePipelineState(rt.pMTFGaussFineH)
-            enc.setTexture(scratch.lumaWork, index: 0)
-            enc.setTexture(scratch.blurTmp, index: 1)
-            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-            enc.setComputePipelineState(rt.pMTFGaussFineV)
-            enc.setTexture(scratch.blurTmp, index: 0)
-            enc.setTexture(scratch.fineY, index: 1)
-            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-            enc.setComputePipelineState(rt.pMTFGaussMidH)
-            enc.setTexture(scratch.lumaWork, index: 0)
-            enc.setTexture(scratch.blurTmp, index: 1)
-            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-            enc.setComputePipelineState(rt.pMTFGaussMidV)
-            enc.setTexture(scratch.blurTmp, index: 0)
-            enc.setTexture(scratch.lumaWork, index: 1)
-            enc.setBytes(&sp, length: MemoryLayout<TileDimParams>.stride, index: 0)
-            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-
-            enc.setComputePipelineState(rt.pBayerMicroDeconv)
-            enc.setTexture(preppedTex, index: 0)
-            enc.setTexture(scratch.fineY, index: 1)
-            enc.setTexture(scratch.lumaWork, index: 2)
-            enc.setTexture(outLinearR20, index: 3)
-            enc.setBytes(&deconvParams, length: MemoryLayout<BayerMicroDeconvParams>.stride, index: 0)
-            enc.dispatchThreads(grid, threadsPerThreadgroup: tg)
-        }
-
-        enc.endEncoding()
-        return true
+        // Serialize shared `ciRec2020.startTask(...)` + tile command encoding across concurrent queues
+        // without re-entering the non-recursive `rt.ciLock` when the caller already holds it across commit+wait.
+        return ciLockHeld ? encodeBody() : rt.ciLock.withLock(encodeBody)
     }
 
     // MARK: - Standalone Neutral Technical Diagnostic Output (Zero System C Grading — Gate A!)
@@ -933,7 +1112,8 @@ enum DefinitiveTechnicalIQEngine {
             isProRAW: dec.meta.isProRAW,
             isSystemABayer: dec.meta.isSystemABayer,
             config: config,
-            opticalPhysics: opticalPhysics
+            opticalPhysics: opticalPhysics,
+            decodeMode: dec.meta.decodeMode
         )
         let rowBytes = fullW * 4
         var outBytes = Data(count: fullH * rowBytes)
@@ -954,24 +1134,28 @@ enum DefinitiveTechnicalIQEngine {
 
                 let ok: Bool = rt.tileLock.withLock {
                     guard let outR20 = rt.acquireLinearOutput(width: tw, height: th),
-                          let outDisp = rt.acquireDiagRGBA8(width: outW, height: outH),
-                          let cb = rt.queue.makeCommandBuffer() else { return false }
-                    guard encodeTechnicalTile(
-                        from: img, tileRectCI: ciRect, tileSize: (tw, th), fullSize: (fullW, fullH),
-                        meta: dec.meta, config: config, opticalPhysics: opticalPhysics, into: outR20, commandBuffer: cb
-                    ) else { return false }
+                          let outDisp = rt.acquireDiagRGBA8(width: outW, height: outH) else { return false }
+                    let gpuOK: Bool = rt.ciLock.withLock {
+                        guard let cb = rt.queue.makeCommandBuffer() else { return false }
+                        guard encodeTechnicalTile(
+                            from: img, tileRectCI: ciRect, tileSize: (tw, th), fullSize: (fullW, fullH),
+                            meta: dec.meta, config: config, opticalPhysics: opticalPhysics, into: outR20, commandBuffer: cb,
+                            ciLockHeld: true
+                        ) else { return false }
 
-                    var dp = DiagParams(cropX0: Int32(tx - x0), cropY0: Int32(ty - y0), outW: Int32(outW), outH: Int32(outH))
-                    guard let enc = cb.makeComputeCommandEncoder() else { return false }
-                    enc.setComputePipelineState(rt.pNeutralDiag)
-                    enc.setTexture(outR20, index: 0)
-                    enc.setTexture(outDisp, index: 1)
-                    enc.setBytes(&dp, length: MemoryLayout<DiagParams>.stride, index: 0)
-                    enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-                    enc.endEncoding()
-                    cb.commit()
-                    cb.waitUntilCompleted()
-                    guard cb.status == .completed else { return false }
+                        var dp = DiagParams(cropX0: Int32(tx - x0), cropY0: Int32(ty - y0), outW: Int32(outW), outH: Int32(outH))
+                        guard let enc = cb.makeComputeCommandEncoder() else { return false }
+                        enc.setComputePipelineState(rt.pNeutralDiag)
+                        enc.setTexture(outR20, index: 0)
+                        enc.setTexture(outDisp, index: 1)
+                        enc.setBytes(&dp, length: MemoryLayout<DiagParams>.stride, index: 0)
+                        enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                        enc.endEncoding()
+                        cb.commit()
+                        cb.waitUntilCompleted()
+                        return cb.status == .completed
+                    }
+                    guard gpuOK else { return false }
 
                     let tileRowBytes = outW * 4
                     tileTmp.withUnsafeMutableBytes { tmpPtr in
@@ -1394,7 +1578,9 @@ enum DefinitiveTechnicalIQEngine {
 
         let device: MTLDevice
         let queue: MTLCommandQueue
+        let stripQueue: MTLCommandQueue
         let ciRec2020: CIContext
+        let ciStripRec2020: CIContext
         let pExtractLuma: MTLComputePipelineState
         let pMTFGaussFineH: MTLComputePipelineState
         let pMTFGaussFineV: MTLComputePipelineState
@@ -1407,24 +1593,14 @@ enum DefinitiveTechnicalIQEngine {
         let pNeutralDiag: MTLComputePipelineState
 
         let tileLock = NSLock()
+        let ciLock = NSLock()
+        let stripLock = NSLock()
         private let scratchLock = NSLock()
-        private var poolW = 0, poolH = 0
-        private var rawInTex: MTLTexture?
-        private var lumaWorkTex: MTLTexture?
-        private var blurTmpTex: MTLTexture?
-        private var fineYTex: MTLTexture?
         private var freeRawInPool: [MTLTexture] = []
         private var freeRGBA16Pool: [MTLTexture] = []
         private var freeR32Pool: [MTLTexture] = []
         private var diagLinTex: MTLTexture?
         private var diagOutTex: MTLTexture?
-
-        struct Scratch {
-            let rawIn: MTLTexture
-            let lumaWork: MTLTexture
-            let blurTmp: MTLTexture
-            let fineY: MTLTexture
-        }
 
         private init?() {
             guard OpticalPhysicsConfig.verifyMetalLayout(),
@@ -1434,10 +1610,17 @@ enum DefinitiveTechnicalIQEngine {
                 return nil
             }
             guard let dev = DefinitiveTechnicalIQEngine.sharedDevice ?? MTLCreateSystemDefaultDevice(),
-                  let q = DefinitiveTechnicalIQEngine.sharedCommandQueue ?? dev.makeCommandQueue() else { return nil }
+                  let q = DefinitiveTechnicalIQEngine.sharedCommandQueue ?? dev.makeCommandQueue(),
+                  let sq = dev.makeCommandQueue() else { return nil }
             self.device = dev
             self.queue = q
+            self.stripQueue = sq
             self.ciRec2020 = CIContext(mtlCommandQueue: q, options: [
+                .workingColorSpace: DefinitiveTechnicalIQEngine.workingRec2020,
+                .workingFormat: CIFormat.RGBAh,
+                .cacheIntermediates: false,
+            ])
+            self.ciStripRec2020 = CIContext(mtlCommandQueue: sq, options: [
                 .workingColorSpace: DefinitiveTechnicalIQEngine.workingRec2020,
                 .workingFormat: CIFormat.RGBAh,
                 .cacheIntermediates: false,
@@ -1485,13 +1668,16 @@ enum DefinitiveTechnicalIQEngine {
             self.pNeutralDiag              = pNeutralDiag
         }
 
-        /// Checks out an `.rgba16Float` render-target texture for 1-pass Photochemical Display-Prep
-        /// without allocating MTF `.r32Float` scratch buffers, returning tile-sized buffers to a small
-        /// concurrency-safe pool once `cb` completes.
+        /// Checks out an `.rgba16Float` render-target texture for RAW tile decode / Display-Prep,
+        /// returning tile-sized buffers to a small concurrency-safe pool once `cb` completes.
+        /// R4 Fix #3: Strictly requires exact dimension matches (`$0.width == w && $0.height == h`) — NEVER `>=`.
         func checkoutRawIn(width w: Int, height h: Int, commandBuffer cb: MTLCommandBuffer) -> MTLTexture? {
+            let isSmallTile = (w <= 320 && h <= 320)
             let tex: MTLTexture? = scratchLock.withLock {
-                if let idx = freeRawInPool.firstIndex(where: { $0.width >= w && $0.height >= h }) {
-                    return freeRawInPool.remove(at: idx)
+                if !isSmallTile {
+                    if let idx = freeRawInPool.firstIndex(where: { $0.width == w && $0.height == h }) {
+                        return freeRawInPool.remove(at: idx)
+                    }
                 }
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
                 d.usage = [.shaderRead, .shaderWrite, .renderTarget]
@@ -1499,11 +1685,13 @@ enum DefinitiveTechnicalIQEngine {
                 return device.makeTexture(descriptor: d)
             }
             guard let rawIn = tex else { return nil }
-            cb.addCompletedHandler { [weak self] _ in
-                guard let self else { return }
-                self.scratchLock.withLock {
-                    if self.freeRawInPool.count < 2, rawIn.width <= 1600, rawIn.height <= 1600 {
-                        self.freeRawInPool.append(rawIn)
+            if !isSmallTile {
+                cb.addCompletedHandler { [weak self] _ in
+                    guard let self else { return }
+                    self.scratchLock.withLock {
+                        if self.freeRawInPool.count < 2, rawIn.width <= 1600, rawIn.height <= 1600 {
+                            self.freeRawInPool.append(rawIn)
+                        }
                     }
                 }
             }
@@ -1511,10 +1699,14 @@ enum DefinitiveTechnicalIQEngine {
         }
 
         /// Concurrency-safe per-command-buffer `.rgba16Float` compute scratch checkout for Display-Prepped RGB tiles.
+        /// R4 Fix #3: Strictly requires exact dimension matches (`$0.width == w && $0.height == h`) — NEVER `>=`.
         func checkoutRGBA16Scratch(width w: Int, height h: Int, commandBuffer cb: MTLCommandBuffer) -> MTLTexture? {
+            let isSmallTile = (w <= 320 && h <= 320)
             let tex: MTLTexture? = scratchLock.withLock {
-                if let idx = freeRGBA16Pool.firstIndex(where: { $0.width >= w && $0.height >= h }) {
-                    return freeRGBA16Pool.remove(at: idx)
+                if !isSmallTile {
+                    if let idx = freeRGBA16Pool.firstIndex(where: { $0.width == w && $0.height == h }) {
+                        return freeRGBA16Pool.remove(at: idx)
+                    }
                 }
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
                 d.usage = [.shaderRead, .shaderWrite]
@@ -1522,11 +1714,13 @@ enum DefinitiveTechnicalIQEngine {
                 return device.makeTexture(descriptor: d)
             }
             guard let scratch = tex else { return nil }
-            cb.addCompletedHandler { [weak self] _ in
-                guard let self else { return }
-                self.scratchLock.withLock {
-                    if self.freeRGBA16Pool.count < 4, scratch.width <= 1600, scratch.height <= 1600 {
-                        self.freeRGBA16Pool.append(scratch)
+            if !isSmallTile {
+                cb.addCompletedHandler { [weak self] _ in
+                    guard let self else { return }
+                    self.scratchLock.withLock {
+                        if self.freeRGBA16Pool.count < 4, scratch.width <= 1600, scratch.height <= 1600 {
+                            self.freeRGBA16Pool.append(scratch)
+                        }
                     }
                 }
             }
@@ -1534,10 +1728,14 @@ enum DefinitiveTechnicalIQEngine {
         }
 
         /// Concurrency-safe per-command-buffer `.r32Float` compute scratch checkout for DoG luminance/blur passes.
+        /// R4 Fix #3: Strictly requires exact dimension matches (`$0.width == w && $0.height == h`) — NEVER `>=`.
         func checkoutR32Scratch(width w: Int, height h: Int, commandBuffer cb: MTLCommandBuffer) -> MTLTexture? {
+            let isSmallTile = (w <= 320 && h <= 320)
             let tex: MTLTexture? = scratchLock.withLock {
-                if let idx = freeR32Pool.firstIndex(where: { $0.width >= w && $0.height >= h }) {
-                    return freeR32Pool.remove(at: idx)
+                if !isSmallTile {
+                    if let idx = freeR32Pool.firstIndex(where: { $0.width == w && $0.height == h }) {
+                        return freeR32Pool.remove(at: idx)
+                    }
                 }
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: w, height: h, mipmapped: false)
                 d.usage = [.shaderRead, .shaderWrite]
@@ -1545,41 +1743,21 @@ enum DefinitiveTechnicalIQEngine {
                 return device.makeTexture(descriptor: d)
             }
             guard let scratch = tex else { return nil }
-            cb.addCompletedHandler { [weak self] _ in
-                guard let self else { return }
-                self.scratchLock.withLock {
-                    if self.freeR32Pool.count < 6, scratch.width <= 1600, scratch.height <= 1600 {
-                        self.freeR32Pool.append(scratch)
+            if !isSmallTile {
+                cb.addCompletedHandler { [weak self] _ in
+                    guard let self else { return }
+                    self.scratchLock.withLock {
+                        if self.freeR32Pool.count < 6, scratch.width <= 1600, scratch.height <= 1600 {
+                            self.freeR32Pool.append(scratch)
+                        }
                     }
                 }
             }
             return scratch
         }
 
-        func acquireScratch(width w: Int, height h: Int) -> Scratch? {
-            scratchLock.withLock {
-                if poolW < w || poolH < h || rawInTex == nil {
-                    let tw = max(poolW, w), th = max(poolH, h)
-                    func mk(_ fmt: MTLPixelFormat, rt: Bool = false) -> MTLTexture? {
-                        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: tw, height: th, mipmapped: false)
-                        d.usage = rt ? [.shaderRead, .shaderWrite, .renderTarget] : [.shaderRead, .shaderWrite]
-                        d.storageMode = .private
-                        return device.makeTexture(descriptor: d)
-                    }
-                    guard let a = mk(.rgba16Float, rt: true),
-                          let b = mk(.r32Float),
-                          let c = mk(.r32Float),
-                          let d = mk(.r32Float) else { return nil }
-                    rawInTex = a; lumaWorkTex = b; blurTmpTex = c; fineYTex = d
-                    poolW = tw; poolH = th
-                }
-                guard let a = rawInTex, let b = lumaWorkTex, let c = blurTmpTex, let d = fineYTex else { return nil }
-                return Scratch(rawIn: a, lumaWork: b, blurTmp: c, fineY: d)
-            }
-        }
-
         func acquireLinearOutput(width w: Int, height h: Int) -> MTLTexture? {
-            if let existing = diagLinTex, existing.width >= w, existing.height >= h { return existing }
+            if let existing = diagLinTex, existing.width == w, existing.height == h { return existing }
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
             d.usage = [.shaderRead, .shaderWrite, .renderTarget]
             d.storageMode = .private
@@ -1588,7 +1766,7 @@ enum DefinitiveTechnicalIQEngine {
         }
 
         func acquireDiagRGBA8(width w: Int, height h: Int) -> MTLTexture? {
-            if let existing = diagOutTex, existing.width >= w, existing.height >= h { return existing }
+            if let existing = diagOutTex, existing.width == w, existing.height == h { return existing }
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
             d.usage = [.shaderRead, .shaderWrite]
             d.storageMode = .shared
@@ -1598,8 +1776,6 @@ enum DefinitiveTechnicalIQEngine {
 
         func purgeScratch() {
             scratchLock.withLock {
-                poolW = 0; poolH = 0
-                rawInTex = nil; lumaWorkTex = nil; blurTmpTex = nil; fineYTex = nil
                 freeRawInPool.removeAll()
                 freeRGBA16Pool.removeAll()
                 freeR32Pool.removeAll()

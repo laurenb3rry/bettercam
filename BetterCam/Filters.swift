@@ -1,5 +1,5 @@
 /// Active BetterCam Definitive (v18 Cinema Drama) look catalog:
-/// Drama (default), Deep, Editorial, and Silver.
+/// Neutral, Drama, Deep, Editorial, and Silver.
 /// All historical V1–V9 look IDs migrate cleanly to the active catalog.
 struct Filter: Identifiable, Equatable {
     let id: String
@@ -23,6 +23,9 @@ struct Filter: Identifiable, Equatable {
             return resolved.id
         }
         let low = id.lowercased()
+        if low.hasSuffix("neutral") {
+            return DefinitiveLookID.neutral.id
+        }
         if low.hasSuffix("silver") || low.hasSuffix("mono") || low.hasSuffix("noir") {
             return DefinitiveLookID.silver.id
         }

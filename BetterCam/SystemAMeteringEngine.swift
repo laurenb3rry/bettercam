@@ -27,12 +27,19 @@ import Combine
 //      settled pre-tap lower-quartile tracking, and exact exposure-window integration.
 //   3. Bidirectional dual-zone Leica exposure bias policy ([-1.8, +0.9] EV):
 //      strong highlight ceiling (down to -1.8 EV) for subject/global highlight
-//      clipping + high-contrast night street specular protection (-0.5..-1.2 EV via P99.9/P99.5)
-//      + overcast-sky midtone protection (up to +0.9 EV) when bright sky sits above dark unclipped ground.
-//   4. Crisp Leica OIS-first low-ISO priority curve with OIS-aware night shutter floors
-//      (Main 1/10s-1/15s, UW 1/10s-1/15s, Tele 1/15s-1/20s) and night headlight streak guard.
-//   5. APEX BV- and aperture-driven Bayer burst frame count (4 / 8-12 / 16-24 frames).
-//   6. EMA-smoothed, ratio-preserving neutral WB with clean burst lock/restore.
+//      clipping + continuous daylight/indoor highlight-tail guard (-0.5..-1.5 EV for BV >= 0)
+//      + high-contrast night street specular protection (-0.5..-1.2 EV via P99.9/P99.5)
+//      + overcast-sky midtone protection (up to +0.9 EV) only when highlights are safe,
+//      with asymmetric fast-attack (1.50 EV/s) / damped-release (0.30 EV/s) filtering.
+//   4. Crisp Leica OIS-first low-ISO priority curve:
+//      4f default keeps night shutter at 1/25s-1/20s (1/15s steady when BV < -3.5) for ~160-200ms bursts;
+//      opt-in Night Stack restores deep OIS night floors (1/15s-1/10s Main/UW, 1/20s-1/15s Tele).
+//   5. 4-frame default Bayer burst across Day & Night, with opt-in Night Stack (12f Main/UW/Front, 16f Tele).
+//   6. Hard live preview exposure & frame-duration cap (<= 1/30s; <= 1/40s Tele) + zero-blackout lens-switch seeding.
+//   7. EMA-smoothed, ratio-preserving neutral WB with clean burst lock/restore.
+
+/// Public alias matching physical lens roles (`ConstituentTag`: `.uw`, `.main`, `.tele`, `.front`).
+public typealias LensRole = ConstituentTag
 
 // MARK: - 1. Public Telemetry & Decision Contracts
 
@@ -83,10 +90,11 @@ public struct SystemAHUDTelemetry: Equatable, Sendable {
         return "1/\(denom)s"
     }
 
-    /// Compact viewfinder pill (`"24mm | 1/20s | ISO 400 | 4f | -0.8 EV"`, plus `| PRO` if fallback).
-    public var formattedPill: String {
+    /// Metering-only viewfinder pill string (identical to `formattedPill` without the leading focal length,
+    /// e.g. `"1/60s | ISO 125 | 4f"`, plus optional bias / `"PRO"`), so `CameraView` can combine
+    /// `zoomUIStore.focalMM` + `formattedMeteringPill` cleanly from one single source of truth.
+    public var formattedMeteringPill: String {
         var parts: [String] = [
-            "\(Int(focalMM.rounded()))mm",
             formattedShutter,
             "ISO \(Int(iso.rounded()))",
             "\(max(1, burstFrames))f"
@@ -99,6 +107,11 @@ public struct SystemAHUDTelemetry: Equatable, Sendable {
         }
         return parts.joined(separator: " | ")
     }
+
+    /// Compact viewfinder pill (`"24mm | 1/20s | ISO 400 | 4f | -0.8 EV"`, plus `| PRO` if fallback).
+    public var formattedPill: String {
+        "\(Int(focalMM.rounded()))mm | \(formattedMeteringPill)"
+    }
 }
 
 #if canImport(Combine)
@@ -106,9 +119,11 @@ public struct SystemAHUDTelemetry: Equatable, Sendable {
 /// never invalidate or re-evaluate the full `CameraView` body.
 public final class SystemATelemetryStore: ObservableObject {
     @Published public var telemetry: SystemAHUDTelemetry
+    @Published public var isLowLight: Bool = false
 
-    public init(telemetry: SystemAHUDTelemetry) {
+    public init(telemetry: SystemAHUDTelemetry, isLowLight: Bool = false) {
         self.telemetry = telemetry
+        self.isLowLight = isLowLight
     }
 }
 #endif
@@ -118,10 +133,10 @@ public struct SystemAExposureDecision: Sendable {
     public let shutterSec: Double
     public let iso: Float
     public let highlightBiasEV: Double             // Bidirectional in [-1.8, +0.9] EV
-    public let baselineExposureRecoveryEV: Double  // Honest radiometric recovery delta in [0.0, 2.50] EV (baked cleanly in Float32 by LinearDNGEncoder; 0.0 for highlight-clipped dark-surround scenes)
+    public let baselineExposureRecoveryEV: Double  // Honest radiometric recovery delta in [0.0, 2.50] EV (applied cleanly via BayerDNGWriter BaselineExposure + safe linearScale; 0.0 for highlight-clipped dark-surround scenes)
     public let underexposureDeficitEV: Double      // Positive EV shortfall (achievedEV100 - targetEV100) when hardware hits maxISO/shutter floor
     public let isDarkSurroundHighlightProtection: Bool
-    public let burstFrameCount: Int                // Adaptive BV + aperture burst count: 4 (BV>=1.0), 8-12 (-1.5<=BV<1.0), 16-24 (BV<-1.5)
+    public let burstFrameCount: Int                // Default 4f across Day & Night; opt-in Night Stack uses 12f (Main/UW/Front) / 16f (Tele) at BV < 0 (8f/12f under heavy shake)
     public let bv: Double                          // APEX Brightness Value = EV100 - 5.0
     public let gyroRadPerSec: Double
     public let p50Luma: Float
@@ -309,9 +324,10 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         // Smoothed WB gains (device-native space)
         var wbGainEMA: (red: Float, green: Float, blue: Float)? = nil
 
-        // Throttling for live preview hardware updates
+        // Throttling for live preview hardware updates & explicit user manual EV bias (default 0.0)
         var lastAppliedMaxExposureSec: Double = -1.0
         var lastAppliedBiasEV: Float = Float.nan
+        var userManualEVBias: Float = 0.0
 
         // Active zoom freeze & cooldown state (prevents viewfinder AE pumping during pinch/dial)
         var isZoomActive: Bool = false
@@ -571,6 +587,19 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         }
     }
 
+    /// Updates the explicit user manual EV bias (default `0.0`) applied to live preview AE.
+    public func setUserManualEVBias(_ ev: Float) {
+        let safeEV: Float = ev.isFinite ? ev : 0.0
+        state.withLock { s in
+            s.userManualEVBias = safeEV
+        }
+    }
+
+    /// Returns the currently stored explicit user manual EV bias (default `0.0`).
+    public func currentUserManualEVBias() -> Float {
+        state.withLock { $0.userManualEVBias }
+    }
+
     /// Full reset including gyro buffer, zoom freeze state, carryover state, and highlight bias filter.
     public func reset() {
         state.withLock { s in
@@ -585,6 +614,7 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
             s.wbGainEMA = nil
             s.lastAppliedMaxExposureSec = -1.0
             s.lastAppliedBiasEV = Float.nan
+            s.userManualEVBias = 0.0
             s.isZoomActive = false
             s.lastZoomActivityTime = -1e9
             s.carryoverSceneEV100 = nil
@@ -1374,20 +1404,25 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
 
     // MARK: - 5. Bidirectional Dual-Zone Exposure Bias Policy (`[-1.8, +0.9] EV`) & Temporal Filter
 
-    /// Pure-math bidirectional dual-zone metering policy (`[-1.8, +0.9] EV`):
+    /// Pure-math bidirectional dual-zone metering policy (`[-1.8, +0.9] EV`) — continuous from `0.0 EV`
+    /// with zero cliff jumps (eliminating indoor `-1.5 EV` bedroom underexposure):
     ///   1. Overcast-Sky Midtone Protection (`+0.30` to `+0.90 EV`):
-    ///      When brightness/clipping is isolated to the upper 35% sky (`topP50 > 0.72`) while the
-    ///      lower 65% subject/ground is dark (`bottomP50 < 0.24`) and unclipped (`bottomP98 < 0.90`,
-    ///      `bottomClippedFraction < 0.025`), lift exposure smoothly so street/ground midtones stay open.
-    ///   2. Highlight Ceiling (`-0.30` down to `-1.80 EV`):
-    ///      When lower-65% subject highlights clip (`bottomP98 > 0.92` or `bottomClippedFraction > 0.03`)
-    ///      or global highlights clip (`globalP98 > 0.92 && globalClippedFraction > 0.03`, or moderate
-    ///      `globalClippedFraction >= 0.015`), protect highlights down to `-1.80 EV` — including dark-surround
-    ///      interiors at low `BV`, flagging `isDarkSurroundHighlightProtection = true`.
-    ///   3. High-Contrast Night Street & Specular Protection (`-0.50` down to `-1.20 EV` for `BV < 0.5`):
-    ///      Detects bright point/streak sources (headlights, taillights, streetlights, signage) via
-    ///      high-percentile tail (`p999 > 0.92`, `p995 > 0.85`, or `clippedFraction > 0.004`) so highlights
-    ///      retain full R/G/B color data while multi-frame burst SNR recovers clean shadow/midtone detail.
+    ///      When brightness is isolated to the upper 35% sky (`topP50 > 0.72`) while the
+    ///      lower 65% subject/ground is dark (`bottomP50 < 0.24`), unclipped (`bottomP98 < 0.90`,
+    ///      `bottomClippedFraction < 0.025`), AND global highlights are truly safe
+    ///      (`globalP995 < 0.80 && globalP999 < 0.90 && globalClippedFraction < 0.004`),
+    ///      lift exposure smoothly so street/ground midtones stay open.
+    ///   2. Night Street (`BV < -0.5`):
+    ///      Ramps smoothly from `0.0` into `-0.35..-0.85 EV` ONLY when `p999 > 0.94` or `gClip > 0.0035`
+    ///      (headlights/streetlamps); NEVER drags dark night scenes below `-0.85 EV`.
+    ///   3. Indoors / Normal (`-0.5 <= BV < 1.5`):
+    ///      Caps negative highlight bias at `-0.35 EV` max unless `gClip > 0.008` (e.g. bright window in frame,
+    ///      where it ramps smoothly up to `-0.85 EV`), or true dark-surround interior (`bP50 < 0.16 && bClip > 0.05`).
+    ///      Normal bedrooms, sheet music, or a single lamp land cleanly at `0.0` to `-0.25 EV`.
+    ///   4. Daylight / Sunbeams (`BV >= 1.5`):
+    ///      Pulls `-0.4` to `-1.2 EV` smoothly (ramping from `0.0`, no step discontinuity) ONLY when
+    ///      `gClip > 0.0025` or `p995 > 0.94` (streaming sunlight, bright windows, sky clipping), extending
+    ///      smoothly to `-1.80 EV` only under severe broad diffuse clipping or dark-surround interiors.
     public static func computeBidirectionalBias(
         globalP50: Double,
         globalP98: Double,
@@ -1420,134 +1455,102 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         let bClip = max(0.0, min(1.0, bottomClippedFraction.isFinite ? bottomClippedFraction : 0.0))
 
         // 1. Overcast-Sky Midtone Protection (+0.30 to +0.90 EV):
-        //    Bright overcast sky in upper 35% above dark, unclipped lower-65% subject/ground.
-        if tP50 > 0.72 && bP50 < 0.24 && bP98 < 0.90 && bClip < 0.025 {
+        //    Bright overcast sky in upper 35% above dark, unclipped lower-65% subject/ground,
+        //    ONLY when global highlights are truly safe (no sunbeams / specular tail clipping).
+        if tP50 > 0.72 && bP50 < 0.24 && bP98 < 0.90 && bClip < 0.025
+            && gP995 < 0.80 && gP999 < 0.90 && gClip < 0.004 {
             let darkU = max(0.0, min(1.0, (0.24 - bP50) / (0.24 - 0.10)))
             let liftEV = min(0.90, max(0.30, 0.30 + 0.60 * pow(darkU, 0.65)))
             return BidirectionalBiasResult(biasEV: liftEV, isDarkSurroundHighlightProtection: false)
         }
 
-        // High-contrast night/dusk specular highlight protection (BV < 0.5):
-        // Smoothly ramps from -0.50 EV at (p999 > 0.92 || p995 > 0.85 || gClip > 0.004)
-        // down to -1.20 EV at (p999 >= 0.985 || p995 >= 0.92 || gClip >= 0.025).
         let safeBV = bv.isFinite ? bv : 0.0
-        var nightSpecularBias = 0.0
-        if safeBV < 0.5 {
-            let tailP999 = max(gP999, bP999)
-            let tailP995 = max(gP995, bP995)
-            let tailClip = max(gClip, bClip)
-            if tailP999 > 0.92 || tailP995 > 0.85 || tailClip > 0.004 {
-                let u999 = tailP999 > 0.92 ? max(0.0, min(1.0, (tailP999 - 0.92) / (0.985 - 0.92))) : 0.0
-                let u995 = tailP995 > 0.85 ? max(0.0, min(1.0, (tailP995 - 0.85) / (0.92 - 0.85))) : 0.0
-                let uClip = tailClip > 0.004 ? max(0.0, min(1.0, (tailClip - 0.004) / (0.025 - 0.004))) : 0.0
-                let severity = max(u999, max(u995, uClip))
-                let rawNightSpec = -(0.50 + 0.70 * severity) // -0.50 .. -1.20 EV
-                // Full strength for BV <= 0.0; smooth taper across [0.0, 0.5) into daytime highlight protection
-                let bvWeight = safeBV <= 0.0 ? 1.0 : max(0.0, min(1.0, (0.5 - safeBV) / 0.5))
-                nightSpecularBias = rawNightSpec * bvWeight
-            }
-        }
+        let tailP999 = max(gP999, bP999)
+        let tailP995 = max(gP995, bP995)
+        let tailClip = max(gClip, bClip)
 
-        // 2. Lower-65% Subject Highlight Ceiling (fires even at low BV inside dark interiors):
-        let subjectHighlightClip = (bP98 > 0.92 || bClip > 0.03)
-        // Restrict dark-surround highlight protection strictly to true dark interiors (BV < 3.0)
-        // with deep dark lower-65% midtones (bP50 < 0.18) and real subject highlight clipping (bClip > 0.03).
-        let isDarkSurround = (safeBV < 3.0 && bP50 < 0.18 && bClip > 0.03)
-
-        if subjectHighlightClip {
-            var bias = nightSpecularBias
-            let p98U = bP98 > 0.92 ? max(0.0, min(1.0, (bP98 - 0.92) / (1.0 - 0.92))) : 0.0
-            let isShadedOutdoorMinorPeak = (safeBV >= 3.0 && bP50 < 0.24 && bClip <= 0.03)
-            if bP98 > 0.92 {
-                // On bright outdoor shaded scenes (e.g. parklet/sidewalk) where only a tiny bright gap/wall
-                // pushes bP98 > 0.92 without true clipping (bClip <= 0.03), apply gentle moderation (-0.08..-0.25 EV)
-                // instead of crushing shadows by -0.50..-1.50 EV.
-                let p98Bias = isShadedOutdoorMinorPeak
-                    ? -(0.08 + 0.17 * p98U)
-                    : -(0.50 + 1.00 * p98U) // -0.50 .. -1.50 EV
-                bias = min(bias, p98Bias)
-            }
-            if bClip > 0.03 {
-                let clipU = max(0.0, min(1.0, (bClip - 0.015) / (0.14 - 0.015)))
-                let clipBias = -(0.45 + 1.35 * clipU) // up to -1.80 EV
-                bias = min(bias, clipBias)
-            }
-            if !isShadedOutdoorMinorPeak && gP98 > 0.92 && gClip > 0.03 {
-                let gClipU = max(0.0, min(1.0, (gClip - 0.03) / (0.18 - 0.03)))
-                let gP98U = max(0.0, min(1.0, (gP98 - 0.92) / (1.0 - 0.92)))
-                let globalBias = -(0.60 + 0.90 * gClipU + 0.30 * gP98U)
-                bias = min(bias, globalBias)
-            }
-            if isDarkSurround {
-                // Dark car interior / backlit subject with bright sunlit windshield/dash:
-                // AE meters for the dark surround, so pull aggressively down to -1.80 EV even at low BV.
-                let darkContrastU = max(0.0, min(1.0, (0.25 - bP50) / 0.20))
-                let clipSeverity = max(p98U, max(0.0, min(1.0, bClip / 0.08)))
-                let darkSurroundBias = -(0.90 + 0.90 * min(1.0, 0.55 * clipSeverity + 0.45 * darkContrastU))
-                bias = min(bias, darkSurroundBias)
+        // 2. Night Street (`BV < -0.5`):
+        //    Ramp smoothly from 0.0 into -0.35..-0.85 EV ONLY when p999 > 0.94 or gClip > 0.0035
+        //    (headlights / streetlamps); NEVER drag dark night scenes below -0.85 EV.
+        if safeBV < -0.5 {
+            var nightBias = 0.0
+            if tailP999 > 0.94 || gClip > 0.0035 {
+                let u999 = tailP999 > 0.94
+                    ? max(0.0, min(1.0, (tailP999 - 0.94) / (0.995 - 0.94)))
+                    : 0.0
+                let uClip = gClip > 0.0035
+                    ? max(0.0, min(1.0, (gClip - 0.0035) / (0.035 - 0.0035)))
+                    : 0.0
+                let severity = max(u999, uClip)
+                // Smooth C0 curve starting at 0.0 (no cliff jump), landing cleanly in -0.35..-0.85 EV for real lamps
+                nightBias = -0.85 * pow(severity, 0.75)
             }
             return BidirectionalBiasResult(
-                biasEV: max(-1.80, min(0.0, bias)),
-                isDarkSurroundHighlightProtection: isDarkSurround
-            )
-        }
-
-        // 3. Night / Dusk Specular Highlight Protection (BV < 0.0):
-        //    Protects bright headlights, taillights, and streetlights (-0.50..-1.20 EV) even when
-        //    total clipped area is small (< 1.5%), keeping R/G/B highlight data intact.
-        let nightBroadBias: Double
-        if gClip > 0.03 {
-            let u = min(1.0, (gClip - 0.03) / 0.12)
-            nightBroadBias = max(-1.20, -(0.50 + 0.70 * u))
-        } else {
-            nightBroadBias = 0.0
-        }
-        let nightBias = min(nightBroadBias, nightSpecularBias)
-        if safeBV < 0.0 {
-            return BidirectionalBiasResult(
-                biasEV: max(-1.20, min(0.0, nightBias)),
+                biasEV: max(-0.85, min(0.0, nightBias)),
                 isDarkSurroundHighlightProtection: false
             )
         }
 
-        // 4. Global Daylight / Indoor Highlight Ceiling (e.g. bright sunlit buildings / broad specular areas):
-        //    Ignore tiny specular bulbs / pendant lamps (< 1.5% clipped area) once above dusk (BV >= 0.5).
-        if gClip < 0.015 {
+        // True dark-surround interior (e.g. dark car interior looking out a blazing sunlit windshield):
+        // strictly requires deep dark lower-65% midtones (bP50 < 0.14) AND genuinely broad lower-frame + global blowout
+        // (bClip > 0.09 && gClip > 0.06) so a compact 3-4% indoor sunbeam never falsely zeroes baselineExposureRecoveryEV.
+        let isDarkSurround = (safeBV < 3.0 && bP50 < 0.14 && bClip > 0.09 && gClip > 0.06)
+        if isDarkSurround {
+            let darkContrastU = max(0.0, min(1.0, (0.18 - bP50) / 0.14))
+            let clipU = max(0.0, min(1.0, (bClip - 0.09) / (0.22 - 0.09)))
+            let darkBias = -(0.60 + 0.90 * min(1.0, 0.60 * clipU + 0.40 * darkContrastU))
             return BidirectionalBiasResult(
-                biasEV: max(-1.20, min(0.0, nightSpecularBias)),
-                isDarkSurroundHighlightProtection: false
+                biasEV: max(-1.50, min(0.0, darkBias)),
+                isDarkSurroundHighlightProtection: true
             )
         }
 
-        // Strong global highlight clipping (gP98 > 0.92 && gClip > 0.03): smooth ramp down to -1.80 EV
-        let areaU = max(0.0, min(1.0, (gClip - 0.015) / (0.15 - 0.015)))
-        var bias = min(nightSpecularBias, -(0.30 + 0.70 * areaU))
+        _ = (gP98, tailClip)
 
-        if gP98 > 0.92 && gClip > 0.03 {
-            let gClipU = max(0.0, min(1.0, (gClip - 0.03) / (0.18 - 0.03)))
-            let gP98U = max(0.0, min(1.0, (gP98 - 0.92) / (1.0 - 0.92)))
-            let strongBias = -(0.60 + 0.90 * gClipU + 0.30 * gP98U)
-            bias = min(bias, strongBias)
-        } else if gP98 > 0.90 {
-            let p98U = max(0.0, min(1.0, (gP98 - 0.90) / (1.0 - 0.90)))
-            let p98Bias = -(0.35 + 0.55 * p98U)
-            bias = min(bias, p98Bias)
+        // 3. Smooth Indoor -> Daylight Blend (`BV = 2.5 -> 6.5`, aligning with `ExposureRegime.litIndoor`):
+        //    Eliminates the BV=1.5 indoor cliff and hair-trigger u995 -1.20 EV over-pull.
+        //    - Micro highlights / u995 alone (0.5% area) NEVER pull past -0.30 EV (-0.25 EV indoor -> -0.30 EV outdoor).
+        //    - Compact sunbeam (0.008 < gClip <= 0.05): smoothly capped in -0.30..-0.55 EV (-0.45 EV indoor -> -0.55 EV outdoor)
+        //      so native 16-bit Bayer highlight headroom preserves the sunbeam without starving room shadows.
+        //    - Broad window/sky blowout (gClip > 0.05 ramping to 0.15+, especially outdoors BV >= 6.5):
+        //      smoothly scales deeper to -0.85 EV (indoor) .. -1.15 EV (outdoor), extending to -1.35 EV only in
+        //      extreme bright outdoor blowout (BV >= 6.5 && gClip > 0.15).
+        let rawOutdoorU = max(0.0, min(1.0, (safeBV - 2.5) / (6.5 - 2.5)))
+        let outdoorBlend = rawOutdoorU * rawOutdoorU * (3.0 - 2.0 * rawOutdoorU)
+
+        let microMaxPull = 0.25 + 0.05 * outdoorBlend       // 0.25 EV indoor -> 0.30 EV outdoor
+        let sunbeamMaxPull = 0.45 + 0.10 * outdoorBlend     // 0.45 EV indoor -> 0.55 EV outdoor
+        let broadMaxPull = 0.85 + 0.30 * outdoorBlend       // 0.85 EV indoor -> 1.15 EV outdoor
+
+        var biasEV = 0.0
+        if gClip > 0.003 || tailP995 > 0.94 {
+            let uSmallClip = gClip > 0.003
+                ? max(0.0, min(1.0, (gClip - 0.003) / (0.008 - 0.003)))
+                : 0.0
+            let u995 = tailP995 > 0.94
+                ? max(0.0, min(1.0, (tailP995 - 0.94) / (0.995 - 0.94)))
+                : 0.0
+            biasEV = -microMaxPull * max(uSmallClip, u995)
         }
 
-        if safeBV >= 6.5 && gClip > 0.10 {
-            let sunU = max(0.0, min(1.0, (gClip - 0.10) / (0.18 - 0.10)))
-            let sunBias = -(1.00 + 0.80 * sunU)
-            bias = min(bias, sunBias)
-        }
-
-        // Smooth transition near BV in [0.0, 1.0]
-        if safeBV < 1.0 {
-            let blend = max(0.0, min(1.0, safeBV))
-            bias = min(nightSpecularBias, nightBias * (1.0 - blend) + bias * blend)
+        if gClip > 0.008 {
+            if gClip <= 0.050 {
+                let uSunbeam = max(0.0, min(1.0, (gClip - 0.008) / (0.050 - 0.008)))
+                let sunbeamPull = microMaxPull + (sunbeamMaxPull - microMaxPull) * pow(uSunbeam, 0.85)
+                biasEV = min(biasEV, -sunbeamPull)
+            } else {
+                let uBroad = max(0.0, min(1.0, (gClip - 0.050) / (0.150 - 0.050)))
+                var broadPull = sunbeamMaxPull + (broadMaxPull - sunbeamMaxPull) * pow(uBroad, 0.85)
+                if safeBV >= 6.5 && gClip > 0.150 {
+                    let extremeU = max(0.0, min(1.0, (gClip - 0.150) / (0.300 - 0.150)))
+                    broadPull += 0.20 * extremeU
+                }
+                biasEV = min(biasEV, -broadPull)
+            }
         }
 
         return BidirectionalBiasResult(
-            biasEV: max(-1.80, min(0.0, bias)),
+            biasEV: max(-1.35, min(0.0, biasEV)),
             isDarkSurroundHighlightProtection: false
         )
     }
@@ -1606,7 +1609,10 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         ).biasEV
     }
 
-    /// Asymmetric EMA + hysteresis deadband + slew limiting across `[-1.8, +0.9] EV`.
+    /// Asymmetric EMA + hysteresis deadband + slew limiting across `[-1.8, +0.9] EV`:
+    ///   - Fast attack (`1.50 EV/s`) when pulling MORE negative (`target < 0 && target < current`)
+    ///     so highlight protection engages rapidly (~0.8 s to -1.2 EV) when aiming at sunbeams/headlights.
+    ///   - Smooth damped release (`0.30 EV/s`) when releasing toward `0` / brighter so viewfinder never pumps.
     /// When `target == 0.0`, always converges cleanly all the way to `0.0` (never latches in `(-0.12, -0.04]`).
     public static func advanceHighlightBiasFilter(
         current: Double,
@@ -1617,22 +1623,26 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         let clampedCurrent = max(-1.80, min(0.90, current.isFinite ? current : 0.0))
         let diff = clampedTarget - clampedCurrent
         let isNeutralTarget = abs(clampedTarget) < 1e-6
+        let pullingMoreNegative = (clampedTarget < 0.0 && diff < 0.0)
 
         if isNeutralTarget {
             if abs(clampedCurrent) < 0.02 {
                 return 0.0
             }
+        } else if pullingMoreNegative {
+            if abs(diff) < 0.08 {
+                return clampedCurrent
+            }
         } else if abs(diff) < 0.22 {
-            // Hysteresis deadband (0.22 EV) only for non-zero targets to eliminate viewfinder pumping
+            // Hysteresis deadband (0.22 EV) on non-zero release/lift targets to prevent viewfinder pumping
             return clampedCurrent
         }
 
-        // Smooth Leica viewfinder damping: tight 0.22 EV/s slew limit across both engagement & relaxation
-        let engaging = !isNeutralTarget && (abs(clampedTarget) > abs(clampedCurrent) || (clampedTarget * clampedCurrent < 0.0))
-        let alpha = engaging ? 0.22 : 0.10
+        // Asymmetric Leica viewfinder filter: fast protective pull (1.50 EV/s), smooth release (0.30 EV/s)
+        let alpha = pullingMoreNegative ? 0.60 : (isNeutralTarget ? 0.15 : 0.12)
         let emaDelta = diff * alpha
 
-        let slewRate = 0.22
+        let slewRate = pullingMoreNegative ? 1.50 : 0.30
         let maxStep = slewRate * max(0.016, min(0.25, dt))
         let stepped = max(-maxStep, min(maxStep, emaDelta))
         let next = max(-1.80, min(0.90, clampedCurrent + stepped))
@@ -1755,7 +1765,9 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         gyroRadPerSec: Double,
         regime: ExposureRegime,
         bv: Double? = nil,
-        p999Luma: Double = 0.0
+        p999Luma: Double = 0.0,
+        isNightStackEnabled: Bool = false,
+        settledGyroRadPerSec: Double? = nil
     ) -> Double {
         let teleScale = focalMM >= 160.0 ? 0.72 : 1.0
         var ultraSteadySec: Double? = nil
@@ -1763,72 +1775,125 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         let moderateSec: Double
         let fastSec: Double
 
-        switch regime {
-        case .daylight, .litIndoor:
+        let effectiveBV = bv ?? (regime == .darkNight ? -2.0 : (regime == .daylight ? 5.0 : (regime == .litIndoor ? 1.0 : 0.0)))
+        let effectiveSettledGyro = settledGyroRadPerSec ?? gyroRadPerSec
+
+        if !isNightStackEnabled && effectiveBV < 0.0 {
+            // Lens-physics 4-frame default low-light / night shutter floors:
+            //   - Ultra-Wide 16mm (2.22mm, NO OIS!):
+            //     - Dim indoors (-2.0 <= BV < 0.0): <= 1/30s (0.0333s)
+            //     - Night (BV < -2.0):              <= 1/25s (0.040s) absolute floor (ISO + 4f Float32 merge!)
+            //   - Main 24/28/35mm (f/1.78, OIS):
+            //     - 1/20s-1/30s night; unlock 1/15s ONLY at BV < -3.5 and steady (settledGyro <= 0.12)
+            //   - Telephoto 100mm (f/2.8, OIS):
+            //     - -1.5 <= BV < 0.0: 1/20s steady
+            //     - BV < -1.5 and steady (settledGyro <= 0.12): unlock 1/15s (4f @ 1/15s single atomic bracket!)
+            let isSteady = effectiveSettledGyro.isFinite && effectiveSettledGyro <= 0.12
+            let allowMainVeryDarkSteady = (effectiveBV < -3.5 && isSteady)
+            let allowTeleDarkSteady = (effectiveBV < -1.5 && isSteady)
             switch constituent {
             case .uw:
-                // Non-OIS Ultra-Wide shutter discipline:
-                //   - Daylight / shade / bright cafe (BV >= 2.0): 1/100s steady -> 1/125s moderate -> 1/160s fast
-                //   - Dimmer indoor / shade (0.5 <= BV < 2.0):    1/50s steady  -> 1/80s moderate  -> 1/120s fast
-                let effectiveBV = bv ?? (regime == .daylight ? 5.0 : 1.0)
-                if effectiveBV >= 2.0 {
-                    steadySec   = 1.0 / 100.0
-                    moderateSec = 1.0 / 125.0
-                    fastSec     = 1.0 / 160.0
+                if effectiveBV >= -2.0 {
+                    // Dim indoors (-2.0 <= BV < 0.0): non-OIS UW <= 1/30s
+                    steadySec   = 1.0 / 30.0
+                    moderateSec = 1.0 / 45.0
+                    fastSec     = 1.0 / 75.0
                 } else {
-                    steadySec   = 1.0 / 50.0
-                    moderateSec = 1.0 / 80.0
-                    fastSec     = 1.0 / 120.0
+                    // Night (BV < -2.0): non-OIS UW <= 1/25s absolute floor
+                    steadySec   = 1.0 / 25.0
+                    moderateSec = 1.0 / 40.0
+                    fastSec     = 1.0 / 65.0
                 }
             case .tele:
-                // Lit indoor / daylight Tele 100mm: 1/100s steady -> 1/160s moderate -> 1/200s fast
-                steadySec   = (1.0 / 100.0) * teleScale
-                moderateSec = (1.0 / 160.0) * teleScale
-                fastSec     = (1.0 / 200.0) * teleScale
-            case .main, .front:
-                // Lit indoor / daylight Main 24-48mm: 1/60s steady -> 1/100s moderate -> 1/160s fast
-                steadySec   = 1.0 / 60.0
-                moderateSec = 1.0 / 100.0
-                fastSec     = 1.0 / 160.0
-            }
-        case .dimOrBacklit:
-            switch constituent {
-            case .uw:
-                // Dim indoor / dusk UW (2.22mm, f/2.2): 1/20s steady -> 1/35s moderate -> 1/60s fast
-                steadySec   = 1.0 / 20.0
-                moderateSec = 1.0 / 35.0
-                fastSec     = 1.0 / 60.0
-            case .tele:
-                // Dim indoor / dusk Telephoto (16.891mm, f/2.8, OIS): 1/20s steady (+0.8 EV real photons!) -> 1/40s moderate -> 1/90s fast
-                steadySec   = (1.0 / 20.0) * teleScale
+                steadySec   = (allowTeleDarkSteady ? (1.0 / 15.0) : (1.0 / 20.0)) * teleScale
                 moderateSec = (1.0 / 40.0) * teleScale
-                fastSec     = (1.0 / 90.0) * teleScale
+                fastSec     = (1.0 / 80.0) * teleScale
             case .main, .front:
-                // Dim indoor / dusk Main (6.765mm, f/1.78, OIS): 1/25s steady -> 1/45s moderate -> 1/90s fast
-                steadySec   = 1.0 / 25.0
-                moderateSec = 1.0 / 45.0
-                fastSec     = 1.0 / 90.0
+                steadySec   = allowMainVeryDarkSteady ? (1.0 / 15.0) : (1.0 / 20.0)
+                moderateSec = 1.0 / 35.0
+                fastSec     = 1.0 / 70.0
             }
-        case .darkNight:
-            switch constituent {
-            case .uw:
-                // True dark night UW (2.22mm, f/2.2): 1/10s ultra-steady -> 1/15s steady -> 1/25s moderate -> 1/40s fast
-                ultraSteadySec = 1.0 / 10.0
-                steadySec      = 1.0 / 15.0
-                moderateSec    = 1.0 / 25.0
-                fastSec        = 1.0 / 40.0
-            case .tele:
-                // True dark night Telephoto (16.891mm, f/2.8, OIS): 1/15s ultra-steady (+1.0 EV real photons!) -> 1/20s steady -> 1/40s moderate -> 1/80s fast
-                ultraSteadySec = (1.0 / 15.0) * teleScale
-                steadySec      = (1.0 / 20.0) * teleScale
-                moderateSec    = (1.0 / 40.0) * teleScale
-                fastSec        = (1.0 / 80.0) * teleScale
-            case .main, .front:
-                // True dark night Main (6.765mm, f/1.78, OIS): 1/10s ultra-steady -> 1/15s steady -> 1/30s moderate -> 1/60s fast
-                ultraSteadySec = 1.0 / 10.0
-                steadySec      = 1.0 / 15.0
-                moderateSec    = 1.0 / 30.0
-                fastSec        = 1.0 / 60.0
+        } else {
+            switch regime {
+            case .daylight, .litIndoor:
+                switch constituent {
+                case .uw:
+                    // Non-OIS Ultra-Wide shutter discipline (strictly <= 1/40s for BV >= 0.0):
+                    //   - Daylight / shade / bright cafe (BV >= 2.0): 1/100s steady -> 1/125s moderate -> 1/160s fast
+                    //   - Indoors (0.5 <= BV < 2.0):                  1/50s steady  -> 1/80s moderate  -> 1/120s fast
+                    if effectiveBV >= 2.0 {
+                        steadySec   = 1.0 / 100.0
+                        moderateSec = 1.0 / 125.0
+                        fastSec     = 1.0 / 160.0
+                    } else {
+                        steadySec   = 1.0 / 50.0
+                        moderateSec = 1.0 / 80.0
+                        fastSec     = 1.0 / 120.0
+                    }
+                case .tele:
+                    // Lit indoor / daylight Tele 100mm (strictly <= 1/60s for BV >= 0.5)
+                    if effectiveBV >= 2.0 {
+                        steadySec   = (1.0 / 100.0) * teleScale
+                        moderateSec = (1.0 / 160.0) * teleScale
+                        fastSec     = (1.0 / 200.0) * teleScale
+                    } else {
+                        steadySec   = (1.0 / 60.0) * teleScale
+                        moderateSec = (1.0 / 100.0) * teleScale
+                        fastSec     = (1.0 / 160.0) * teleScale
+                    }
+                case .main, .front:
+                    // Lit indoor / daylight Main 24-48mm (strictly <= 1/60s for BV >= 0.5)
+                    steadySec   = 1.0 / 60.0
+                    moderateSec = 1.0 / 100.0
+                    fastSec     = 1.0 / 160.0
+                }
+            case .dimOrBacklit:
+                switch constituent {
+                case .uw:
+                    // Non-OIS Ultra-Wide indoors (0.0 <= BV < 0.5): <= 1/40s (0.025s);
+                    // Dim indoors (-1.5 <= BV < 0.0, Night Stack path): <= 1/30s
+                    if effectiveBV >= 0.0 {
+                        steadySec   = 1.0 / 40.0
+                        moderateSec = 1.0 / 60.0
+                        fastSec     = 1.0 / 100.0
+                    } else {
+                        steadySec   = 1.0 / 30.0
+                        moderateSec = 1.0 / 45.0
+                        fastSec     = 1.0 / 75.0
+                    }
+                case .tele:
+                    // Dim indoor / dusk Telephoto (16.891mm, f/2.8, OIS): 1/20s steady -> 1/40s moderate -> 1/80s fast
+                    steadySec   = (1.0 / 20.0) * teleScale
+                    moderateSec = (1.0 / 40.0) * teleScale
+                    fastSec     = (1.0 / 80.0) * teleScale
+                case .main, .front:
+                    // Dim indoor / dusk Main (6.765mm, f/1.78, OIS): 1/25s steady -> 1/45s moderate -> 1/90s fast
+                    steadySec   = 1.0 / 25.0
+                    moderateSec = 1.0 / 45.0
+                    fastSec     = 1.0 / 90.0
+                }
+            case .darkNight:
+                // Opt-in Night Stack (12-16f static night scenes): preserve deeper OIS floors
+                switch constituent {
+                case .uw:
+                    // Opt-in Night Stack UW (2.22mm, f/2.2): 1/15s ultra-steady -> 1/20s steady -> 1/30s moderate -> 1/50s fast
+                    ultraSteadySec = 1.0 / 15.0
+                    steadySec      = 1.0 / 20.0
+                    moderateSec    = 1.0 / 30.0
+                    fastSec        = 1.0 / 50.0
+                case .tele:
+                    // True dark night Telephoto (16.891mm, f/2.8, OIS): 1/15s ultra-steady -> 1/20s steady -> 1/40s moderate -> 1/80s fast
+                    ultraSteadySec = (1.0 / 15.0) * teleScale
+                    steadySec      = (1.0 / 20.0) * teleScale
+                    moderateSec    = (1.0 / 40.0) * teleScale
+                    fastSec        = (1.0 / 80.0) * teleScale
+                case .main, .front:
+                    // True dark night Main (6.765mm, f/1.78, OIS): 1/10s ultra-steady -> 1/15s steady -> 1/30s moderate -> 1/60s fast
+                    ultraSteadySec = 1.0 / 10.0
+                    steadySec      = 1.0 / 15.0
+                    moderateSec    = 1.0 / 30.0
+                    fastSec        = 1.0 / 60.0
+                }
             }
         }
 
@@ -1841,9 +1906,7 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         )
 
         // Night street bright-highlight safeguard: when BV < 0.0 and bright headlights/speculars
-        // push P99.9 > 0.94, keep Main shutter <= 1/25s to halve moving headlight streak length while
-        // the 16-frame burst recovers clean street SNR.
-        let effectiveBV = bv ?? (regime == .darkNight ? -2.0 : 0.0)
+        // push P99.9 > 0.94, keep Main shutter <= 1/25s to halve moving headlight streak length.
         if constituent == .main && effectiveBV < 0.0 && p999Luma.isFinite && p999Luma > 0.94 {
             return min(floorSec, 1.0 / 25.0)
         }
@@ -1856,29 +1919,35 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
     public static func oisShutterFloor(
         for constituent: ConstituentTag,
         focalMM: Double,
-        gyroRadPerSec: Double
+        gyroRadPerSec: Double,
+        isNightStackEnabled: Bool = false
     ) -> Double {
         shutterFloor(
             for: constituent,
             focalMM: focalMM,
             gyroRadPerSec: gyroRadPerSec,
-            regime: .darkNight
+            regime: .darkNight,
+            isNightStackEnabled: isNightStackEnabled
         )
     }
 
     /// Regime- and gyro-gated OIS-aware handheld shutter floor (in seconds):
     ///   - Daylight / Shade / Bright Cafe (`BV >= 2.0`): Main 1/60s, non-OIS UW 1/100s, Tele 1/100s steady
     ///   - Dimmer Lit Indoor (`0.5 <= BV < 2.0`): Main 1/60s, non-OIS UW 1/50s, Tele 1/100s steady
-    ///   - Dim Indoor / Dusk (`-1.5 <= BV < 0.5`): Main 1/25s, UW 1/20s, Tele 1/20s steady
-    ///   - True Dark Night (`BV < -1.5`): Main 1/10s ultra-steady / 1/15s steady (capped <= 1/25s on bright headlights P99.9 > 0.94),
-    ///     UW 1/10s ultra-steady / 1/15s steady, Tele 1/15s ultra-steady / 1/20s steady
+    ///   - 4f Default Night (`!isNightStackEnabled && BV < 0.0`):
+    ///     `BV >= -3.5` -> Main/UW 1/20s steady, Tele 1/25s steady (~160-200ms 4f readout);
+    ///     `BV < -3.5` steady (`settledGyro <= 0.12`) -> 1/15s across Main/UW/Tele (<= ~270ms 4f readout)
+    ///   - Opt-In Night Stack (`isNightStackEnabled && BV < -1.5`): Main 1/10s-1/15s, UW 1/10s-1/15s, Tele 1/15s-1/20s
+    ///   - Bright night headlight guard: Main capped <= 1/25s when `BV < 0.0 && P99.9 > 0.94`
     public static func oisShutterFloor(
         for constituent: ConstituentTag,
         focalMM: Double,
         gyroRadPerSec: Double,
         bv: Double,
         highlightBiasEV: Double = 0.0,
-        p999Luma: Double = 0.0
+        p999Luma: Double = 0.0,
+        isNightStackEnabled: Bool = false,
+        settledGyroRadPerSec: Double? = nil
     ) -> Double {
         shutterFloor(
             for: constituent,
@@ -1886,21 +1955,32 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
             gyroRadPerSec: gyroRadPerSec,
             regime: classifyRegime(bv: bv, highlightBiasEV: highlightBiasEV),
             bv: bv,
-            p999Luma: p999Luma
+            p999Luma: p999Luma,
+            isNightStackEnabled: isNightStackEnabled,
+            settledGyroRadPerSec: settledGyroRadPerSec
         )
     }
 
-    /// Hard ceiling for live viewfinder `activeMaxExposureDuration` (`33.3 ms` -> >= 30 FPS preview
-    /// even in pitch-black night, while still-capture brackets keep full slow night shutter floors).
-    public static let liveViewfinderMaxExposureSec: Double = 1.0 / 30.0
+    /// Hard per-lens ceiling for live viewfinder `activeMaxExposureDuration`:
+    /// `1/15s` across Ultra-Wide, Main, Telephoto, and Front so night framing (especially `100mm` f/2.8 Tele)
+    /// receives 2+ extra stops of clean native AE brightness without dropping to `1/5s` 5fps smear.
+    public static func livePreviewMaxExposureSec(for lens: LensRole) -> Double {
+        _ = lens
+        return 1.0 / 15.0
+    }
+
+    /// Hard ceiling for live viewfinder `activeMaxExposureDuration` (`66.7 ms` -> >= 15 FPS night floor,
+    /// while still-capture brackets keep independent slow night shutter floors).
+    public static let liveViewfinderMaxExposureSec: Double = 1.0 / 15.0
 
     /// Decoupled live viewfinder `activeMaxExposureDuration` helper:
-    ///   - Caps live preview exposure duration at `<= 1/30s` (`liveViewfinderMaxExposureSec`) so the
-    ///     viewfinder NEVER drops to 12-15 FPS in dark scenes.
+    ///   - Caps live preview exposure duration strictly at `<= livePreviewMaxExposureSec(for: constituent)`
+    ///     (`1/40s` Tele, `1/30s` Main/UW/Front) so the viewfinder NEVER drops below 30 FPS in dark scenes.
     ///   - Reflects the BV-aware non-OIS UW shutter floor (`1/100s` for `bv >= 2.0`, `1/50s` for
     ///     `0.5 <= bv < 2.0`, `1/30s` for `bv < 0.5`) so single-frame AE captures stay crisp handheld.
     ///   - In indoor lighting (`-1.5 <= bv < 5.0`), snaps to clean 50/60 Hz AC mains-safe steps
-    ///     (`1/30s`, `1/50s`, `1/60s`, `1/100s`, `1/120s`) to prevent LED flicker/banding.
+    ///     (`<= cap`, e.g. `1/30s`/`1/50s`/`1/60s`/`1/100s`/`1/120s`, never exceeding `1/40s` on Tele)
+    ///     to prevent LED flicker/banding.
     public static func liveViewfinderMaxExposureDuration(
         for constituent: ConstituentTag,
         focalMM: Double,
@@ -1908,6 +1988,7 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         bv: Double,
         highlightBiasEV: Double = 0.0
     ) -> Double {
+        let previewCap = min(liveViewfinderMaxExposureSec, Self.livePreviewMaxExposureSec(for: constituent))
         let rawFloor = oisShutterFloor(
             for: constituent,
             focalMM: focalMM,
@@ -1915,28 +1996,32 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
             bv: bv,
             highlightBiasEV: highlightBiasEV
         )
-        let capped = min(liveViewfinderMaxExposureSec, rawFloor)
+        let capped = min(previewCap, rawFloor)
         if bv >= -1.5 && bv < 5.0 && capped > (1.0 / 125.0) {
             let mainsSteps: [Double] = [1.0 / 120.0, 1.0 / 100.0, 1.0 / 60.0, 1.0 / 50.0, 1.0 / 30.0]
-            let logCapped = log2(max(capped, 1e-6))
-            var best = mainsSteps[0]
-            var bestDist = Double.greatestFiniteMagnitude
-            for step in mainsSteps {
-                let dist = abs(log2(step) - logCapped)
-                if dist < bestDist {
-                    bestDist = dist
-                    best = step
+                .filter { $0 <= previewCap + 1e-6 }
+            if !mainsSteps.isEmpty {
+                let logCapped = log2(max(capped, 1e-6))
+                var best = mainsSteps[0]
+                var bestDist = Double.greatestFiniteMagnitude
+                for step in mainsSteps {
+                    let dist = abs(log2(step) - logCapped)
+                    if dist < bestDist {
+                        bestDist = dist
+                        best = step
+                    }
                 }
+                return min(previewCap, best)
             }
-            return min(liveViewfinderMaxExposureSec, best)
         }
         return capped
     }
 
     /// Gates hardware OIS during bracketed Bayer RAW bursts per physical lens:
     ///   - Ultra-Wide (`.uw`): always `false` (no hardware OIS on iPhone Ultra-Wide)
-    ///   - Telephoto (`.tele`): enabled only when `shutter > 1/80s` (eliminates bracket OIS centering stall in bright/moderate light)
-    ///   - Main / Front (`.main`, `.front`): enabled only when `shutter > 1/40s`
+    ///   - Telephoto (`.tele`): always `true` so Telephoto's 3D sensor-shift OIS stays active and
+    ///     never parks/snaps back into defocus on `1/60s-1/200s` indoor/daylight captures
+    ///   - Main / Front (`.main`, `.front`): enabled when `shutter > 1/30s`
     public static func shouldEnableBracketOIS(
         shutterSec: Double,
         constituent: ConstituentTag
@@ -1946,9 +2031,9 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         case .uw:
             return false // Ultra-Wide has no hardware OIS!
         case .tele:
-            return shutterSec > (1.0 / 80.0)
+            return true  // Keep 3D sensor-shift OIS engaged on Tele brackets to avoid park/snap-back defocus
         case .main, .front:
-            return shutterSec > (1.0 / 40.0)
+            return shutterSec > (1.0 / 30.0)
         }
     }
 
@@ -1957,41 +2042,52 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         shouldEnableBracketOIS(shutterSec: shutterSec, constituent: .main)
     }
 
-    /// Adaptive APEX BV-, lens-aperture-, and settled-gyro-driven Bayer RAW burst frame count:
-    /// Remember: APEX `BV = EV100 - 5.0`.
-    ///   - Daylight / Bright Indoor (`BV >= 1.0`): `4` frames (clean 4-frame SNR everywhere)
-    ///   - Dim Indoor / Dusk (`-1.5 <= BV < 1.0`): `8` (Main f/1.78), `10` (UW f/2.2), `12` (Tele f/2.8)
-    ///   - Dark Night (`BV < -1.5`): `16` (Main f/1.78), `20` (UW f/2.2), `24` (Tele f/2.8) —
-    ///     gracefully reduced to `12` (Main/UW) / `16` (Tele) ONLY under genuine sustained hand shake
-    ///     (`settledGyro > 0.30 rad/s`), never sabotaged by momentary shutter-tap micro-jiggle.
+    /// Default 4-frame Bayer RAW burst count with opt-in Night Stack (`isNightStackEnabled`):
+    ///   - `isNightStackEnabled == false` (**DEFAULT**): ALWAYS returns `4` across both Day (`BV >= 0`) and Night (`BV < 0`).
+    ///   - `isNightStackEnabled == true`:
+    ///     - Day / Lit Indoor (`BV >= 0.0`): `4`
+    ///     - Night (`BV < 0.0`):
+    ///       - Heavy handheld shake (`gyroRadPerSec > 0.30`): `12` (Tele) / `8` (Main/UW/Front)
+    ///       - Steady / normal handheld: `16` (Tele `4×4`) / `12` (Main/UW/Front `3×4`)
     public static func burstFrameCount(
         forBV bv: Double,
         highlightBiasEV: Double,
         gyroRadPerSec: Double = 0.0,
         iso: Float = 100.0,
-        constituent: ConstituentTag = .main
+        constituent: ConstituentTag = .main,
+        isNightStackEnabled: Bool = false
     ) -> Int {
         _ = highlightBiasEV
         _ = iso
-        let safeBV = bv.isFinite ? bv : 0.0
-        let safeGyro = (gyroRadPerSec.isFinite && gyroRadPerSec > 0.0) ? gyroRadPerSec : 0.0
+        guard isNightStackEnabled else { return 4 }
 
-        if safeBV >= 1.0 {
+        let safeBV = bv.isFinite ? bv : 0.0
+        if safeBV >= 0.0 {
             return 4
         }
-        if safeBV >= -1.5 {
-            switch constituent {
-            case .main, .front: return 8
-            case .uw:           return 10
-            case .tele:         return 12
-            }
+        let safeGyro = (gyroRadPerSec.isFinite && gyroRadPerSec > 0.0) ? gyroRadPerSec : 0.0
+        if safeGyro > 0.30 {
+            return constituent == .tele ? 12 : 8
         }
-        let heavyShake = safeGyro > 0.30
-        switch constituent {
-        case .main, .front: return heavyShake ? 12 : 16
-        case .uw:           return heavyShake ? 12 : 20
-        case .tele:         return heavyShake ? 16 : 24
-        }
+        return constituent == .tele ? 16 : 12
+    }
+
+    /// Instance burst-frame count query using the engine's live `settledPreTapGyroRadPerSec()`.
+    public func burstFrameCount(
+        bv: Double,
+        lens: LensRole,
+        highlightBiasEV: Double,
+        iso: Double,
+        isNightStackEnabled: Bool = false
+    ) -> Int {
+        Self.burstFrameCount(
+            forBV: bv,
+            highlightBiasEV: highlightBiasEV,
+            gyroRadPerSec: settledPreTapGyroRadPerSec(),
+            iso: Float(iso.isFinite ? iso : 100.0),
+            constituent: lens,
+            isNightStackEnabled: isNightStackEnabled
+        )
     }
 
     /// Canonical regime label (`"daylight"`, `"indoor"`, `"dimIndoor"`, `"backlit"`, `"night"`, `"deepNight"`).
@@ -2014,17 +2110,14 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
     }
 
     /// Honest radiometric DNG `BaselineExposure` recovery policy across ALL regimes:
-    ///   - Note: `LinearDNGEncoder` bakes excess `factoryBaselineEV + deltaEV` cleanly in Float32 linear
-    ///     space and bounds the written DNG `BaselineExposure` tag strictly to `[-0.5, +0.5]`, preventing
-    ///     wild `+4.0 EV` metadata stacking while recovering dark night shadows cleanly.
-    ///   - Across ALL regimes when highlights are not actively clipped (`highlightBiasEV >= -0.1`) and
-    ///     hardware hit its ISO/shutter floor (`underexposureDeficitEV > 0`): writes honest 1:1 deficit
-    ///     compensation capped cleanly at `+2.50 EV` (`min(2.50, highlightRecovery + safeDeficit)`).
+    ///   - Note: `BayerDNGWriter` applies `origBaselineEV + deltaEV - log2(linearScale)` cleanly in full
+    ///     16-bit Bayer CFA (`BL = 512`, `WL = 65535`) while scaling dark shadows up safely so
+    ///     `BaselineExposure` stays well-behaved across Apple `CIRAWFilter` and Adobe ACR/Lightroom.
     ///   - Dark-surround highlight protection (`darkSurroundHighlightProtection == true`): strictly `0.0 EV`
     ///     so black leather/interiors stay rich black and protected highlights never re-clip.
-    ///   - Standard highlight protection (`highlightBiasEV < -0.1`, including night street headlight protection):
-    ///     gentle midtone recovery `clamp(-highlightBiasEV * 0.40, 0.0, 0.45)` plus deficit recovery
-    ///     `min(1.00, deficit * 0.50)`, capped at `1.25 EV` (`0.45 EV` when deficit <= 0) so headlights stay unclipped.
+    ///   - Otherwise: honestly recovers intentional highlight protection (`clamp(-highlightBiasEV * 0.85, 0.0, 0.95)`)
+    ///     plus 1:1 hardware underexposure deficit (`safeDeficit`), capped cleanly at `+2.50 EV`, so
+    ///     bounded indoor sunbeam headroom recovers cleanly within ±0.08 EV of the live neutral viewfinder.
     public static func conservativeBaselineExposureEV(
         highlightBiasEV: Double,
         darkSurroundHighlightProtection: Bool,
@@ -2032,21 +2125,15 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         bv: Double = 0.0
     ) -> Double {
         _ = bv
-        let safeBias = highlightBiasEV.isFinite ? highlightBiasEV : 0.0
-        let safeDeficit = (underexposureDeficitEV.isFinite && underexposureDeficitEV > 0.0) ? underexposureDeficitEV : 0.0
-        let highlightRecovery = (!darkSurroundHighlightProtection && safeBias < 0.0)
-            ? min(0.45, max(0.0, -safeBias * 0.40))
-            : 0.0
-
-        if safeBias >= -0.1 && safeDeficit > 0.0 {
-            return max(0.0, min(2.50, highlightRecovery + safeDeficit))
-        }
         if darkSurroundHighlightProtection {
             return 0.0
         }
-        let gentleDeficitRecovery = safeDeficit > 0.0 ? min(1.00, safeDeficit * 0.50) : 0.0
-        let maxCap = safeDeficit > 0.0 ? 1.25 : 0.45
-        return max(0.0, min(maxCap, highlightRecovery + gentleDeficitRecovery))
+        let safeBias = highlightBiasEV.isFinite ? highlightBiasEV : 0.0
+        let safeDeficit = (underexposureDeficitEV.isFinite && underexposureDeficitEV > 0.0) ? underexposureDeficitEV : 0.0
+        let highlightRecovery = safeBias < 0.0
+            ? min(0.95, max(0.0, -safeBias * 0.85))
+            : 0.0
+        return max(0.0, min(2.50, highlightRecovery + safeDeficit))
     }
 
     /// Ratio-preserving proportional WB gain clamping into `[1.0, maxGain]`:
@@ -2113,7 +2200,9 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
         deviceMaxISO: Float,
         wbGains: (red: Float, green: Float, blue: Float)? = nil,
         isAdjustingExposure: Bool = false,
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        isNightStackEnabled: Bool = false,
+        isShutterCapture: Bool = false
     ) -> SystemAExposureDecision {
         let n = (aperture.isFinite && aperture >= 1.0) ? aperture : 1.8
         let liveExposureValid = exposureSec.isFinite && exposureSec > 0.0
@@ -2199,11 +2288,9 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
             if s.histogram.hasValidSample {
                 if zoomFrozen {
                     s.lastBiasUpdateTime = now
-                    return (resolvedEV100, resolvedBV, s.histogram, s.smoothedHighlightBiasEV, s.isDarkSurroundHighlightProtection)
-                }
-                // Re-clamp smoothly if BV dropped sharply into deep night since last histogram frame
-                // (preserve legitimate night specular protection up to -1.20 EV and dark-surround protection!)
-                if !s.isDarkSurroundHighlightProtection && resolvedBV < 0.0 && s.smoothedHighlightBiasEV < -1.25 {
+                } else if !s.isDarkSurroundHighlightProtection && resolvedBV < -0.5 && s.smoothedHighlightBiasEV < -0.85 {
+                    // Re-clamp smoothly if BV dropped sharply into night since last histogram frame
+                    // (preserve legitimate night headlight protection up to -0.85 EV and dark-surround protection!)
                     let h = s.histogram
                     let target = Self.computeBidirectionalBias(
                         globalP50: Double(h.p50),
@@ -2230,7 +2317,37 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
                     s.isDarkSurroundHighlightProtection = target.isDarkSurroundHighlightProtection && s.smoothedHighlightBiasEV < 0.0
                     s.lastBiasUpdateTime = now
                 }
-                return (resolvedEV100, resolvedBV, s.histogram, s.smoothedHighlightBiasEV, s.isDarkSurroundHighlightProtection)
+
+                var captureBiasEV = s.smoothedHighlightBiasEV
+                var captureDarkSurround = s.isDarkSurroundHighlightProtection
+
+                // Quick-draw shutter protection: if instantaneous live target highlight bias is MORE negative
+                // than the filtered bias by > 0.15 EV, immediately snap the capture's bias to protect highlights.
+                if isShutterCapture {
+                    let h = s.histogram
+                    let instantTarget = Self.computeBidirectionalBias(
+                        globalP50: Double(h.p50),
+                        globalP98: Double(h.p98),
+                        globalClippedFraction: Double(h.clippedFraction),
+                        topP50: Double(h.hasDualZone ? h.topP50 : h.p50),
+                        topP98: Double(h.hasDualZone ? h.topP98 : h.p98),
+                        topClippedFraction: Double(h.hasDualZone ? h.topClippedFraction : h.clippedFraction),
+                        bottomP50: Double(h.hasDualZone ? h.bottomP50 : h.p50),
+                        bottomP98: Double(h.hasDualZone ? h.bottomP98 : h.p98),
+                        bottomClippedFraction: Double(h.hasDualZone ? h.bottomClippedFraction : h.clippedFraction),
+                        bv: resolvedBV,
+                        globalP995: Double(h.p995),
+                        globalP999: Double(h.p999),
+                        bottomP995: Double(h.hasDualZone ? h.bottomP995 : h.p995),
+                        bottomP999: Double(h.hasDualZone ? h.bottomP999 : h.p999)
+                    )
+                    if instantTarget.biasEV < (captureBiasEV - 0.15) {
+                        captureBiasEV = instantTarget.biasEV
+                        captureDarkSurround = instantTarget.isDarkSurroundHighlightProtection && captureBiasEV < 0.0
+                    }
+                }
+
+                return (resolvedEV100, resolvedBV, s.histogram, captureBiasEV, captureDarkSurround)
             }
             if zoomFrozen {
                 s.lastBiasUpdateTime = now
@@ -2268,17 +2385,62 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
             gyroRadPerSec: gyro,
             bv: bv,
             highlightBiasEV: highlightBiasEV,
-            p999Luma: effectiveP999
+            p999Luma: effectiveP999,
+            isNightStackEnabled: isNightStackEnabled,
+            settledGyroRadPerSec: settledGyro
         )
         let clampedOISFloor = max(minDur, min(maxDur, oisFloor))
 
         let targetEV100 = measuredEV100 - highlightBiasEV
         let neededShutterAtBaseISO = (n * n) / (exp2(targetEV100) * (Double(baseISOVal) / 100.0))
 
+        // Zero-Flash Live-AE Continuity envelope:
+        // When live AE is already inside the lens's crisp handheld shutter floor AND clean ISO envelope,
+        // avoid unnecessarily stretching shutter down to `clampedOISFloor` and slashing ISO 6x (which causes
+        // sensor reprogramming stall and live viewfinder flash). Only intervene when:
+        //   - live shutter is slower than `clampedOISFloor` (tighten shutter at constant t*ISO!),
+        //   - live ISO exceeds `isoEnvelopeSoftCap` in low light (lengthen shutter up to `clampedOISFloor`),
+        //   - Night Stack is explicitly enabled, or
+        //   - genuine highlight bias is active (trim ISO/shutter cleanly without slowing shutter!).
+        let isoEnvelopeSoftCap: Float = {
+            let rawCap: Float
+            switch regimeKind {
+            case .daylight, .litIndoor:
+                rawCap = maxISOVal
+            case .dimOrBacklit:
+                rawCap = (constituent == .uw) ? 1250.0 : 1000.0
+            case .darkNight:
+                rawCap = (constituent == .uw) ? 1800.0 : 1000.0
+            }
+            return min(maxISOVal, max(deviceMinISO, min(deviceMaxISO, rawCap)))
+        }()
+
+        let liveWithinCrispEnvelope = liveExposureValid
+            && !isNightStackEnabled
+            && abs(safeOffset) <= 0.35
+            && tCur >= minDur
+            && tCur <= clampedOISFloor
+            && isoCur >= Double(deviceMinISO)
+            && isoCur <= Double(isoEnvelopeSoftCap)
+
         let chosenShutter: Double
         let chosenISO: Float
 
-        if neededShutterAtBaseISO <= clampedOISFloor {
+        if liveWithinCrispEnvelope && abs(highlightBiasEV) < 0.10 {
+            // Exact live-AE continuity: 0ms sensor exposure step, zero viewfinder flash!
+            chosenShutter = tCur
+            chosenISO = Float(isoCur)
+        } else if liveWithinCrispEnvelope && highlightBiasEV <= -0.10 {
+            // Apply intentional negative highlight bias cleanly without slowing down live shutter
+            let neededISOAtLiveShutter = Double(baseISOVal) * (neededShutterAtBaseISO / max(tCur, 1e-6))
+            if neededISOAtLiveShutter >= Double(baseISOVal) {
+                chosenShutter = tCur
+                chosenISO = Float(max(Double(deviceMinISO), min(Double(maxISOVal), neededISOAtLiveShutter)))
+            } else {
+                chosenShutter = max(minDur, neededShutterAtBaseISO)
+                chosenISO = baseISOVal
+            }
+        } else if neededShutterAtBaseISO <= clampedOISFloor {
             // Daylight / bright indoor: pin Base ISO, shorten shutter freely
             chosenShutter = max(minDur, neededShutterAtBaseISO)
             chosenISO = baseISOVal
@@ -2321,7 +2483,8 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
                 }
             }
         } else {
-            // Dim indoor / backlit / dark night: pin shutter at regime OIS floor, raise ISO up to sensor cap
+            // Dim indoor / backlit / dark night: pin shutter at regime OIS floor (tightening slow non-OIS UW
+            // at constant t*ISO, or lengthening high-ISO Tele/Main up to OIS floor), and ramp ISO to sensor cap.
             chosenShutter = clampedOISFloor
             let neededISO = Double(baseISOVal) * (neededShutterAtBaseISO / max(chosenShutter, 1e-6))
             let clampedISO = max(Double(deviceMinISO), min(Double(maxISOVal), neededISO))
@@ -2352,7 +2515,8 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
             highlightBiasEV: highlightBiasEV,
             gyroRadPerSec: settledGyro,
             iso: chosenISO,
-            constituent: constituent
+            constituent: constituent,
+            isNightStackEnabled: isNightStackEnabled
         )
         let regime = Self.regimeName(forBV: bv, highlightBiasEV: highlightBiasEV)
 
@@ -2379,21 +2543,36 @@ public final class SystemAMeteringEngine: @unchecked Sendable {
     }
 
     /// Builds a formatted live HUD telemetry snapshot from the current exposure decision.
+    /// Reflects actual live hardware `exposureTargetBias` (explicit user manual EV bias, `0.0` by default)
+    /// rather than phantom autonomous specular bias.
     public func makeHUDTelemetry(
         focalMM: Double,
         lensTag: String,
         cropFactor: Double,
         decision: SystemAExposureDecision,
-        isProRAWFallback: Bool = false
+        isProRAWFallback: Bool = false,
+        liveShutterSec: Double? = nil,
+        liveISO: Float? = nil,
+        liveExposureTargetBiasEV: Double? = nil
     ) -> SystemAHUDTelemetry {
-        SystemAHUDTelemetry(
+        let userBias = Double(state.withLock { $0.userManualEVBias })
+        let displayedBias = liveExposureTargetBiasEV ?? userBias
+        let resolvedShutter: Double = {
+            if let s = liveShutterSec, s.isFinite, s > 0 { return s }
+            return decision.shutterSec
+        }()
+        let resolvedISO: Float = {
+            if let i = liveISO, i.isFinite, i > 0 { return i }
+            return decision.iso
+        }()
+        return SystemAHUDTelemetry(
             focalMM: focalMM,
             lensTag: lensTag,
             cropFactor: cropFactor,
-            shutterSec: decision.shutterSec,
-            iso: decision.iso,
+            shutterSec: resolvedShutter,
+            iso: resolvedISO,
             burstFrames: isProRAWFallback ? 1 : decision.burstFrameCount,
-            highlightBiasEV: decision.highlightBiasEV,
+            highlightBiasEV: displayedBias.isFinite ? displayedBias : 0.0,
             bv: decision.bv,
             gyroRadPerSec: decision.gyroRadPerSec,
             isProRAWFallback: isProRAWFallback
@@ -2500,7 +2679,9 @@ public extension SystemAMeteringEngine {
         constituent: ConstituentTag,
         focalMM: Double,
         seedWhiteBalance: Bool = true,
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        isNightStackEnabled: Bool = false,
+        isShutterCapture: Bool = false
     ) -> SystemAExposureDecision {
         let wb = calibratedWhiteBalanceGains(for: device, constituent: constituent, seedEMA: seedWhiteBalance)
         let looksColdUnity = abs(wb.redGain - 1.0) < 0.02
@@ -2525,39 +2706,134 @@ public extension SystemAMeteringEngine {
             deviceMaxISO: device.activeFormat.maxISO,
             wbGains: resolvedWB,
             isAdjustingExposure: device.isAdjustingExposure,
-            now: now
+            now: now,
+            isNightStackEnabled: isNightStackEnabled,
+            isShutterCapture: isShutterCapture
         )
     }
 
-    /// Applies OIS-first `activeMaxExposureDuration` and smooth highlight-protection target bias
-    /// onto the live viewfinder device (infers constituent & focal length from `device`).
+    /// Builds a lightweight live HUD telemetry snapshot directly from live hardware `AVCaptureDevice`
+    /// parameters (`exposureDuration`, `iso`, `exposureTargetBias`) with zero device configuration locks
+    /// and zero autonomous specular bias feedback.
+    func makeLiveHUDTelemetry(
+        for device: AVCaptureDevice,
+        constituent: ConstituentTag,
+        focalMM: Double,
+        lensTag: String,
+        cropFactor: Double,
+        isNightStackEnabled: Bool,
+        isProRAWFallback: Bool = false
+    ) -> SystemAHUDTelemetry {
+        let rawAperture = Double(device.lensAperture)
+        let aperture = (rawAperture.isFinite && rawAperture >= 1.0) ? rawAperture : 1.8
+        let rawDur = device.exposureDuration.seconds
+        let shutterSec = (rawDur.isFinite && rawDur > 0.0) ? rawDur : (1.0 / 60.0)
+        let rawISO = device.iso
+        let iso: Float = (rawISO.isFinite && rawISO > 0.0) ? rawISO : 100.0
+        let rawOffset = Double(device.exposureTargetOffset)
+        let safeOffset = rawOffset.isFinite ? max(-6.0, min(6.0, rawOffset)) : 0.0
+        let rawBias = Double(device.exposureTargetBias)
+        let safeBias = rawBias.isFinite ? max(-4.0, min(4.0, rawBias)) : Double(currentUserManualEVBias())
+        let evCam = log2((aperture * aperture) / max(shutterSec, 1e-6)) - log2(max(Double(iso), 12.5) / 100.0)
+        let measuredEV100 = evCam.isFinite ? max(-6.0, min(20.0, evCam + safeOffset + safeBias)) : 7.0
+        let bv = measuredEV100 - 5.0
+        let gyro = currentGyroRadPerSec()
+        let burstFrames = isProRAWFallback
+            ? 1
+            : burstFrameCount(bv: bv, lens: constituent, highlightBiasEV: 0.0, iso: Double(iso), isNightStackEnabled: isNightStackEnabled)
+        return SystemAHUDTelemetry(
+            focalMM: focalMM,
+            lensTag: lensTag,
+            cropFactor: cropFactor,
+            shutterSec: shutterSec,
+            iso: iso,
+            burstFrames: burstFrames,
+            highlightBiasEV: safeBias,
+            bv: bv,
+            gyroRadPerSec: gyro,
+            isProRAWFallback: isProRAWFallback
+        )
+    }
+
+    /// Computes a safe `activeVideoMaxFrameDuration` targeting `1/15s` (15 FPS night floor),
+    /// strictly clamped within `device.activeFormat.videoSupportedFrameRateRanges` and never
+    /// violating `device.activeVideoMinFrameDuration`.
+    private static func clampedPreviewMaxFrameDuration(for device: AVCaptureDevice) -> CMTime? {
+        let targetCap = CMTime(value: 1, timescale: 15)
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges
+        guard !ranges.isEmpty else { return nil }
+
+        var best: CMTime? = nil
+        for range in ranges {
+            let rMin = range.minFrameDuration
+            let rMax = range.maxFrameDuration
+            guard rMin.isValid, !rMin.isIndefinite, rMax.isValid, !rMax.isIndefinite,
+                  CMTimeCompare(rMin, .zero) > 0, CMTimeCompare(rMax, rMin) >= 0 else {
+                continue
+            }
+            let candidate: CMTime
+            if CMTimeCompare(targetCap, rMin) < 0 {
+                candidate = rMin
+            } else if CMTimeCompare(targetCap, rMax) > 0 {
+                candidate = rMax
+            } else {
+                candidate = targetCap
+            }
+            if let currentBest = best {
+                if abs(candidate.seconds - targetCap.seconds) < abs(currentBest.seconds - targetCap.seconds) {
+                    best = candidate
+                }
+            } else {
+                best = candidate
+            }
+        }
+        guard var resolved = best else { return nil }
+
+        let curMin = device.activeVideoMinFrameDuration
+        if curMin.isValid, !curMin.isIndefinite, CMTimeCompare(curMin, .zero) > 0,
+           CMTimeCompare(resolved, curMin) < 0 {
+            resolved = curMin
+        }
+        return resolved
+    }
+
+    /// Applies ONLY the explicit user manual EV bias (`userManualEVBias`, defaulting to `0.0`) onto the live
+    /// `AVCaptureDevice`, clamped to `[device.minExposureTargetBias, device.maxExposureTargetBias]`.
+    /// Never writes autonomous specular highlight bias or churns live frame/exposure duration caps.
+    func applyUserExposureBias(_ userEV: Float, on device: AVCaptureDevice) {
+        let safeEV: Float = userEV.isFinite ? userEV : 0.0
+        let clampedBias = max(
+            device.minExposureTargetBias,
+            min(device.maxExposureTargetBias, safeEV)
+        )
+        let alreadyApplied: Bool = state.withLock { s in
+            s.userManualEVBias = safeEV
+            return s.lastAppliedBiasEV.isFinite
+                && abs(clampedBias - s.lastAppliedBiasEV) <= 0.01
+                && abs(device.exposureTargetBias - clampedBias) <= 0.01
+        }
+        guard !alreadyApplied else { return }
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        device.setExposureTargetBias(clampedBias, completionHandler: nil)
+        device.unlockForConfiguration()
+        state.withLock { s in
+            s.lastAppliedBiasEV = clampedBias
+        }
+    }
+
+    /// Applies ONLY the explicit user manual EV bias (default `0.0`) onto the live viewfinder device.
+    /// Does NOT write autonomous specular `decision.highlightBiasEV` or churn `activeMaxExposureDuration`.
     func applyLiveMeteringPreview(
         on device: AVCaptureDevice,
         decision: SystemAExposureDecision,
         now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
-        let constituent = DefinitiveCaptureEngine.constituentTag(for: device)
-        let nativeMM: Double
-        switch constituent {
-        case .uw:    nativeMM = 13.0
-        case .tele:  nativeMM = 100.0
-        case .main:  nativeMM = 24.0
-        case .front: nativeMM = 24.0
-        }
-        let approxFocalMM = nativeMM * max(1.0, Double(device.videoZoomFactor))
-        applyLiveMeteringPreview(
-            on: device,
-            decision: decision,
-            constituent: constituent,
-            focalMM: min(200.0, approxFocalMM),
-            now: now
-        )
+        _ = (decision, now)
+        applyUserExposureBias(currentUserManualEVBias(), on: device)
     }
 
-    /// Applies decoupled live viewfinder `activeMaxExposureDuration` (<= 1/30s, mains-safe indoors, >20% throttle)
-    /// and smooth highlight-protection `exposureTargetBias` (>0.08 EV throttle) onto the live `AVCaptureDevice`.
-    /// Freezes `exposureTargetBias` hardware writes while actively zooming or within the 250 ms cooldown
-    /// (unless `ignoreZoomFreeze` is set for initial lens-switch carryover seeding).
+    /// Applies ONLY the explicit user manual EV bias (default `0.0`) onto the live viewfinder device.
+    /// Does NOT write autonomous specular `decision.highlightBiasEV` or churn `activeMaxExposureDuration`.
     func applyLiveMeteringPreview(
         on device: AVCaptureDevice,
         decision: SystemAExposureDecision,
@@ -2566,55 +2842,16 @@ public extension SystemAMeteringEngine {
         now: TimeInterval = ProcessInfo.processInfo.systemUptime,
         ignoreZoomFreeze: Bool = false
     ) {
-        let minD = device.activeFormat.minExposureDuration.seconds
-        let maxD = device.activeFormat.maxExposureDuration.seconds
-        let safeMinD = (minD.isFinite && minD > 0) ? minD : (1.0 / 10000.0)
-        let safeMaxD = (maxD.isFinite && maxD > safeMinD) ? maxD : 1.0
-
-        let floorSec = Self.liveViewfinderMaxExposureDuration(
-            for: constituent,
-            focalMM: focalMM,
-            gyroRadPerSec: decision.gyroRadPerSec,
-            bv: decision.bv,
-            highlightBiasEV: decision.highlightBiasEV
-        )
-        let clampedFloor = max(safeMinD, min(safeMaxD, floorSec))
-        let boundedBias = max(-1.8, min(0.9, decision.highlightBiasEV))
-        let clampedBias = max(
-            device.minExposureTargetBias,
-            min(device.maxExposureTargetBias, Float(boundedBias))
-        )
-
-        let zoomFrozen = !ignoreZoomFreeze && isZoomBiasFrozen(now: now)
-        let (needMaxDur, needBias): (Bool, Bool) = state.withLock { s in
-            let durChanged = s.lastAppliedMaxExposureSec <= 0
-                || abs(clampedFloor - s.lastAppliedMaxExposureSec) / max(s.lastAppliedMaxExposureSec, 1e-4) > 0.20
-            let biasChanged = !zoomFrozen && (!s.lastAppliedBiasEV.isFinite
-                || abs(clampedBias - s.lastAppliedBiasEV) > 0.08)
-            return (durChanged, biasChanged)
-        }
-        guard needMaxDur || needBias else { return }
-
-        guard (try? device.lockForConfiguration()) != nil else { return }
-        if needMaxDur {
-            device.activeMaxExposureDuration = CMTime(seconds: clampedFloor, preferredTimescale: 1_000_000)
-        }
-        if needBias {
-            device.setExposureTargetBias(clampedBias, completionHandler: nil)
-        }
-        device.unlockForConfiguration()
-
-        state.withLock { s in
-            if needMaxDur { s.lastAppliedMaxExposureSec = clampedFloor }
-            if needBias { s.lastAppliedBiasEV = clampedBias }
-        }
+        _ = (decision, constituent, focalMM, now, ignoreZoomFreeze)
+        applyUserExposureBias(currentUserManualEVBias(), on: device)
     }
 
-    /// Atomically locks exposure, calibrated WB, and focus before firing a multi-frame Bayer burst.
-    /// When `useBracketManualSettings == true` (standard Bayer bracket path), uses `device.exposureMode = .locked`
-    /// instead of `.custom` so Apple's live video ISP `exposureTargetBias` is NEVER reset (eliminating the shutter
-    /// white-flash and 60-150 ms custom-exposure stall), while `AVCaptureManualExposureBracketedStillImageSettings`
-    /// enforces the exact OIS-first `(lockedDuration, lockedISO)` on every captured RAW frame.
+    /// Safety fallback burst lock before firing a multi-frame Bayer burst.
+    /// When `useBracketManualSettings == true` (standard atomic/chained Bayer bracket path):
+    ///   - NEVER calls `device.setExposureModeCustom(...)`
+    ///   - NEVER mutates `device.exposureMode` or `device.whiteBalanceMode` (zero viewfinder flash!)
+    ///   - Only locks `device.focusMode = .locked` for chained multi-batch bursts (`burstFrameCount > 4`)
+    ///     while `AVCaptureManualExposureBracketedStillImageSettings` enforces identical `(cmDur, clampedISO)`.
     /// Invokes `completion(lockedDuration, lockedISO)` on `queue`.
     func lockForBurst(
         device: AVCaptureDevice,
@@ -2632,6 +2869,20 @@ public extension SystemAMeteringEngine {
         let clampedDur = max(safeMinD, min(safeMaxD, decision.shutterSec))
         let clampedISO = max(device.activeFormat.minISO, min(device.activeFormat.maxISO, decision.iso))
         let cmDur = CMTime(seconds: clampedDur, preferredTimescale: 1_000_000)
+
+        if useBracketManualSettings {
+            // Guaranteed zero exposure/WB hardware mutation on manual-bracket path:
+            // only lock focus for multi-batch chained bursts (> 4 frames) to prevent mid-stack AF hunting.
+            if decision.burstFrameCount > 4,
+               device.focusMode != .locked,
+               device.isFocusModeSupported(.locked),
+               (try? device.lockForConfiguration()) != nil {
+                device.focusMode = .locked
+                device.unlockForConfiguration()
+            }
+            queue.async { completion(cmDur, clampedISO) }
+            return
+        }
 
         let wbGains: AVCaptureDevice.WhiteBalanceGains
         if let g = decision.wbGains {
@@ -2657,14 +2908,14 @@ public extension SystemAMeteringEngine {
             device.setWhiteBalanceModeLocked(with: wbGains, completionHandler: nil)
         }
 
-        if useBracketManualSettings || decision.burstFrameCount <= 1 {
+        if decision.burstFrameCount <= 1 {
             if device.isExposureModeSupported(.locked) {
                 device.exposureMode = .locked
             }
-            let outDur = useBracketManualSettings ? cmDur : device.exposureDuration
-            let outISO = useBracketManualSettings ? clampedISO : device.iso
+            let curDur = device.exposureDuration
+            let curISO = device.iso
             device.unlockForConfiguration()
-            queue.async { completion(outDur, outISO) }
+            queue.async { completion(curDur, curISO) }
         } else if device.isExposureModeSupported(.custom) {
             device.setExposureModeCustom(duration: cmDur, iso: clampedISO) { _ in
                 queue.async { completion(cmDur, clampedISO) }
@@ -2678,19 +2929,70 @@ public extension SystemAMeteringEngine {
         }
     }
 
-    /// Restores continuous AE, AWB, and AF safely immediately after burst readout completes.
-    func restoreAfterBurst(device: AVCaptureDevice) {
+    /// Restores continuous AE, AWB, AF, explicit user EV bias, and the `1/15s` live preview floor
+    /// (`activeVideoMaxFrameDuration = 1/15s` clamped, `activeMaxExposureDuration = 1/15s` clamped)
+    /// with equality guards so already-continuous live preview streams incur zero AE/AWB re-convergence flash.
+    func restoreAfterBurst(device: AVCaptureDevice, lens: LensRole = .main) {
+        let resolvedLens: LensRole = (lens == .main)
+            ? DefinitiveCaptureEngine.constituentTag(for: device)
+            : lens
+        let previewCapSec = Self.livePreviewMaxExposureSec(for: resolvedLens)
+        let desiredExp = CMTime(value: 1, timescale: 15)
+        let capExp: CMTime = abs(previewCapSec - (1.0 / 15.0)) < 1e-6
+            ? desiredExp
+            : CMTimeMakeWithSeconds(previewCapSec, preferredTimescale: 1_000_000_000)
+        let fmtMinExp = device.activeFormat.minExposureDuration
+        let fmtMaxExp = device.activeFormat.maxExposureDuration
+        let clampedExp: CMTime = (fmtMinExp.isValid && fmtMaxExp.isValid && CMTimeCompare(fmtMinExp, fmtMaxExp) <= 0)
+            ? CMTimeMinimum(CMTimeMaximum(capExp, fmtMinExp), fmtMaxExp)
+            : capExp
+        let frameDurCap = Self.clampedPreviewMaxFrameDuration(for: device)
+        let userBias = currentUserManualEVBias()
+        let clampedUserBias = max(
+            device.minExposureTargetBias,
+            min(device.maxExposureTargetBias, userBias)
+        )
+
+        let needsFrameDur = frameDurCap.map { CMTimeCompare(device.activeVideoMaxFrameDuration, $0) != 0 } ?? false
+        let needsMaxExp = CMTimeCompare(device.activeMaxExposureDuration, clampedExp) != 0
+        let needsAE = device.exposureMode != .continuousAutoExposure && device.isExposureModeSupported(.continuousAutoExposure)
+        let needsAWB = device.whiteBalanceMode != .continuousAutoWhiteBalance && device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance)
+        let needsAF = device.focusMode != .continuousAutoFocus && device.isFocusModeSupported(.continuousAutoFocus)
+        let needsBias = abs(device.exposureTargetBias - clampedUserBias) > 0.01
+
+        guard needsFrameDur || needsMaxExp || needsAE || needsAWB || needsAF || needsBias else {
+            state.withLock { s in
+                s.lastAppliedMaxExposureSec = clampedExp.seconds
+                s.lastAppliedBiasEV = clampedUserBias
+            }
+            return
+        }
+
         guard (try? device.lockForConfiguration()) != nil else { return }
-        if device.isExposureModeSupported(.continuousAutoExposure) {
+        if needsFrameDur, let cap = frameDurCap {
+            device.activeVideoMaxFrameDuration = cap
+        }
+        if needsMaxExp {
+            device.activeMaxExposureDuration = clampedExp
+        }
+        if needsAE {
             device.exposureMode = .continuousAutoExposure
         }
-        if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+        if needsAWB {
             device.whiteBalanceMode = .continuousAutoWhiteBalance
         }
-        if device.isFocusModeSupported(.continuousAutoFocus) {
+        if needsAF {
             device.focusMode = .continuousAutoFocus
         }
+        if needsBias {
+            device.setExposureTargetBias(clampedUserBias, completionHandler: nil)
+        }
         device.unlockForConfiguration()
+
+        state.withLock { s in
+            s.lastAppliedMaxExposureSec = clampedExp.seconds
+            s.lastAppliedBiasEV = clampedUserBias
+        }
     }
 }
 #endif

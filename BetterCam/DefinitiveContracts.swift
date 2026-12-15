@@ -34,18 +34,24 @@ final class DefinitiveEngineStatus: ObservableObject {
     func recordRender(_ summary: String) { lastRenderSummary = summary }
 }
 
-/// Canonical 4 v18 Cinema Drama photographic stocks for BetterCam Definitive (`engine = 9`).
+/// Canonical 5 BetterCam Definitive (`engine = 9`) stocks:
+/// Neutral (clean Display P3 passthrough) + 4 v18 Cinema Drama photographic stocks.
 public enum DefinitiveLookID: String, CaseIterable, Identifiable, Codable, Sendable {
+    case neutral   = "v18.neutral"
     case drama     = "v18.drama"
     case deep      = "v18.deep"
     case editorial = "v18.editorial"
     case silver    = "v18.silver"
 
     public static let defaultLook: DefinitiveLookID = .drama
+    public static var captureDefaultLook: DefinitiveLookID {
+        DefinitiveGradingEngine.isLiveColorGradingEnabled ? .drama : .neutral
+    }
     public var id: String { rawValue }
+    public var isNeutral: Bool { self == .neutral }
     public var isMono: Bool { self == .silver }
     public var isNightLook: Bool { self == .deep }
-    public var enablesEmitterHalation: Bool { !isMono }
+    public var enablesEmitterHalation: Bool { !isMono && !isNeutral }
 
     public var shortKey: String {
         rawValue.replacingOccurrences(of: "v18.", with: "")
@@ -53,6 +59,7 @@ public enum DefinitiveLookID: String, CaseIterable, Identifiable, Codable, Senda
 
     public var name: String {
         switch self {
+        case .neutral:   return "Neutral"
         case .drama:     return "Drama"
         case .deep:      return "Deep"
         case .editorial: return "Editorial"
@@ -60,8 +67,11 @@ public enum DefinitiveLookID: String, CaseIterable, Identifiable, Codable, Senda
         }
     }
 
+    public var displayName: String { name }
+
     public var fullName: String {
         switch self {
+        case .neutral:   return "V18 Neutral"
         case .drama:     return "V18 Drama"
         case .deep:      return "V18 Deep"
         case .editorial: return "V18 Editorial"
@@ -70,7 +80,8 @@ public enum DefinitiveLookID: String, CaseIterable, Identifiable, Codable, Senda
     }
 
     public var stockProfile: V18StockProfile {
-        BetterCamV18Weights.stocks.first(where: { $0.id == rawValue }) ?? BetterCamV18Weights.stocks[0]
+        if self == .neutral { return V18StockProfile.neutral }
+        return BetterCamV18Weights.stocks.first(where: { $0.id == rawValue }) ?? BetterCamV18Weights.stocks[0]
     }
 
     public var stockUniforms: V18StockUniforms {
@@ -91,6 +102,8 @@ public enum DefinitiveLookID: String, CaseIterable, Identifiable, Codable, Senda
         if strict { return nil }
         let low = raw.lowercased()
         switch low {
+        case "v18.neutral", "v9.neutral":
+            return .neutral
         case "v18.drama", "v9.azure", "v9.riviera", "v9.chroma":
             return .drama
         case "v18.deep", "v9.afterhours", "v9.bluehour", "v9.chrome":
@@ -101,6 +114,7 @@ public enum DefinitiveLookID: String, CaseIterable, Identifiable, Codable, Senda
             return .silver
         default:
             guard low.hasPrefix("v18.") || low.hasPrefix("v9.") else { return nil }
+            if low.hasSuffix("neutral") { return .neutral }
             if low.hasSuffix("silver") || low.hasSuffix("mono") || low.hasSuffix("noir") { return .silver }
             if low.hasSuffix("deep") || low.hasSuffix("afterhours") || low.hasSuffix("bluehour") || low.hasSuffix("chrome") { return .deep }
             if low.hasSuffix("editorial") { return .editorial }
@@ -894,7 +908,7 @@ public struct V18GradingState: Codable, Equatable, Sendable {
     ) -> V18GradingState {
         let profile = look.stockProfile
         var resolved = V18ControllerKnobs.neutral
-        resolved.ev = profile.evBias + BetterCamV18Weights.rawMeteringTrimEV + padTone * 0.34
+        resolved.ev = (look.isNeutral ? 0.0 : (profile.evBias + BetterCamV18Weights.rawMeteringTrimEV)) + padTone * 0.34
         resolved.contrast = min(max(1.0 - padTone * 0.14, 0.92), 1.42)
         resolved.shLift = min(max(padTone * 0.25, 0.0), 0.95)
         return V18GradingState(
@@ -902,7 +916,7 @@ public struct V18GradingState: Codable, Equatable, Sendable {
             rawKnobs: .neutral,
             resolvedKnobs: resolved,
             nightCleanMud: 0.0,
-            halBoost: 1.0,
+            halBoost: look.isNeutral ? 0.0 : 1.0,
             twiArchEV: 0.0,
             fgKeyEV: 0.0,
             darkK: 0.0,
@@ -912,7 +926,7 @@ public struct V18GradingState: Codable, Equatable, Sendable {
             padColor: padColor,
             skyFrac: 0.0,
             perFrac: 0.0,
-            diagnosticTag: "neutral"
+            diagnosticTag: look.isNeutral ? "neutral-p3" : "neutral"
         )
     }
 }
@@ -1086,6 +1100,7 @@ public struct V18FrameUniforms: Sendable {
     public static let flagIsHLG10: UInt32               = 1 << 5
     public static let flagEnableClarityAcutance: UInt32 = 1 << 6
     public static let flagBypassUserPad: UInt32         = 1 << 7
+    public static let flagIsNeutral: UInt32             = 1 << 8
 
     public var resolved0: SIMD4<Float>
     public var resolved1: SIMD4<Float>
